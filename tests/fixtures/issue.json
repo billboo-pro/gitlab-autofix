@@ -1,0 +1,19 @@
+{
+  "object_kind": "issue",
+  "project": {"id": 123, "path_with_namespace": "team/service"},
+  "object_attributes": {
+    "iid": 10,
+    "state": "opened",
+    "type": "Issue",
+    "action": "update",
+    "assignee_ids": [7, 8],
+    "updated_at": "2026-10-25T10:00:00.000Z",
+    "labels": [{"title": "ready-for-agent"}]
+  },
+  "changes": {
+    "labels": {
+      "previous": [],
+      "current": [{"title": "ready-for-agent"}]
+    }
+  }
+}

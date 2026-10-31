@@ -1,0 +1,21 @@
+.venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+.env
+.env.*
+!.env.example
+config/projects.toml
+config/opencode.local.json*
+*.sqlite*
+*.log
+.state/
+.scratch/
+# Playwright CLI output (may contain credentials)
+.playwright-cli/
+# Local coding-harness skills and browser configuration are not application source.
+.claude/
+.playwright/

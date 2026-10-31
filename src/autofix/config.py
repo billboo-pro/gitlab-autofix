@@ -1,0 +1,244 @@
+import os
+import re
+import tomllib
+import uuid
+from dataclasses import dataclass, field
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from dotenv import dotenv_values
+
+from autofix.models import Project
+
+
+class ConfigError(ValueError):
+    pass
+
+
+def positive_int(value: str | int, name: str, minimum: int = 1) -> int:
+    try:
+        result = int(value)
+    except (TypeError, ValueError) as exc:
+        raise ConfigError(f"{name} must be an integer") from exc
+    if result < minimum:
+        raise ConfigError(f"{name} must be at least {minimum}")
+    return result
+
+
+def boolean(value: str, name: str) -> bool:
+    if value.lower() in {"true", "1", "yes"}:
+        return True
+    if value.lower() in {"false", "0", "no"}:
+        return False
+    raise ConfigError(f"{name} must be true or false")
+
+
+def absolute_path(value: str, root: Path) -> Path:
+    path = Path(value).expanduser()
+    return (root / path).resolve() if not path.is_absolute() else path.resolve()
+
+
+def load_projects(path: Path) -> dict[int, Project]:
+    if not path.is_file():
+        raise ConfigError(f"Missing {path}; copy config/projects.example.toml and edit it first")
+    try:
+        raw = tomllib.loads(path.read_text())
+    except tomllib.TOMLDecodeError as exc:
+        raise ConfigError(f"Invalid TOML in {path}") from exc
+    projects = {}
+    for entry in raw.get("projects", []):
+        project_id = positive_int(entry.get("id", 0), "project id")
+        project_path = entry.get("path", "")
+        if not isinstance(project_path, str) or not re.fullmatch(
+            r"[A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+", project_path
+        ):
+            raise ConfigError("Each project needs a namespace/path (for example team/service)")
+        if project_id in projects:
+            raise ConfigError(f"Duplicate project id {project_id}")
+        reviewers = entry.get("reviewer_user_ids", [])
+        if not isinstance(reviewers, list) or any(
+            type(value) is not int or value < 1 for value in reviewers
+        ):
+            raise ConfigError("reviewer_user_ids must be a list of positive GitLab user IDs")
+        projects[project_id] = Project(
+            id=project_id,
+            path=project_path,
+            default_branch=entry.get("default_branch", "main"),
+            clone_url=entry.get("clone_url", ""),
+            instructions=entry.get("instructions", ""),
+            reviewer_user_ids=tuple(dict.fromkeys(reviewers)),
+        )
+    if not projects:
+        raise ConfigError("Configure at least one [[projects]] entry")
+    return projects
+
+
+@dataclass(frozen=True)
+class PostgresConfig:
+    projects: frozenset[int] = frozenset()
+    host: str = "127.0.0.1"
+    port: int = 55432
+    user: str = "autofix_controller"
+    password: str = field(default="", repr=False)
+    instance_id: str = ""
+    psql: str = "/usr/bin/psql"
+    memory_mb: int = 512
+
+    @classmethod
+    def load(cls, env: dict, projects: dict[int, Project], max_agents: int):
+        selected = str(env.get("TEST_PG_PROJECT_IDS") or "").strip()
+        password = str(env.get("TEST_PG_ADMIN_PASSWORD") or "")
+        identity = str(env.get("TEST_PG_INSTANCE_ID") or "").strip()
+        if not (selected or password or identity):
+            return None
+        try:
+            ids = frozenset(
+                positive_int(item.strip(), "TEST_PG_PROJECT_IDS")
+                for item in selected.split(",")
+                if item.strip()
+            )
+            identity = str(uuid.UUID(identity))
+        except ValueError as exc:
+            raise ConfigError("TEST_PG_PROJECT_IDS and TEST_PG_INSTANCE_ID must be valid") from exc
+        if ids - projects.keys():
+            raise ConfigError("TEST_PG_PROJECT_IDS must be configured projects")
+        if ids and max_agents != 1:
+            raise ConfigError("The PostgreSQL test pilot requires MAX_AGENTS=1")
+        host = str(env.get("TEST_PG_HOST") or "127.0.0.1")
+        if host != "127.0.0.1":
+            raise ConfigError("TEST_PG_HOST must be the explicit loopback address 127.0.0.1")
+        port = positive_int(env.get("TEST_PG_PORT") or 55432, "TEST_PG_PORT", 1024)
+        if port > 65535:
+            raise ConfigError("TEST_PG_PORT must be at most 65535")
+        user = str(env.get("TEST_PG_ADMIN_USER") or "autofix_controller")
+        if not re.fullmatch(r"[a-z_][a-z0-9_]{0,62}", user):
+            raise ConfigError("TEST_PG_ADMIN_USER must be a simple PostgreSQL identifier")
+        if len(password) < 24 or any(ord(char) < 32 for char in password):
+            raise ConfigError(
+                "TEST_PG_ADMIN_PASSWORD must be a new secret of at least 24 characters"
+            )
+        return cls(
+            projects=ids,
+            host=host,
+            port=port,
+            user=user,
+            password=password,
+            instance_id=identity,
+            psql=str(env.get("TEST_PG_PSQL_BIN") or "/usr/bin/psql"),
+            memory_mb=positive_int(env.get("TEST_PG_MEMORY_MB") or 512, "TEST_PG_MEMORY_MB", 256),
+        )
+
+
+@dataclass(frozen=True)
+class Settings:
+    root: Path
+    state_dir: Path
+    workspace_dir: Path
+    projects: dict[int, Project]
+    gitlab_url: str = "https://gitlab.example.com"
+    gitlab_token: str = field(default="", repr=False)
+    webhook_secret: str = field(default="", repr=False)
+    user_id: int | None = None
+    dry_run: bool = True
+    model: str = "litellm/claude-kimi-k3"
+    opencode_bin: str = "opencode"
+    opencode_config: Path | None = None
+    max_agents: int = 2
+    min_available_mb: int = 2560
+    agent_memory_mb: int = 4096
+    max_mr_attempts: int = 3
+    vitest_workers: int = 2
+    systemd_scope: str = "auto"
+    host: str = "127.0.0.1"
+    port: int = 5000
+    max_body_bytes: int = 1024 * 1024
+    log_max_bytes: int = 20 * 1024 * 1024
+    log_retention_days: int = 14
+    test_postgres: PostgresConfig | None = None
+
+    @property
+    def db_path(self) -> Path:
+        return self.state_dir / "autofix.sqlite3"
+
+    @property
+    def secrets(self) -> tuple[str, ...]:
+        values = (
+            self.gitlab_token,
+            self.webhook_secret,
+            self.test_postgres.password if self.test_postgres else "",
+        )
+        return tuple(value for value in values if value)
+
+    @classmethod
+    def load(cls, root: Path, environ: dict | None = None) -> "Settings":
+        root = root.expanduser().resolve()
+        env = dict(dotenv_values(root / ".env", interpolate=False))
+        env.update(os.environ if environ is None else environ)
+
+        def get(key: str, default: str = "") -> str:
+            return str(env.get(key) or default).strip()
+
+        def integer(key: str, default: int, minimum: int = 1) -> int:
+            return positive_int(get(key, str(default)), key, minimum)
+
+        gitlab_url = get("GITLAB_URL", "https://gitlab.example.com").rstrip("/")
+        if gitlab_url.endswith("/api/v4"):
+            gitlab_url = gitlab_url.removesuffix("/api/v4")
+        parsed = urlsplit(gitlab_url)
+        if parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.query:
+            raise ConfigError("GITLAB_URL must be an HTTPS instance URL, without credentials")
+        scope = get("SYSTEMD_SCOPE", "auto")
+        if scope not in {"auto", "on", "off"}:
+            raise ConfigError("SYSTEMD_SCOPE must be auto, on or off")
+        user_id = get("GITLAB_USER_ID")
+        state_default = str(Path.home() / ".local/state/gitlab-autofix")
+        projects = load_projects(absolute_path(get("PROJECTS_FILE", "config/projects.toml"), root))
+        max_agents = integer("MAX_AGENTS", 2)
+        vitest_workers = integer("VITEST_WORKERS", 2)
+        postgres = PostgresConfig.load(env, projects, max_agents)
+        if postgres and postgres.projects and vitest_workers > 2:
+            raise ConfigError("The PostgreSQL test pilot requires VITEST_WORKERS at most 2")
+        return cls(
+            root=root,
+            state_dir=absolute_path(get("STATE_DIR", state_default), root),
+            workspace_dir=absolute_path(get("WORKSPACE_DIR", "~/agent-workspaces"), root),
+            projects=projects,
+            gitlab_url=gitlab_url,
+            gitlab_token=get("GITLAB_TOKEN"),
+            webhook_secret=get("WEBHOOK_SECRET"),
+            user_id=positive_int(user_id, "GITLAB_USER_ID") if user_id else None,
+            dry_run=boolean(get("DRY_RUN", "true"), "DRY_RUN"),
+            model=get("OPENCODE_MODEL", "litellm/claude-kimi-k3"),
+            opencode_bin=get("OPENCODE_BIN", "opencode"),
+            opencode_config=absolute_path(
+                get("OPENCODE_CONFIG_FILE", "config/opencode.json"), root
+            ),
+            max_agents=max_agents,
+            min_available_mb=integer("MIN_AVAILABLE_MB", 2560),
+            agent_memory_mb=integer("AGENT_MEMORY_MB", 4096, 0),
+            max_mr_attempts=integer("MAX_MR_ATTEMPTS", 3),
+            vitest_workers=vitest_workers,
+            systemd_scope=scope,
+            host=get("HOST", "127.0.0.1"),
+            port=integer("PORT", 5000),
+            max_body_bytes=integer("MAX_BODY_BYTES", 1024 * 1024),
+            log_max_bytes=integer("LOG_MAX_BYTES", 20 * 1024 * 1024),
+            log_retention_days=integer("LOG_RETENTION_DAYS", 14),
+            test_postgres=postgres,
+        )
+
+    def validate_service(self, *, offline: bool = False) -> None:
+        if len(self.webhook_secret) < 32:
+            raise ConfigError("Set WEBHOOK_SECRET to a random value of at least 32 characters")
+        if offline and not self.dry_run:
+            raise ConfigError("--offline requires DRY_RUN=true")
+        if not offline and not self.gitlab_token:
+            raise ConfigError("Set GITLAB_TOKEN to the app's dedicated GitLab token")
+
+    def prepare_state(self) -> None:
+        self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+        self.state_dir.chmod(0o700)
+        for name in ("logs", "runtime", "reports"):
+            path = self.state_dir / name
+            path.mkdir(exist_ok=True, mode=0o700)
+            path.chmod(0o700)

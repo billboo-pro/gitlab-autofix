@@ -1,0 +1,14 @@
+# Copy to projects.toml (gitignored). The app verifies this id/path against GitLab.
+[[projects]]
+id = 123
+path = "team/service"
+default_branch = "main"
+# Optional: numeric IDs of the trusted CI review commenter, not its CI job name.
+# reviewer_user_ids = [42]
+# Optional: otherwise GitLab's ssh_url_to_repo is used. Never embed a token here.
+# clone_url = "git@gitlab.example.com:team/service.git"
+# Project-specific agent rules, not application code:
+instructions = """
+Do not change docker-compose files unless the issue explicitly requires it.
+Do not weaken CI checks, tests, security rules or review gates to make a pipeline green.
+"""

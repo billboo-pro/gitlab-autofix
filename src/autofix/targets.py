@@ -1,0 +1,150 @@
+"""Resolve one authorized execution target without changing its original trigger."""
+
+from dataclasses import asdict, dataclass
+from typing import Literal
+
+from autofix.gitlab import GitLab
+from autofix.models import Identity, Job, Project
+from autofix.rules import issue_ready
+
+TargetKind = Literal["pipeline_report", "pipeline_repair", "issue_new", "issue_existing"]
+
+
+@dataclass(frozen=True)
+class ExecutionTarget:
+    project_id: int
+    branch: str
+    target_branch: str
+    kind: TargetKind
+    source_sha: str = ""
+    mr_iid: int | None = None
+    pipeline_status: str = ""
+    pipeline_current: bool | None = None
+
+    @property
+    def report_only(self) -> bool:
+        return self.kind == "pipeline_report"
+
+    @property
+    def create_mr(self) -> bool:
+        return self.kind == "issue_new"
+
+    @property
+    def repair_resource(self) -> str | None:
+        if self.mr_iid and not self.report_only:
+            return f"mr:{self.project_id}:{self.mr_iid}"
+        return None
+
+    @property
+    def branch_key(self) -> str:
+        return f"{self.project_id}:{self.branch}"
+
+    def to_dict(self) -> dict:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class TargetDecision:
+    target: ExecutionTarget | None = None
+    outcome: str = "skipped"
+    reason: str = ""
+
+
+def eligible_mr(mr: dict, project_id: int, owner_id: int) -> bool:
+    return (
+        mr.get("state") == "opened"
+        and int(mr.get("project_id", project_id)) == project_id
+        and int(mr.get("author", {}).get("id", 0)) == owner_id
+        and int(mr.get("source_project_id", project_id)) == project_id
+        and bool(mr.get("source_branch"))
+    )
+
+
+class TargetResolver:
+    def __init__(self, api: GitLab, owner: Identity):
+        self.api = api
+        self.owner = owner
+
+    def resolve(self, job: Job, project: Project) -> TargetDecision:
+        return (
+            self._issue(job, project)
+            if job.event.kind == "issue_fix"
+            else self._pipeline(job, project)
+        )
+
+    def _pipeline(self, job: Job, project: Project) -> TargetDecision:
+        event = job.event
+        mr = self.api.mr(project.id, event.iid)
+        if not eligible_mr(mr, project.id, self.owner.id):
+            return TargetDecision(reason="MR is closed, foreign, forked or not owned by you")
+        pipeline = self.api.pipeline(project.id, event.pipeline_id)
+        status = pipeline.get("status")
+        if pipeline.get("source") != "merge_request_event" or status not in {
+            "success",
+            "failed",
+            "canceled",
+        }:
+            return TargetDecision(reason="Pipeline is not a supported terminal MR event")
+        if event.sha and event.sha != pipeline.get("sha"):
+            return TargetDecision(reason="Webhook and API pipeline SHA do not match")
+        if self.api.pipeline_has_running_jobs(project.id, event.pipeline_id):
+            return TargetDecision(
+                reason="Individual pipeline jobs are still running; ID not claimed"
+            )
+        source_sha = (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha", "")
+        pipelines = self.api.mr_pipelines(project.id, event.iid)
+        latest = max(pipelines, key=lambda item: int(item["id"])) if pipelines else None
+        current = bool(latest and int(latest["id"]) == event.pipeline_id)
+        current = current and self.api.pipeline_covers_head(project, pipeline, source_sha)
+        return TargetDecision(
+            ExecutionTarget(
+                project.id,
+                mr["source_branch"],
+                mr.get("target_branch", project.default_branch),
+                "pipeline_report" if status == "success" or not current else "pipeline_repair",
+                source_sha,
+                event.iid,
+                status,
+                current,
+            )
+        )
+
+    def _issue(self, job: Job, project: Project) -> TargetDecision:
+        event = job.event
+        if not issue_ready(self.api.issue(project.id, event.iid), self.owner):
+            return TargetDecision(
+                reason="Issue is no longer open, assigned to you and ready-for-agent"
+            )
+        found = self.api.existing_issue_mrs(project.id, event.branch)
+        found += self.api.issue_open_mrs(project.id, event.iid)
+        unique = {(int(mr.get("project_id", project.id)), int(mr["iid"])): mr for mr in found}
+        if unique:
+            eligible = [mr for mr in unique.values() if eligible_mr(mr, project.id, self.owner.id)]
+            if len(unique) != 1 or len(eligible) != 1:
+                return TargetDecision(
+                    outcome="needs_human",
+                    reason="Existing issue MRs are ambiguous or not owned by you",
+                )
+            mr = self.api.mr(project.id, int(eligible[0]["iid"]))
+            if not eligible_mr(mr, project.id, self.owner.id):
+                return TargetDecision(
+                    outcome="needs_human", reason="The selected existing MR is no longer eligible"
+                )
+            return TargetDecision(
+                ExecutionTarget(
+                    project.id,
+                    mr["source_branch"],
+                    mr.get("target_branch", project.default_branch),
+                    "issue_existing",
+                    (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha", ""),
+                    int(mr["iid"]),
+                )
+            )
+        if self.api.branch_exists(project.id, event.branch):
+            return TargetDecision(
+                outcome="needs_human",
+                reason="Issue branch exists without an unambiguous eligible MR; refusing overwrite",
+            )
+        return TargetDecision(
+            ExecutionTarget(project.id, event.branch, project.default_branch, "issue_new")
+        )

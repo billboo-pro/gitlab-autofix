@@ -1,0 +1,23 @@
+[Unit]
+Description=GitLab Autofix webhook receiver and workers
+Wants=network-online.target user@@UID@.service
+After=network-online.target user@@UID@.service
+
+[Service]
+Type=simple
+User=@USER@
+WorkingDirectory=@ROOT@
+ExecStart="@UV@" run --frozen --no-dev --project "@ROOT@" autofix serve
+Environment="PATH=@PATH@"
+Environment="XDG_RUNTIME_DIR=/run/user/@UID@"
+Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus"
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=30
+KillMode=control-group
+UMask=0077
+Nice=5
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target

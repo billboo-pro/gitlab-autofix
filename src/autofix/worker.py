@@ -1,0 +1,181 @@
+"""An Automation Job coordinates deep target, Agent Run and Publication modules."""
+
+import logging
+import threading
+from dataclasses import asdict
+
+from autofix.agent_runs import AgentRunError, AgentRuns
+from autofix.config import Settings
+from autofix.gitlab import GitLab
+from autofix.models import Identity, Job
+from autofix.publication import PublicationVerifier
+from autofix.review_comments import collect_current_review
+from autofix.runner import Runner
+from autofix.store import Store
+from autofix.targets import ExecutionTarget, TargetResolver
+from autofix.text import summary_text
+
+log = logging.getLogger(__name__)
+
+
+class Worker:
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        api: GitLab,
+        identity: Identity,
+        runs: AgentRuns,
+        stop: threading.Event,
+        *,
+        offline: bool = False,
+    ):
+        self.settings = settings
+        self.store = store
+        self.api = api
+        self.runs = runs
+        self.stop = stop
+        self.offline = offline
+        self.resolver = TargetResolver(api, identity)
+        self.publication = PublicationVerifier(api, identity)
+
+    def process(self, job: Job, slot: int, *, supervised: bool = False) -> None:
+        report = {
+            "root_cause": "",
+            "discussions": "",
+            "fix_applied": "",
+            "verification": "",
+            "attempted_solutions": [],
+            "publication": {"verified": False},
+            "previous_executions": self.store.history(job.event.resource, job.id),
+            "supervised": supervised,
+        }
+        log.info("Job %s started: %s", job.id, job.event.resource)
+        try:
+            if self._stopped(job):
+                self._finish(job, "canceled", report, "Stopped before execution")
+                return
+            project = self.settings.projects[job.event.project_id]
+            if self.offline:
+                target = ExecutionTarget(
+                    project.id,
+                    job.event.branch,
+                    project.default_branch,
+                    "issue_new"
+                    if job.event.kind == "issue_fix"
+                    else (
+                        "pipeline_report" if job.event.kind == "mr_success" else "pipeline_repair"
+                    ),
+                    mr_iid=job.event.iid if job.event.kind != "issue_fix" else None,
+                    pipeline_status=job.event.pipeline_status,
+                )
+            else:
+                decision = self.resolver.resolve(job, project)
+                if decision.target is None:
+                    self._finish(job, decision.outcome, report, decision.reason)
+                    return
+                target = decision.target
+            if not self.store.bind_target(job, target):
+                if self._stopped(job):
+                    self._finish(job, "canceled", report, "Canceled while resolving the target")
+                return
+            report.update(
+                {"report_only": target.report_only, "pipeline_current": target.pipeline_current}
+            )
+            if job.event.kind == "issue_fix":
+                report["issue_iid"] = job.event.iid
+                report["reused_mr"] = target.kind == "issue_existing"
+                report["reused_mr"] = target.kind == "issue_existing"
+            if target.mr_iid:
+                report["mr_iid"] = target.mr_iid
+                report["gitlab_url"] = self.api.link(project, "mr_fix", target.mr_iid)
+            else:
+                report["gitlab_url"] = self.api.link(project, "issue_fix", job.event.iid)
+            if self.settings.dry_run:
+                self._dry_run(job, target, slot, report)
+                return
+            if self._stopped(job):
+                self._finish(job, "canceled", report, "Canceled before execution admission")
+                return
+            if job.event.pipeline_id:
+                if not self.store.claim_pipeline(job):
+                    self._finish(job, "skipped", report, "Pipeline ID was already claimed")
+                    return
+                report["pipeline_claimed"] = True
+            review = None
+            if job.event.kind == "mr_fix" and target.kind == "pipeline_repair":
+                review = collect_current_review(
+                    self.api,
+                    project,
+                    target.mr_iid,
+                    job.event.pipeline_id,
+                    target.source_sha,
+                    secrets=self.settings.secrets,
+                )
+                report["current_review"] = review.evidence
+            completed = self.runs.execute(
+                job,
+                target,
+                slot,
+                publish=self.publication.deliver,
+                require_profile=supervised,
+                **({"current_review": review} if review is not None else {}),
+            )
+            report.update(completed.details)
+            summary = completed.output.summary
+            report.update(
+                {
+                    key: value
+                    for key, value in asdict(summary).items()
+                    if key not in {"outcome", "branch", "commit"}
+                }
+            )
+            report["agent_claim"] = {
+                "outcome": summary.outcome,
+                "branch": summary.branch,
+                "commit": summary.commit,
+            }
+            report.update(
+                {
+                    "log_path": str(completed.output.log_path),
+                    "peak_memory_mb": completed.output.peak_mb,
+                }
+            )
+            conclusion = completed.publication or self.publication.conclude(
+                job, target, project, completed.workspace, completed.base, summary
+            )
+            report["publication"] = conclusion.evidence
+            mr = conclusion.evidence.get("merge_request", {})
+            if mr.get("verified"):
+                report["mr_iid"] = mr["iid"]
+                report["gitlab_url"] = mr["url"]
+            self._finish(job, conclusion.outcome, report, conclusion.reason)
+        except Exception as exc:
+            log.exception("Job %s needs human review", job.id)
+            if isinstance(exc, AgentRunError):
+                report.update(exc.details)
+            reason = summary_text(str(exc), 1500, self.settings.secrets)
+            outcome = "canceled" if self._stopped(job) else "needs_human"
+            self._finish(job, outcome, report, reason)
+
+    def _stopped(self, job: Job) -> bool:
+        return self.stop.is_set() or self.store.cancel_requested(job.id)
+
+    def _finish(self, job: Job, status: str, report: dict, reason: str = "") -> None:
+        if reason:
+            report["reason"] = reason
+        report["requires_human_review"] = status in {"needs_human", "not_a_code_issue", "canceled"}
+        self.store.finish(job, status, report)
+        log.info("Job %s finished: %s (%s)", job.id, status, reason)
+
+    def _dry_run(self, job: Job, target: ExecutionTarget, slot: int, report: dict) -> None:
+        project = self.settings.projects[target.project_id]
+        path = self.settings.workspace_dir / f"{project.id}-{project.path.replace('/', '-')}-{slot}"
+        text = Runner(self.settings).prompt_for(job, target, path, base="DRY_RUN_NO_CHECKOUT")
+        logfile = self.settings.state_dir / "logs" / f"job-{job.id}-dry-run.log"
+        logfile.touch(mode=0o600)
+        logfile.write_text(text)
+        report.update({"eligibility_verified": not self.offline, "prompt_path": str(logfile)})
+        self._finish(
+            job, "dry_run", report, "No agent, commit, push or pipeline claim was performed"
+        )

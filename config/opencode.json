@@ -1,0 +1,56 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "snapshots": false,
+  "warming": false,
+  "mcp": {
+    "servers": {
+      "gitlab": {
+        "type": "local",
+        "command": ["npx", "-y", "@zereight/mcp-gitlab@2.3.7"],
+        "environment": {
+          "GITLAB_TOOLSETS": "core,issues,merge_requests,pipelines",
+          "GITLAB_DENIED_TOOLS_REGEX": "^(delete_.*|merge_merge_request|approve_merge_request|unapprove_merge_request|rebase_merge_request|execute_graphql|gitlab_api_request|.*_variables|.*_variable|.*pipeline_trigger.*|.*webhook.*)$"
+        },
+        "timeout": {"startup": 45000, "catalog": 30000, "execution": 120000}
+      }
+    }
+  },
+  "permissions": [
+    {"action": "question", "resource": "*", "effect": "deny"},
+    {"action": "subagent", "resource": "*", "effect": "deny"}
+  ],
+  "policies": [
+    {"action": "integration.use", "resource": "mcp:*", "effect": "deny"},
+    {"action": "integration.use", "resource": "mcp:gitlab", "effect": "allow"},
+    {"action": "tool.use", "resource": "question:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "subagent:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_merge_merge_request:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_approve_merge_request:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_unapprove_merge_request:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_delete_*:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_execute_graphql:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "gitlab_gitlab_api_request:*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*.env", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*.env.*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*.env.example", "effect": "allow"},
+    {"action": "tool.use", "resource": "read:~/.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "edit:~/.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*/.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "edit:*/.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "edit:.ssh/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:~/.config/opencode/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:*/.config/opencode/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "read:.config/opencode/*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *push*--force*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *push* -f*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *push*--mirror*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *push*--delete*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *push* +*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*git *send-pack*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*opencode run*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*sudo *", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*~/.ssh*", "effect": "deny"},
+    {"action": "tool.use", "resource": "shell:*/.ssh/*", "effect": "deny"}
+  ]
+}

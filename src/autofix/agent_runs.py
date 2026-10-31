@@ -1,0 +1,359 @@
+"""Own an Agent Run from pre-launch preparation through cancellation and teardown."""
+
+import logging
+import re
+import threading
+import uuid
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from autofix.config import Settings
+from autofix.models import Job
+from autofix.processes import Supervisor, kill_tagged, stop_scope
+from autofix.publication import PublicationResult
+from autofix.repair_checks import RepairChecks, RepairError, RepairProfile
+from autofix.review_comments import ReviewBriefing
+from autofix.runner import AgentError, Runner, RunResult
+from autofix.store import Store
+from autofix.targets import ExecutionTarget
+from autofix.test_databases import TestDatabases
+from autofix.workspaces import Workspaces
+
+log = logging.getLogger(__name__)
+
+
+class RunStopped(RuntimeError):
+    pass
+
+
+class RunRejected(RuntimeError):
+    pass
+
+
+class AgentRunError(RuntimeError):
+    def __init__(self, message: str, details: dict):
+        super().__init__(message)
+        self.details = details
+
+
+@dataclass(frozen=True)
+class CompletedRun:
+    output: RunResult
+    workspace: Path
+    base: str
+    details: dict
+    publication: PublicationResult | None = None
+
+
+class _Resources:
+    def __init__(self, marker: str, supervisor: Supervisor):
+        self.marker = marker
+        self.supervisor = supervisor
+        self.process = None
+        self.database = None
+        self.closed = False
+        self.lock = threading.RLock()
+
+    def attach(self, process) -> None:
+        with self.lock:
+            self.process = process
+            if self.closed:
+                # Cancellation can win between the pre-launch check and Popen.
+                self.supervisor.cleanup(self.marker, process)
+
+    def close(self, process=None) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            try:
+                self.stop_processes(process)
+            finally:
+                if self.database:
+                    self.database.close()
+
+    def stop_processes(self, process=None) -> None:
+        with self.lock:
+            self.supervisor.cleanup(self.marker, process or self.process)
+            self.process = None
+
+    def close_database(self) -> None:
+        with self.lock:
+            if self.database:
+                self.database.close()
+                self.database = None
+
+    def attach_database(self, lease) -> None:
+        with self.lock:
+            self.database = lease
+            if self.closed:
+                lease.close()
+
+
+class _StopSignal:
+    def __init__(self, manager: "AgentRuns", job_id: int):
+        self.manager = manager
+        self.job_id = job_id
+
+    def is_set(self) -> bool:
+        return self.manager.stopped or self.manager.store.cancel_requested(self.job_id)
+
+
+class AgentRuns:
+    def __init__(
+        self,
+        settings: Settings,
+        store: Store,
+        runner: Runner,
+        workspaces: Workspaces,
+        stop: threading.Event,
+        *,
+        supervisor: Supervisor | None = None,
+        test_databases: TestDatabases | None = None,
+    ):
+        self.settings = settings
+        self.store = store
+        self.runner = runner
+        self.workspaces = workspaces
+        self.stop_event = stop
+        self.supervisor = supervisor or Supervisor(settings.systemd_scope, settings.agent_memory_mb)
+        self.test_databases = test_databases or TestDatabases(settings)
+        self._active: dict[int, _Resources] = {}
+        self._lock = threading.RLock()
+        self._closed = False
+
+    @property
+    def stopped(self) -> bool:
+        return self._closed or self.stop_event.is_set()
+
+    @property
+    def scoped(self) -> bool:
+        return self.supervisor.scoped
+
+    def execute(
+        self,
+        job: Job,
+        target: ExecutionTarget,
+        slot: int,
+        *,
+        publish=None,
+        require_profile: bool = False,
+        current_review: ReviewBriefing | None = None,
+    ) -> CompletedRun:
+        marker = f"autofix-{uuid.uuid4().hex}"
+        resources = _Resources(marker, self.supervisor)
+        details: dict = {}
+        if current_review is not None:
+            details["current_review"] = current_review.evidence
+        signal = _StopSignal(self, job.id)
+        with self._lock:
+            if signal.is_set():
+                raise AgentRunError("Stopped before creating an agent", details)
+            self.store.set_run_marker(job.id, marker)
+            self._active[job.id] = resources
+        try:
+            project = self.settings.projects[target.project_id]
+            profile = RepairProfile.load(self.settings, target)
+            if require_profile and target.repair_resource and not profile:
+                raise RunRejected(
+                    "Supervised MR repair requires an operator-approved repair profile"
+                )
+            if profile:
+                details.update(
+                    {"managed_publication": True, "repair_profile_sha256": profile.digest}
+                )
+            if target.report_only:
+                workspace = self.settings.state_dir / "runtime" / f"{marker}-workspace"
+                workspace.mkdir(mode=0o700)
+                base = ""
+            else:
+                workspace, base = self.workspaces.prepare(
+                    project,
+                    slot,
+                    target.branch,
+                    issue=target.create_mr,
+                    marker=marker,
+                    **({"fresh": True} if profile else {}),
+                )
+                details["workspace"] = str(workspace)
+                if target.source_sha and base != target.source_sha:
+                    raise RunRejected("Source branch advanced; stale repair refused")
+                if profile:
+                    handoff = profile.prepare(workspace, base)
+                    if handoff:
+                        details["repair_handoff"] = handoff
+                    profile.preflight_files(workspace)
+            if signal.is_set():
+                raise RunStopped("Canceled during execution preparation")
+            if profile:
+                proof = self.runner.preflight(project, target, workspace, marker, signal)
+                if proof.get("verified") is not True:
+                    raise RunRejected("Worker MCP access was not verified; no agent launched")
+                details["worker_mcp_access"] = proof
+            lease = None
+            capability = ""
+            if not target.report_only and (not profile or profile.needs_postgres):
+                lease = self.test_databases.acquire(target.project_id, marker, signal)
+                if lease:
+                    resources.attach_database(lease)
+                    capability = lease.prepare(
+                        workspace,
+                        self.settings.vitest_workers,
+                        **({"browser": True} if profile and profile.has_browser else {}),
+                    )
+                    details["test_capability"] = lease.evidence
+                elif profile and profile.needs_postgres:
+                    raise RunRejected(
+                        "Required PostgreSQL test capability is unavailable; no agent launched"
+                    )
+            if signal.is_set():
+                raise RunStopped("Canceled during test capability preparation")
+            if target.repair_resource:
+                details["previous_repairs"] = self.store.history(target.repair_resource, job.id)
+                attempt = self.store.reserve_attempt(
+                    target.repair_resource, self.settings.max_mr_attempts
+                )
+                if attempt is None:
+                    raise RunRejected("MR repair attempt budget exhausted")
+                details.update(
+                    {"repair_attempt": attempt, "repair_limit": self.settings.max_mr_attempts}
+                )
+            prompt = self.runner.prompt_for(
+                job,
+                target,
+                workspace,
+                base=base,
+                previous_repairs=details.get("previous_repairs", []),
+                **({"current_review": current_review} if current_review is not None else {}),
+                **(
+                    {"managed_publication": True, "repair_context": profile.briefing}
+                    if profile
+                    else {}
+                ),
+            )
+            if capability:
+                prompt = capability + "\n" + prompt
+            output = self.runner.run(
+                job,
+                project,
+                workspace,
+                prompt,
+                marker,
+                signal,
+                report_only=target.report_only,
+                supervisor=self.supervisor,
+                on_start=resources.attach,
+                on_exit=resources.stop_processes if profile else resources.close,
+                **({"test_capability": lease} if lease else {}),
+                **({"managed_publication": True} if profile else {}),
+            )
+            details.update(
+                {
+                    **{
+                        key: value
+                        for key, value in asdict(output.summary).items()
+                        if key not in {"outcome", "branch", "commit"}
+                    },
+                    "agent_claim": {
+                        "outcome": output.summary.outcome,
+                        "branch": output.summary.branch,
+                        "commit": output.summary.commit,
+                    },
+                    "log_path": str(output.log_path),
+                    "peak_memory_mb": output.peak_mb,
+                }
+            )
+            if profile and output.summary.outcome == "published":
+                raise RunRejected(
+                    "Unchecked agent-owned publication is not authorized for this repair"
+                )
+            if profile and output.summary.outcome == "prepared":
+                if publish is None:
+                    raise RunRejected("Prepared repair has no worker-owned publisher")
+                # The agent's fixture contents are not independent verification evidence.
+                resources.close_database()
+                verification_lease = None
+                if profile.needs_postgres:
+                    verification_lease = self.test_databases.acquire(
+                        target.project_id, f"autofix-{uuid.uuid4().hex}", signal
+                    )
+                    if verification_lease:
+                        resources.attach_database(verification_lease)
+                checked = RepairChecks(self.settings).run(
+                    job,
+                    target,
+                    profile,
+                    workspace,
+                    base,
+                    marker,
+                    signal,
+                    # Reviewed upstream integration is not agent-authored scope; the
+                    # remote head must still be the authorized base for publication.
+                    scope_base=(details.get("repair_handoff") or {}).get("commit")
+                    if (details.get("repair_handoff") or {}).get("integration")
+                    else None,
+                    database=verification_lease,
+                    on_start=resources.attach,
+                )
+                details["worker_verification"] = checked.evidence
+                conclusion = publish(
+                    job, target, project, workspace, base, output.summary, checked, signal, marker
+                )
+                return CompletedRun(output, workspace, base, details, conclusion)
+            return CompletedRun(output, workspace, base, details)
+        except Exception as exc:
+            if isinstance(exc, AgentError):
+                details.update(exc.details)
+            if isinstance(exc, RepairError):
+                details["worker_verification"] = exc.evidence or {
+                    "verified": False,
+                    "reason": str(exc),
+                }
+            raise AgentRunError(str(exc), details) from exc
+        finally:
+            try:
+                resources.close()
+            finally:
+                self._remove_files(marker)
+                with self._lock:
+                    self._active.pop(job.id, None)
+
+    def _remove_files(self, marker: str) -> None:
+        if not re.fullmatch(r"autofix-[a-f0-9]{32}", marker):
+            return
+        (self.settings.state_dir / "runtime" / f"{marker}.json").unlink(missing_ok=True)
+        workspace = self.settings.state_dir / "runtime" / f"{marker}-workspace"
+        try:
+            workspace.rmdir()
+        except OSError:
+            pass  # Never recursively discard unexpected files or code workspaces.
+
+    @staticmethod
+    def cancel_job(store: Store, job_id: int) -> bool:
+        canceled = store.request_cancel(job_id)
+        if canceled is None:
+            return False
+        marker = canceled.get("run_marker")
+        if marker:
+            stop_scope(marker)
+            kill_tagged(marker)
+        return True
+
+    def recover(self) -> None:
+        for job in self.store.running_jobs():
+            marker = job.get("run_marker")
+            if marker:
+                stop_scope(marker)
+                kill_tagged(marker)
+                self._remove_files(marker)
+        for error in self.test_databases.recover():
+            log.warning("Test PostgreSQL cleanup deferred: %s", error)
+        self.store.recover()
+
+    def close(self) -> None:
+        with self._lock:
+            self._closed = True
+            self.stop_event.set()
+            active = list(self._active.values())
+        for resources in active:
+            resources.close()

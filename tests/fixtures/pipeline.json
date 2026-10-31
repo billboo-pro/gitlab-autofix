@@ -1,0 +1,19 @@
+{
+  "object_kind": "pipeline",
+  "project": {"id": 123, "path_with_namespace": "team/service"},
+  "user": {"id": 99, "username": "pipeline-triggerer-not-mr-author"},
+  "object_attributes": {
+    "id": 900,
+    "source": "merge_request_event",
+    "status": "failed",
+    "sha": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "ref": "fix/example"
+  },
+  "merge_request": {
+    "iid": 45,
+    "state": "opened",
+    "source_branch": "fix/example",
+    "source_project_id": 123,
+    "target_project_id": 123
+  }
+}
