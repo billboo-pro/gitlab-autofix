@@ -25,21 +25,33 @@ class Intake:
         self.projects = projects
         self.identity = identity
 
-    def accept(self, payload: dict, delivery_id: str = "") -> tuple[bool, str]:
+    def accept(self, payload: dict, delivery_id: str = "", *, receipt_id=None) -> tuple[bool, str]:
+        def ignored(reason, code, project_id=None):
+            self.store.finish_receipt(receipt_id, "ignored", code, reason, project_id=project_id)
+            return False, reason
+
         if payload.get("object_kind") not in {"pipeline", "issue"}:
-            return False, "unsupported event"
+            return ignored("unsupported event", "unsupported_event")
         project = payload.get("project")
         if not isinstance(project, dict):
-            return False, "missing project"
+            return ignored("missing project", "missing_project")
         project_id = identifier(project.get("id"), "project id")
         configured = self.projects.get(project_id)
         if not configured or project.get("path_with_namespace") != configured.path:
-            return False, "project not allowed"
+            return ignored("project not allowed", "project_not_allowed", project_id)
         decision = decide(payload, self.identity, project_id)
         if not decision.event:
-            return False, decision.reason
+            codes = {
+                "non-terminal pipeline": "pipeline_nonterminal",
+                "not an MR pipeline": "not_mr_pipeline",
+                "MR is not open": "mr_not_open",
+                "fork MRs are not supported": "fork_not_supported",
+            }
+            return ignored(decision.reason, codes.get(decision.reason, "event_ignored"), project_id)
         if decision.ready is None:
-            return self.store.enqueue_pipeline(decision.event), decision.reason
+            return self.store.enqueue_pipeline(
+                decision.event, receipt_id=receipt_id
+            ), decision.reason
         # Content hash also dedupes identical payloads resent with a different delivery header.
         semantic_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -51,5 +63,6 @@ class Intake:
             transition=decision.transition,
             updated_at=canonical_timestamp(decision.updated_at),
             delivery_key=key,
+            receipt_id=receipt_id,
         )
         return queued, decision.reason

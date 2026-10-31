@@ -1,9 +1,13 @@
 # GitLab Autofix
 
-A lightweight **webhook-only Flask backend** that runs OpenCode to implement eligible
+A lightweight **Flask automation backend** that runs OpenCode to implement eligible
 issues, repair failed/canceled MR pipelines, and report successful pipelines. Uses `uv`,
 SQLite and short-lived agents. No Redis, Docker requirement, periodic GitLab polling,
 reconciler or overall agent watchdog.
+
+An opt-in, authenticated **local monitoring backend** runs on a separate loopback port.
+It never adds dashboard routes to the public webhook listener. Its frontend is separate.
+See [local monitoring setup and integration](docs/monitoring-setup.md).
 
 **Starts with `DRY_RUN=true`. No live fix is launched until you explicitly enable it.**
 The neighboring reference scripts remain untouched.
@@ -244,12 +248,16 @@ before enabling or reconfiguring it. No MR attempt reset or automatic retry is p
 [Architecture/version boundary](docs/architecture.md) · [Domain glossary](GLOSSARY.md) ·
 [Verification policy](prompts/verification.md)
 
-V2's separate frontend, refined reports, monitoring APIs and storage are deferred until
-v1 is ready. No future dashboard API contract or database is implemented here.
+V2 work here is the dashboard monitoring API/backend; its frontend is a separate project.
+See the [monitoring requirements plan](docs/v2-monitoring-api-plan.md),
+[validated OpenAPI contract](docs/v2-monitoring-openapi.json) and
+[implemented local backend/setup guide](docs/monitoring-setup.md).
+Monitoring is disabled unless explicitly enabled; no frontend or remote access is included.
 
 ```bash
 uv run ruff check .
 uv run ruff format --check .
+uv run python scripts/validate_monitoring_contract.py
 uv run pytest
 uv build
 ```

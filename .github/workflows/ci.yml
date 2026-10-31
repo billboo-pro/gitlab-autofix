@@ -17,6 +17,7 @@ jobs:
       - run: uv sync --frozen
       - run: uv run ruff check .
       - run: uv run ruff format --check .
+      - run: uv run python scripts/validate_monitoring_contract.py
       - run: uv run pytest
       - run: bash -n deploy/setup.sh deploy/install-service.sh
       - run: uv build

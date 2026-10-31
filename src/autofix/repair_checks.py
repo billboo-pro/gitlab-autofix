@@ -665,8 +665,9 @@ class _CheckStop:
 class RepairChecks:
     """Run explicitly authorized checks after the agent stops, then bind their evidence."""
 
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, observation=None):
         self.settings = settings
+        self.observation = observation
         self.supervisor = Supervisor(
             settings.systemd_scope, min(settings.agent_memory_mb or 2048, 2048)
         )
@@ -700,6 +701,7 @@ class RepairChecks:
         }
         secrets = self.settings.secrets + (database.secrets if database else ())
         records = evidence["checks"]
+        registered_sources = []
         env = safe_environment()
         env.update(
             {
@@ -721,6 +723,15 @@ class RepairChecks:
             signal = _CheckStop(stop)
             timer = threading.Timer(600, signal.expired.set)
             timer.start()
+            logfile = out / f"command-{len(records)}.log"
+            registered_sources.append(("check_log", logfile, len(records) - 1))
+
+            def started(process):
+                if on_start:
+                    on_start(process)
+                if self.observation:
+                    self.observation.process_started(job.id, "worker_checks")
+
             try:
                 result = self.supervisor.run(
                     argv,
@@ -728,10 +739,13 @@ class RepairChecks:
                     env=env,
                     marker=marker,
                     stop=signal,
-                    log_path=out / f"command-{len(records)}.log",
+                    log_path=logfile,
                     log_limit=self.settings.log_max_bytes,
                     secrets=secrets,
-                    on_start=on_start,
+                    on_start=started,
+                    on_output=(lambda _data: self.observation.process_output(job.id))
+                    if self.observation
+                    else None,
                 )
                 record.update(
                     {
@@ -827,6 +841,12 @@ class RepairChecks:
                 report = out / f"vitest-{index}.json"
                 record = {**asdict(check), "passed": False, "exit": None}
                 records.append(record)
+                result_path = (
+                    out / f"browser-{index}" / "playwright.json"
+                    if check.kind == "browser"
+                    else report
+                )
+                registered_sources.append(("check_result", result_path, len(records) - 1))
                 if check.kind == "browser":
                     browser_report = out / f"browser-{index}" / "playwright.json"
                     code = run_command(
@@ -940,6 +960,8 @@ class RepairChecks:
         finally:
             retained_secrets = list(secrets)
             for registry in out.glob("browser-*/browser-secrets.jsonl"):
+                if self.observation:
+                    self.observation.register_private_file(job.id, registry)
                 if not registry.is_symlink() and registry.stat().st_size <= 4 * 1024 * 1024:
                     for line in registry.read_text().splitlines():
                         try:
@@ -967,3 +989,59 @@ class RepairChecks:
             receipt = out / "summary.json"
             receipt.touch(mode=0o600)
             receipt.write_text(json.dumps(evidence, indent=2))
+            if self.observation:
+                # Register only producer-selected roles after credential discovery and
+                # sanitization, including on cancellation/failure. Never scan arbitrary
+                # files in a workspace or publish internal summaries/credential registries.
+                for role, path, check_index in registered_sources:
+                    try:
+                        self.observation.register_file(
+                            job.id,
+                            role,
+                            path,
+                            display_name=(
+                                f"Required check {check_index + 1} {role.replace('_', ' ')}"
+                            ),
+                            check_index=check_index,
+                            secrets=tuple(retained_secrets),
+                        )
+                        if (
+                            role == "check_result"
+                            and path.name == "playwright.json"
+                            and path.is_file()
+                        ):
+                            self._screenshots(job.id, path, check_index, tuple(retained_secrets))
+                    except (OSError, RuntimeError):
+                        log.warning("Selected check evidence was withheld for job %s", job.id)
+                self.observation.register_private_file(job.id, receipt)
+
+    def _screenshots(self, job_id, report, check_index, secrets):
+        if report.is_symlink() or report.stat().st_size > 4 * 1024 * 1024:
+            return
+        try:
+            data = json.loads(report.read_text())
+        except (ValueError, OSError):
+            return
+        pending, inspected = [data], 0
+        while pending and inspected < 10000:
+            item = pending.pop()
+            inspected += 1
+            if isinstance(item, dict):
+                if item.get("contentType") == "image/png" and isinstance(item.get("path"), str):
+                    path = Path(item["path"])
+                    if not path.is_absolute():
+                        path = report.parent / path
+                    try:
+                        self.observation.register_file(
+                            job_id,
+                            "browser_failure_screenshot",
+                            path,
+                            display_name="Browser failure screenshot",
+                            check_index=check_index,
+                            secrets=secrets,
+                        )
+                    except (OSError, RuntimeError):
+                        pass  # An arbitrary attachment path never becomes downloadable.
+                pending.extend(item.values())
+            elif isinstance(item, list):
+                pending.extend(item[:1000])

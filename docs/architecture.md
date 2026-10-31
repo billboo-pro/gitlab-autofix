@@ -135,14 +135,36 @@ publication evidence, outcome and prior execution references. Agent claims and i
 GitLab push/MR verification are distinguishable. Reports are for operating/testing v1;
 they are not a frontend API contract.
 
-## V2 — separate monitoring project, deferred
+## V2 — monitoring backend, separate frontend
 
-V2 will use refined execution reports and further operational information for a separate
-frontend project. This repository remains the automation backend. Framework, APIs, access
-control, storage, projections and dashboard controls are intentionally undecided and are
-not implemented or designed as contracts in v1. Revisit them only after v1 is ready.
+V2 work in this repository is the dashboard monitoring API/backend. A separate frontend
+project will consume its interfaces; this repository remains the automation backend.
+The [monitoring plan](v2-monitoring-api-plan.md) and [contract](v2-monitoring-openapi.json)
+record the agreed local-only scope, login, observation and operator-control requirements.
+The operator subsequently confirmed v1 readiness and authorized implementation. The
+[local setup/integration guide](monitoring-setup.md) describes the implemented opt-in backend.
 
-## Explicit exclusions
+Initial monitoring uses a separate unforwarded loopback listener, not the existing
+public webhook surface. Remote dashboard setup and frontend implementation are deferred.
+
+The v2 module seams are:
+
+- `controls.py`: shared HTTP/CLI admission, durable retry bindings, audit and atomic effects.
+- `monitoring.py`: bounded snapshot DTOs, cursor/filter semantics and conservative legacy evidence.
+- `browser_auth.py` / `monitoring_app.py`: local account/session administration and the restricted
+  authenticated HTTP adapter, including CSRF and exact local host/origin guards.
+- `observation.py` / `evidence.py`: observed context/phases/output, producer-selected safe artifacts
+  and file ownership/integrity checks, collected even with the listener disabled.
+- `monitoring_storage.py` / `retention.py`: additive offline SQLite foundations and bounded pruning,
+  preserving budgets, claims, compact evidence and durable request/effect bindings.
+- `serving.py`: exactly one Runtime and separate restricted Flask/Waitress applications/ports;
+  ownership outlives admitted HTTP mutations, dispatcher shutdown and automation finalization.
+
+The original execution-target observation is retained separately from the operational target's
+subsequent publication association. Neither a delivered MR nor a passing check retroactively
+rewrites the original request or certifies full issue acceptance.
+
+## Explicit v1 exclusions
 
 No external notification delivery or retained notifier abstraction; no long-lived CI
 workflow tracker, reconciliation service, monitoring tables/endpoints or frontend files.

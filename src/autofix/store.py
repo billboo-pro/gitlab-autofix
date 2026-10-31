@@ -1,6 +1,9 @@
 """Operational SQLite state: queued work, pipeline claims, attempts and execution reports."""
 
+import fcntl
 import json
+import os
+import secrets
 import sqlite3
 import time
 import uuid
@@ -8,6 +11,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from autofix.models import Event, Job
+from autofix.monitoring_storage import SCHEMA_KEY
+from autofix.monitoring_storage import install as install_monitoring
 from autofix.targets import ExecutionTarget
 
 SCHEMA = """
@@ -65,22 +70,68 @@ def decode_report(value: str | None) -> dict:
 class Store:
     def __init__(self, path: Path):
         self.path = path
+        self.migration_backup = None
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-        with self.connect() as connection:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA)
-        with self.transaction() as connection:
-            columns = {row["name"] for row in connection.execute("PRAGMA table_info(jobs)")}
-            if "cancel_requested" not in columns:
-                connection.execute(
-                    "ALTER TABLE jobs ADD COLUMN cancel_requested INTEGER NOT NULL DEFAULT 0"
-                )
-            for column in ("target", "target_resource"):
-                if column not in columns:
-                    connection.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
-            self._migrate(connection)
-            self._migrate_targets(connection)
+        existed = path.exists()
+        if path.is_symlink():
+            raise RuntimeError("Refusing a symlinked operational database")
+        if self._needs_migration():
+            fd = os.open(
+                path.parent / "service.lock", os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600
+            )
+            with os.fdopen(fd, "a") as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError as exc:
+                    raise RuntimeError(
+                        "Schema migration requires the service to be stopped"
+                    ) from exc
+                # A concurrent offline initializer may already have completed it.
+                if self._needs_migration():
+                    if existed:
+                        self._backup()
+                    with self.connect() as connection:
+                        connection.execute("PRAGMA journal_mode=WAL")
+                    with self.transaction() as connection:
+                        for statement in SCHEMA.split(";"):
+                            if statement.strip():
+                                connection.execute(statement)
+                        columns = {
+                            row["name"] for row in connection.execute("PRAGMA table_info(jobs)")
+                        }
+                        if "cancel_requested" not in columns:
+                            connection.execute(
+                                "ALTER TABLE jobs ADD COLUMN cancel_requested "
+                                "INTEGER NOT NULL DEFAULT 0"
+                            )
+                        for column in ("target", "target_resource"):
+                            if column not in columns:
+                                connection.execute(f"ALTER TABLE jobs ADD COLUMN {column} TEXT")
+                        self._migrate(connection)
+                        self._migrate_targets(connection)
+                        install_monitoring(connection)
         path.chmod(0o600)
+
+    def _needs_migration(self):
+        if not self.path.exists():
+            return True
+        with self.connect() as connection:
+            if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
+                return True
+            keys = {row[0] for row in connection.execute("SELECT key FROM meta")}
+            return not {"schema:2", "schema:3", SCHEMA_KEY} <= keys
+
+    def _backup(self):
+        directory = self.path.parent / "backups"
+        if directory.is_symlink():
+            raise RuntimeError("Refusing a symlinked backup directory")
+        directory.mkdir(mode=0o700, exist_ok=True)
+        directory.chmod(0o700)
+        path = directory / f"autofix-{time.time_ns()}-{uuid.uuid4().hex}.sqlite3"
+        path.touch(mode=0o600, exist_ok=False)
+        with self.connect() as source, sqlite3.connect(path) as destination:
+            source.backup(destination)
+        self.migration_backup = path
 
     @contextmanager
     def connect(self):
@@ -104,6 +155,39 @@ class Store:
                 raise
             else:
                 connection.commit()
+
+    @contextmanager
+    def snapshot(self):
+        """One consistent read transaction for composite monitoring projections."""
+        with self.connect() as connection:
+            connection.execute("BEGIN")
+            try:
+                yield connection
+            finally:
+                connection.rollback()
+
+    def monitoring_key(self):
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO meta VALUES ('monitoring:cursor_key',?)",
+                (secrets.token_hex(32),),
+            )
+            return bytes.fromhex(
+                connection.execute(
+                    "SELECT value FROM meta WHERE key='monitoring:cursor_key'"
+                ).fetchone()[0]
+            )
+
+    @staticmethod
+    def active_for_resource(connection, resource):
+        return [
+            row["id"]
+            for row in connection.execute(
+                "SELECT id FROM jobs WHERE status IN ('queued','running') "
+                "AND (resource=? OR target_resource=?) ORDER BY id LIMIT 101",
+                (resource, resource),
+            )
+        ]
 
     @staticmethod
     def _migrate(connection) -> None:
@@ -178,32 +262,46 @@ class Store:
 
     @staticmethod
     def _enqueue(connection, event: Event, key: str) -> bool:
-        return bool(
-            connection.execute(
-                """INSERT OR IGNORE INTO jobs
+        cursor = connection.execute(
+            """INSERT OR IGNORE INTO jobs
                (dedupe_key, resource, branch_key, kind, event, created)
                VALUES (?, ?, ?, ?, ?, ?)""",
-                (
-                    key,
-                    event.resource,
-                    event.branch_key,
-                    event.kind,
-                    json.dumps(event.to_dict()),
-                    time.time(),
-                ),
-            ).rowcount
+            (
+                key,
+                event.resource,
+                event.branch_key,
+                event.kind,
+                json.dumps(event.to_dict()),
+                time.time(),
+            ),
         )
+        if cursor.rowcount:
+            connection.execute(
+                "INSERT INTO job_observations(job_id,origin) VALUES (?,?)",
+                (cursor.lastrowid, "manual" if key.startswith("manual:") else "unknown"),
+            )
+        return bool(cursor.rowcount)
 
     def enqueue(self, event: Event, key: str) -> bool:
         with self.transaction() as connection:
             return self._enqueue(connection, event, key)
 
-    def enqueue_pipeline(self, event: Event) -> bool:
+    def enqueue_pipeline(self, event: Event, *, receipt_id: str | None = None) -> bool:
         with self.transaction() as connection:
-            if connection.execute(
-                "SELECT 1 FROM pipeline_claims WHERE project_id=? AND pipeline_id=?",
+            claimed = connection.execute(
+                "SELECT job_id FROM pipeline_claims WHERE project_id=? AND pipeline_id=?",
                 (event.project_id, event.pipeline_id),
-            ).fetchone():
+            ).fetchone()
+            if claimed:
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "duplicate",
+                    "pipeline_claimed",
+                    "Pipeline already claimed",
+                    event=event,
+                    job_id=claimed["job_id"],
+                )
                 return False
             pending = connection.execute(
                 """SELECT id, status FROM jobs WHERE status IN ('queued','running')
@@ -217,11 +315,132 @@ class Store:
                         "UPDATE jobs SET event=?, kind=? WHERE id=?",
                         (json.dumps(event.to_dict()), event.kind, pending["id"]),
                     )
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "duplicate",
+                    "pipeline_pending",
+                    "Pipeline work already queued or running",
+                    event=event,
+                    job_id=pending["id"],
+                )
                 return False
             # A skipped running-job check does NOT claim the ID. A later webhook can reconsider it.
-            return self._enqueue(
-                connection, event, f"{event.pipeline_key}:check:{uuid.uuid4().hex}"
+            key = f"{event.pipeline_key}:check:{uuid.uuid4().hex}"
+            queued = self._enqueue(connection, event, key)
+            job_id = connection.execute(
+                "SELECT id FROM jobs WHERE dedupe_key=?", (key,)
+            ).fetchone()[0]
+            self._finish_receipt(
+                connection,
+                receipt_id,
+                "accepted",
+                "pipeline_admitted",
+                "MR pipeline queued",
+                event=event,
+                job_id=job_id,
             )
+            if receipt_id:
+                connection.execute(
+                    "UPDATE job_observations SET origin='webhook',receipt_id=? WHERE job_id=?",
+                    (receipt_id, job_id),
+                )
+            return queued
+
+    def begin_receipt(self, event_type=None):
+        receipt_id = str(uuid.uuid4())
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT INTO webhook_receipts(id,received,event_type) VALUES (?,?,?)",
+                (
+                    receipt_id,
+                    time.time(),
+                    event_type if event_type in {"pipeline", "issue"} else None,
+                ),
+            )
+        return receipt_id
+
+    def receipt_metadata(self, receipt_id, payload):
+        def safe_id(value):
+            if type(value) is int and 1 <= value < 2**63:
+                return value
+            if (
+                isinstance(value, str)
+                and len(value) <= 19
+                and value.isascii()
+                and value.isdigit()
+                and 1 <= int(value) < 2**63
+            ):
+                return int(value)
+            return None
+
+        kind = payload.get("object_kind")
+        kind = kind if isinstance(kind, str) and kind in {"issue", "pipeline"} else None
+        project = payload.get("project")
+        project_id = safe_id(project.get("id")) if isinstance(project, dict) else None
+        attrs = payload.get("object_attributes")
+        attrs = attrs if isinstance(attrs, dict) else {}
+        mr = payload.get("merge_request")
+        mr = mr if isinstance(mr, dict) else {}
+        iid = safe_id(attrs.get("iid") if kind == "issue" else mr.get("iid"))
+        resource = (
+            {
+                "project_id": project_id,
+                "resource_type": "issue" if kind == "issue" else "merge_request",
+                "resource_iid": iid,
+            }
+            if kind and project_id and iid
+            else None
+        )
+        pipeline_id = safe_id(attrs.get("id")) if kind == "pipeline" else None
+        with self.transaction() as connection:
+            connection.execute(
+                "UPDATE webhook_receipts SET event_type=?,project_id=?,resource=?,pipeline_id=? "
+                "WHERE id=? AND decision='pending'",
+                (
+                    kind,
+                    project_id,
+                    json.dumps(resource) if resource else None,
+                    pipeline_id,
+                    receipt_id,
+                ),
+            )
+
+    @staticmethod
+    def _finish_receipt(
+        connection, receipt_id, decision, code, reason, *, event=None, project_id=None, job_id=None
+    ):
+        if not receipt_id:
+            return
+        resource = None
+        if event:
+            project_id = event.project_id
+            resource = {
+                "project_id": event.project_id,
+                "resource_type": "issue" if event.kind == "issue_fix" else "merge_request",
+                "resource_iid": event.iid,
+            }
+        connection.execute(
+            "UPDATE webhook_receipts SET decision=?,reason_code=?,reason=?,"
+            "project_id=COALESCE(?,project_id),resource=COALESCE(?,resource),"
+            "pipeline_id=COALESCE(?,pipeline_id),event_type=COALESCE(?,event_type),job_id=? "
+            "WHERE id=? AND decision='pending'",
+            (
+                decision,
+                code,
+                reason,
+                project_id,
+                json.dumps(resource) if resource else None,
+                event.pipeline_id if event else None,
+                ("issue" if event.kind == "issue_fix" else "pipeline") if event else None,
+                job_id,
+                receipt_id,
+            ),
+        )
+
+    def finish_receipt(self, receipt_id, decision, code, reason, **metadata):
+        with self.transaction() as connection:
+            self._finish_receipt(connection, receipt_id, decision, code, reason, **metadata)
 
     def claim_pipeline(self, job: Job) -> bool:
         with self.transaction() as connection:
@@ -258,6 +477,7 @@ class Store:
         transition: bool = False,
         delivery_key: str = "",
         updated_at: str = "",
+        receipt_id: str | None = None,
     ) -> bool:
         with self.transaction() as connection:
             if (
@@ -266,11 +486,32 @@ class Store:
                     "INSERT OR IGNORE INTO deliveries VALUES (?, ?)", (delivery_key, time.time())
                 ).rowcount
             ):
+                binding = connection.execute(
+                    "SELECT job_id FROM issue_delivery_bindings WHERE delivery_key=?",
+                    (delivery_key,),
+                ).fetchone()
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "duplicate",
+                    "issue_delivery_duplicate",
+                    "Identical issue delivery already observed",
+                    event=event,
+                    job_id=binding["job_id"] if binding else None,
+                )
                 return False
             previous = connection.execute(
                 "SELECT * FROM issues WHERE resource=?", (event.resource,)
             ).fetchone()
             if previous and updated_at and previous["updated_at"] > updated_at:
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "ignored",
+                    "stale_issue_event",
+                    "Older issue state ignored",
+                    event=event,
+                )
                 return False
             if (
                 previous
@@ -279,6 +520,19 @@ class Store:
                 and updated_at
                 and previous["updated_at"] == updated_at
             ):
+                job = connection.execute(
+                    "SELECT id FROM jobs WHERE dedupe_key=?",
+                    (f"{event.resource}:cycle:{previous['cycle']}",),
+                ).fetchone()
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "duplicate",
+                    "issue_snapshot_duplicate",
+                    "Issue state timestamp already observed",
+                    event=event,
+                    job_id=job["id"] if job else None,
+                )
                 return False
             cycle = previous["cycle"] if previous else 0
             became_ready = ready and transition
@@ -289,11 +543,39 @@ class Store:
                    ready=excluded.ready, cycle=excluded.cycle, updated_at=excluded.updated_at""",
                 (event.resource, int(ready), cycle, updated_at),
             )
-            return (
+            queued = (
                 self._enqueue(connection, event, f"{event.resource}:cycle:{cycle}")
                 if became_ready
                 else False
             )
+            job = (
+                connection.execute(
+                    "SELECT id FROM jobs WHERE dedupe_key=?", (f"{event.resource}:cycle:{cycle}",)
+                ).fetchone()
+                if became_ready
+                else None
+            )
+            job_id = job["id"] if job else None
+            if delivery_key:
+                connection.execute(
+                    "INSERT OR IGNORE INTO issue_delivery_bindings VALUES (?,?)",
+                    (delivery_key, job_id),
+                )
+            self._finish_receipt(
+                connection,
+                receipt_id,
+                "accepted" if queued else "ignored",
+                "issue_admitted" if queued else "issue_state_recorded",
+                "Issue became ready" if queued else "Issue state recorded without new work",
+                event=event,
+                job_id=job_id,
+            )
+            if queued and receipt_id:
+                connection.execute(
+                    "UPDATE job_observations SET origin='webhook',receipt_id=? WHERE job_id=?",
+                    (receipt_id, job_id),
+                )
+            return queued
 
     def claim(self, *, key: str | None = None) -> Job | None:
         with self.transaction() as connection:
@@ -336,7 +618,37 @@ class Store:
                     job.id,
                 ),
             )
+            connection.execute(
+                "INSERT OR IGNORE INTO job_observations(job_id) VALUES (?)", (job.id,)
+            )
+            connection.execute(
+                "UPDATE job_observations SET target_observed=?,target_snapshot=? WHERE job_id=?",
+                (time.time(), json.dumps(target.to_dict()), job.id),
+            )
             return not busy
+
+    def record_observation(self, job_id, **values):
+        allowed = {
+            "phase",
+            "phase_observed",
+            "process_started",
+            "last_output",
+            "context",
+            "execution_mode",
+            "publication_observed",
+            "publication_method",
+        }
+        if not values or not values.keys() <= allowed:
+            raise ValueError("Unsupported execution observation")
+        with self.transaction() as connection:
+            connection.execute(
+                "INSERT OR IGNORE INTO job_observations(job_id) SELECT id FROM jobs WHERE id=?",
+                (job_id,),
+            )
+            fields = ", ".join(f"{key}=?" for key in values)
+            connection.execute(
+                f"UPDATE job_observations SET {fields} WHERE job_id=?", (*values.values(), job_id)
+            )
 
     def set_run_marker(self, job_id: int, marker: str) -> None:
         with self.connect() as connection:
@@ -363,53 +675,53 @@ class Store:
             connection.execute("DELETE FROM attempts WHERE resource=?", (resource,))
 
     def finish(self, job: Job, status: str, report: dict | str) -> None:
-        data = {"reason": report} if isinstance(report, str) else dict(report)
         with self.transaction() as connection:
-            row = connection.execute(
-                "SELECT cancel_requested, started, event, target, status FROM jobs WHERE id=?",
-                (job.id,),
-            ).fetchone()
-            if row["status"] not in {"queued", "running"}:
-                return  # A terminal record cannot be overwritten by late finalization.
-            target = json.loads(row["target"]) if row["target"] else None
-            if target:
-                publication = data.get("publication", {})
-                mr = publication.get("merge_request", {}) if isinstance(publication, dict) else {}
-                if mr.get("verified") and mr.get("iid"):
-                    target["mr_iid"] = int(mr["iid"])
-                data["execution_target"] = target
-                data["branch"] = target["branch"]
-                if target.get("mr_iid"):
-                    data["mr_iid"] = target["mr_iid"]
-                    connection.execute(
-                        "UPDATE jobs SET target=?, target_resource=? WHERE id=?",
-                        (
-                            json.dumps(target),
-                            f"mr:{target['project_id']}:{target['mr_iid']}",
-                            job.id,
-                        ),
-                    )
-            if row["cancel_requested"]:
-                status = "canceled"
-                data["requires_human_review"] = True
-                data["cancellation"] = (
-                    "Canceled by the operator; inspect any partial or published work"
+            data = self.finish_in_transaction(connection, job, status, report)
+        if data is not None:
+            self._write_report(job.id, data)
+
+    @staticmethod
+    def finish_in_transaction(connection, job, status, report):
+        """Finalize a queued cancellation in the same transaction as its control result."""
+        data = {"reason": report} if isinstance(report, str) else dict(report)
+        row = connection.execute(
+            "SELECT cancel_requested,started,event,target,status FROM jobs WHERE id=?", (job.id,)
+        ).fetchone()
+        if not row or row["status"] not in {"queued", "running"}:
+            return None  # A terminal record cannot be overwritten by late finalization.
+        target = json.loads(row["target"]) if row["target"] else None
+        if target:
+            publication = data.get("publication", {})
+            mr = publication.get("merge_request", {}) if isinstance(publication, dict) else {}
+            if mr.get("verified") and mr.get("iid"):
+                target["mr_iid"] = int(mr["iid"])
+            data["execution_target"] = target
+            data["branch"] = target["branch"]
+            if target.get("mr_iid"):
+                data["mr_iid"] = target["mr_iid"]
+                connection.execute(
+                    "UPDATE jobs SET target=?,target_resource=? WHERE id=?",
+                    (json.dumps(target), f"mr:{target['project_id']}:{target['mr_iid']}", job.id),
                 )
-            data.update(
-                {
-                    "schema_version": 1,
-                    "job_id": job.id,
-                    "event": json.loads(row["event"]),
-                    "outcome": status,
-                    "started": row["started"],
-                    "finished": time.time(),
-                }
-            )
-            connection.execute(
-                "UPDATE jobs SET status=?, result=?, finished=? WHERE id=?",
-                (status, json.dumps(data), data["finished"], job.id),
-            )
-        self._write_report(job.id, data)
+        if row["cancel_requested"]:
+            status = "canceled"
+            data["requires_human_review"] = True
+            data["cancellation"] = "Canceled by the operator; inspect any partial or published work"
+        data.update(
+            {
+                "schema_version": 1,
+                "job_id": job.id,
+                "event": json.loads(row["event"]),
+                "outcome": status,
+                "started": row["started"],
+                "finished": time.time(),
+            }
+        )
+        connection.execute(
+            "UPDATE jobs SET status=?,result=?,finished=? WHERE id=?",
+            (status, json.dumps(data), data["finished"], job.id),
+        )
+        return data
 
     def _write_report(self, job_id: int, data: dict) -> None:
         root = self.path.parent / "reports"

@@ -1,0 +1,557 @@
+"""One durable operator-control interface for HTTP and local CLI adapters.
+
+Request reservation precedes bounded dependency reads. Effects and historical results
+commit in one SQLite transaction. A retry consults the durable binding BEFORE admission
+guards or pipeline selection. Pending reservations are never automatically re-executed.
+"""
+
+import hashlib
+import json
+import logging
+import os
+import pwd
+import re
+import time
+import uuid
+from dataclasses import dataclass
+
+from autofix.models import Event, Job
+from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
+from autofix.processes import kill_tagged, stop_scope
+
+log = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class ControlReply:
+    status: int
+    body: dict
+
+
+def action_result(effect, message, **values):
+    result = {
+        "effect": effect,
+        "job_id": None,
+        "attempts_before": None,
+        "attempts_after": None,
+        "acknowledged_at": None,
+        "reason_code": None,
+        "message": message,
+        "applied_at": None,
+    }
+    result.update(values)
+    return result
+
+
+def local_actor():
+    identity = pwd.getpwuid(os.getuid())
+    return {"kind": "local_cli", "id": str(identity.pw_uid), "label": identity.pw_name}
+
+
+class OperatorControls:
+    def __init__(self, settings, store, api=None):
+        self.settings = settings
+        self.store = store
+        self.api = api
+
+    def _validate(self, kind, data, key, actor):
+        if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,128}", key):
+            raise APIError(
+                422,
+                "idempotency_key_required",
+                "Supply an opaque Idempotency-Key of 1 to 128 printable ASCII characters.",
+            )
+        expected = {
+            "start": {"project_id", "resource_type", "resource_iid"},
+            "reset_budget": {"project_id", "mr_iid"},
+            "cancel": {"job_id"},
+            "acknowledge": {"job_id"},
+        }
+        if (
+            kind not in expected
+            or not isinstance(data, dict)
+            or set(data) != expected[kind]
+            or (kind == "start" and data.get("resource_type") not in {"issue", "merge_request"})
+            or any(
+                type(data.get(name)) is not int or not 1 <= data[name] < 2**63
+                for name in expected.get(kind, set()) - {"resource_type"}
+            )
+        ):
+            raise APIError(422, "invalid_fields", "Supply only configured resource identifiers.")
+        if (
+            set(actor) != {"kind", "id", "label"}
+            or actor["kind"] not in {"dashboard_operator", "local_cli"}
+            or not isinstance(actor["id"], str)
+            or not 1 <= len(actor["id"]) <= 128
+            or not isinstance(actor["label"], str)
+            or not 1 <= len(actor["label"]) <= 256
+        ):
+            raise APIError(403, "actor_invalid", "Controls require a verified local actor.")
+
+    def _insert(self, connection, action_id, kind, data, actor):
+        resource, job_id = None, None
+        if kind == "start":
+            resource = dict(data)
+        elif kind == "reset_budget":
+            resource = {
+                "project_id": data["project_id"],
+                "resource_type": "merge_request",
+                "resource_iid": data["mr_iid"],
+            }
+        else:
+            job = connection.execute(
+                "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
+            ).fetchone()
+            if job:
+                job_id = data["job_id"]
+                event = object_json(job["event"])
+                if (
+                    type(event.get("project_id")) is int
+                    and event["project_id"] > 0
+                    and type(event.get("iid")) is int
+                    and event["iid"] > 0
+                    and event.get("kind") in {"issue_fix", "mr_fix", "mr_success"}
+                ):
+                    resource = {
+                        "project_id": event["project_id"],
+                        "resource_type": "issue"
+                        if event["kind"] == "issue_fix"
+                        else "merge_request",
+                        "resource_iid": event["iid"],
+                    }
+        result = action_result("pending", "Control request is being processed.", job_id=job_id)
+        connection.execute(
+            "INSERT INTO operator_actions(id,kind,state,actor,requested_resource,"
+            "project_id,job_id,requested,result,response_status) "
+            "VALUES (?,?,'pending',?,?,?,?,?,?,202)",
+            (
+                action_id,
+                kind,
+                json.dumps(actor),
+                json.dumps(resource) if resource else None,
+                resource["project_id"] if resource else None,
+                job_id,
+                time.time(),
+                json.dumps(result),
+            ),
+        )
+        return {
+            "action_id": action_id,
+            "state": "pending",
+            "job_id": job_id,
+            "replayed": False,
+            "result": result,
+            "observed_at": timestamp(now=True),
+        }
+
+    def _save(self, connection, action_id, key_hash, result, state, status, error=None):
+        body = {
+            "action_id": action_id,
+            "state": state,
+            "job_id": result["job_id"],
+            "replayed": False,
+            "result": result,
+            "observed_at": timestamp(now=True),
+        }
+        failure = (
+            {
+                "code": error.code,
+                "message": error.message,
+                "related_job_ids": error.related_job_ids,
+                "fields": error.fields,
+            }
+            if error
+            else None
+        )
+        payload = {"body": body, "error": failure, "status": status}
+        connection.execute(
+            "UPDATE operator_actions SET state=?,job_id=?,finished=?,result=?,"
+            "error=?,response_status=? WHERE id=?",
+            (
+                state,
+                result["job_id"],
+                time.time(),
+                json.dumps(result),
+                json.dumps(failure) if failure else None,
+                status,
+                action_id,
+            ),
+        )
+        if key_hash:
+            connection.execute(
+                "UPDATE control_requests SET state=?,response=?,response_status=? "
+                "WHERE key_hash=? AND action_id=?",
+                (state, json.dumps(payload), status, key_hash, action_id),
+            )
+        return payload
+
+    def _reject(self, connection, action_id, key_hash, error):
+        result = action_result("rejected", error.message, reason_code=error.code)
+        return self._save(connection, action_id, key_hash, result, "rejected", error.status, error)
+
+    @staticmethod
+    def _reply(payload, replayed=False):
+        body = payload["body"]
+        if payload["error"]:
+            error = payload["error"]
+            raise APIError(
+                payload["status"],
+                error["code"],
+                error["message"],
+                fields=error["fields"],
+                related_job_ids=error["related_job_ids"],
+                action_id=body["action_id"],
+            )
+        body["replayed"] = replayed
+        body["observed_at"] = timestamp(now=True)
+        return ControlReply(payload["status"], body)
+
+    def _busy(self, connection, data):
+        category = "issue" if data["resource_type"] == "issue" else "mr"
+        resource = f"{category}:{data['project_id']}:{data['resource_iid']}"
+        known = {resource}
+        if category == "issue":
+            known |= {
+                row[0]
+                for row in connection.execute(
+                    "SELECT DISTINCT target_resource FROM jobs "
+                    "WHERE resource=? AND target_resource IS NOT NULL",
+                    (resource,),
+                )
+            }
+        return sorted(
+            {
+                job_id
+                for target in known
+                for job_id in self.store.active_for_resource(connection, target)
+            }
+        )[:101]
+
+    def _select_event(self, data):
+        project_id, iid = data["project_id"], data["resource_iid"]
+        if data["resource_type"] == "issue":
+            return Event("issue_fix", project_id, iid, branch=f"fix/issue-{iid}")
+        if self.api is None:
+            raise APIError(
+                503, "dependency_unavailable", "MR pipeline selection is temporarily unavailable."
+            )
+        try:
+            mr = self.api.mr(project_id, iid)
+            pipelines = self.api.mr_pipelines(project_id, iid)
+            selected = max(pipelines, key=lambda item: int(item["id"])) if pipelines else None
+            if selected is None:
+                raise APIError(
+                    409, "pipeline_unavailable", "The MR has no observed pipeline to select."
+                )
+            if selected.get("status") not in {"success", "failed", "canceled"}:
+                raise APIError(
+                    409, "pipeline_nonterminal", "The latest selected MR pipeline is not terminal."
+                )
+            if not isinstance(mr.get("source_branch"), str) or not mr["source_branch"]:
+                raise ValueError("Missing observed branch")
+            status = selected["status"]
+            return Event(
+                "mr_success" if status == "success" else "mr_fix",
+                project_id,
+                iid,
+                int(selected["id"]),
+                selected.get("sha") or "",
+                mr["source_branch"],
+                status,
+            )
+        except APIError:
+            raise
+        except Exception:
+            raise APIError(
+                503, "dependency_unavailable", "MR pipeline selection is temporarily unavailable."
+            ) from None
+
+    def apply(self, kind, data, *, key, actor):
+        return self._apply(kind, data, key=key, actor=actor)
+
+    def _apply(self, kind, data, *, key, actor, selected_event=None):
+        # selected_event is the retained low-level Runtime.run_once seam for an
+        # already backend-selected Event. Neither HTTP nor ordinary CLI input
+        # exposes it. New supervised CLI requests use the normal selector too.
+        self._validate(kind, data, key, actor)
+        data = dict(data)
+        actor = {**actor, "label": display_text(actor["label"], self.settings, 256)}
+        key_hash = hashlib.sha256(key.encode()).hexdigest()
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {"kind": kind, "input": data}, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        replayed, payload = False, None
+        with self.store.transaction() as connection:
+            bound = connection.execute(
+                "SELECT * FROM control_requests WHERE key_hash=?", (key_hash,)
+            ).fetchone()
+            if bound:
+                if bound["fingerprint"] != fingerprint:
+                    action_id = str(uuid.uuid4())
+                    self._insert(connection, action_id, kind, data, actor)
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        None,
+                        APIError(
+                            409,
+                            "idempotency_conflict",
+                            "This request key is already bound to a different "
+                            "operation, subject or input.",
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        "UPDATE operator_actions SET replay_count=replay_count+1 WHERE id=?",
+                        (bound["action_id"],),
+                    )
+                    payload = json.loads(bound["response"])
+                    replayed = True
+            else:
+                action_id = str(uuid.uuid4())
+                body = self._insert(connection, action_id, kind, data, actor)
+                pending = {"body": body, "error": None, "status": 202}
+                connection.execute(
+                    "INSERT INTO control_requests VALUES (?,?,?,?,?,202)",
+                    (key_hash, fingerprint, action_id, "pending", json.dumps(pending)),
+                )
+                if "project_id" in data and data["project_id"] not in self.settings.projects:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(422, "project_not_allowed", "Choose a configured project."),
+                    )
+                elif kind == "start":
+                    busy = self._busy(connection, data)
+                    if busy:
+                        payload = self._reject(
+                            connection,
+                            action_id,
+                            key_hash,
+                            APIError(
+                                409,
+                                "target_busy",
+                                "Known work for this resource is already queued or running.",
+                                related_job_ids=busy,
+                            ),
+                        )
+        if payload:
+            return self._reply(payload, replayed)
+        error, event, export, marker = None, None, None, None
+        try:
+            event = selected_event or self._select_event(data) if kind == "start" else None
+        except APIError as exc:
+            error = exc
+        with self.store.transaction() as connection:
+            bound = connection.execute(
+                "SELECT * FROM control_requests WHERE key_hash=?", (key_hash,)
+            ).fetchone()
+            if bound["state"] != "pending":
+                payload = json.loads(bound["response"])
+            elif kind == "acknowledge":
+                row = connection.execute(
+                    "SELECT status,result,finished FROM jobs WHERE id=?", (data["job_id"],)
+                ).fetchone()
+                if row is None:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(404, "job_not_found", "Unknown automation job."),
+                    )
+                elif (
+                    row["status"] in {"queued", "running"}
+                    or (row["status"] not in OUTCOMES and row["finished"] is None)
+                    or object_json(row["result"]).get("requires_human_review") is not True
+                ):
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "attention_not_acknowledgeable",
+                            "Only finished work explicitly requiring human attention "
+                            "may be acknowledged.",
+                        ),
+                    )
+                else:
+                    connection.execute(
+                        "INSERT OR IGNORE INTO job_observations(job_id) VALUES (?)",
+                        (data["job_id"],),
+                    )
+                    old = connection.execute(
+                        "SELECT acknowledged FROM job_observations WHERE job_id=?",
+                        (data["job_id"],),
+                    ).fetchone()[0]
+                    seen = old if old is not None else time.time()
+                    connection.execute(
+                        "UPDATE job_observations SET acknowledged=COALESCE(acknowledged,?) "
+                        "WHERE job_id=?",
+                        (seen, data["job_id"]),
+                    )
+                    result = action_result(
+                        "already_acknowledged" if old is not None else "acknowledged",
+                        "Attention was marked seen; the outcome and blocker are unchanged.",
+                        job_id=data["job_id"],
+                        acknowledged_at=timestamp(seen),
+                        applied_at=timestamp(now=True),
+                    )
+                    payload = self._save(
+                        connection,
+                        action_id,
+                        key_hash,
+                        result,
+                        "no_op" if old is not None else "applied",
+                        200,
+                    )
+            elif kind == "cancel":
+                row = connection.execute(
+                    "SELECT * FROM jobs WHERE id=?", (data["job_id"],)
+                ).fetchone()
+                if row is None:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(404, "job_not_found", "Unknown automation job."),
+                    )
+                elif row["status"] not in {"queued", "running"}:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "job_terminal",
+                            "A new cancellation is only valid for queued or running work.",
+                        ),
+                    )
+                else:
+                    job = Job(row["id"], row["dedupe_key"], Event(**json.loads(row["event"])))
+                    connection.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job.id,))
+                    if row["status"] == "queued":
+                        export = self.store.finish_in_transaction(
+                            connection, job, "canceled", "Canceled before an agent was started"
+                        )
+                    elif not row["cancel_requested"]:
+                        marker = row["run_marker"]
+                    result = action_result(
+                        "cancellation_requested",
+                        "Cancellation requested; partial or published work is not rolled back.",
+                        job_id=job.id,
+                        applied_at=timestamp(now=True),
+                    )
+                    payload = self._save(
+                        connection,
+                        action_id,
+                        key_hash,
+                        result,
+                        "no_op" if row["cancel_requested"] else "applied",
+                        202,
+                    )
+            elif kind == "reset_budget":
+                resource = f"mr:{data['project_id']}:{data['mr_iid']}"
+                busy = self.store.active_for_resource(connection, resource)
+                if busy:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "target_busy",
+                            "Known MR work is queued or running; the budget was not reset.",
+                            related_job_ids=busy,
+                        ),
+                    )
+                else:
+                    count = connection.execute(
+                        "SELECT count FROM attempts WHERE resource=?", (resource,)
+                    ).fetchone()
+                    before = count[0] if count else 0
+                    connection.execute("DELETE FROM attempts WHERE resource=?", (resource,))
+                    result = action_result(
+                        "budget_reset" if before else "already_zero",
+                        "MR budget reset; no job was launched.",
+                        attempts_before=before,
+                        attempts_after=0,
+                        applied_at=timestamp(now=True),
+                    )
+                    payload = self._save(
+                        connection,
+                        action_id,
+                        key_hash,
+                        result,
+                        "applied" if before else "no_op",
+                        200,
+                    )
+            elif error:
+                payload = self._reject(connection, action_id, key_hash, error)
+            else:
+                busy = self._busy(connection, data)
+                if busy:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "target_busy",
+                            "Known work for this resource is already queued or running.",
+                            related_job_ids=busy,
+                        ),
+                    )
+                else:
+                    job_key = f"manual:{event.resource}:{action_id}"
+                    self.store._enqueue(connection, event, job_key)
+                    job_id = connection.execute(
+                        "SELECT id FROM jobs WHERE dedupe_key=?", (job_key,)
+                    ).fetchone()[0]
+                    connection.execute(
+                        "UPDATE job_observations SET origin='manual',action_id=? WHERE job_id=?",
+                        (action_id, job_id),
+                    )
+                    result = action_result(
+                        "queued",
+                        "Work queued; execution admission remains pending.",
+                        job_id=job_id,
+                        applied_at=timestamp(now=True),
+                    )
+                    payload = self._save(connection, action_id, key_hash, result, "applied", 202)
+        if export:
+            try:
+                self.store._write_report(data["job_id"], export)
+            except OSError:
+                log.warning(
+                    "Cancellation report remains durable in SQLite; file export unavailable"
+                )
+        if marker and re.fullmatch(r"autofix-[a-f0-9]{32}", marker):
+            stop_scope(marker)
+            kill_tagged(marker)
+        return self._reply(payload)
+
+    def interrupt_pending(self):
+        """Called only after acquiring Runtime ownership, before any workers start."""
+        with self.store.transaction() as connection:
+            pending = connection.execute(
+                "SELECT key_hash,action_id FROM control_requests WHERE state='pending'"
+            ).fetchall()
+            for row in pending:
+                error = APIError(
+                    409,
+                    "action_interrupted",
+                    "Control processing was interrupted; use a new deliberate request and key.",
+                )
+                result = action_result("interrupted", error.message, reason_code=error.code)
+                self._save(
+                    connection, row["action_id"], row["key_hash"], result, "interrupted", 409, error
+                )
+            connection.execute(
+                "UPDATE webhook_receipts SET decision='interrupted',"
+                "reason_code='intake_interrupted',"
+                "reason='Intake stopped before its decision committed' WHERE decision='pending'"
+            )

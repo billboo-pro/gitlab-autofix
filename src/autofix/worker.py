@@ -2,12 +2,14 @@
 
 import logging
 import threading
+import time
 from dataclasses import asdict
 
 from autofix.agent_runs import AgentRunError, AgentRuns
 from autofix.config import Settings
 from autofix.gitlab import GitLab
 from autofix.models import Identity, Job
+from autofix.observation import ExecutionObservation
 from autofix.publication import PublicationVerifier
 from autofix.review_comments import collect_current_review
 from autofix.runner import Runner
@@ -36,8 +38,9 @@ class Worker:
         self.runs = runs
         self.stop = stop
         self.offline = offline
-        self.resolver = TargetResolver(api, identity)
-        self.publication = PublicationVerifier(api, identity)
+        self.observation = ExecutionObservation(settings, store)
+        self.resolver = TargetResolver(api, identity, observe=self.observation.context)
+        self.publication = PublicationVerifier(api, identity, observation=self.observation)
 
     def process(self, job: Job, slot: int, *, supervised: bool = False) -> None:
         report = {
@@ -52,6 +55,8 @@ class Worker:
         }
         log.info("Job %s started: %s", job.id, job.event.resource)
         try:
+            self.observation.mode(job)
+            self.observation.phase(job, "resolving_target")
             if self._stopped(job):
                 self._finish(job, "canceled", report, "Stopped before execution")
                 return
@@ -145,6 +150,8 @@ class Worker:
                 job, target, project, completed.workspace, completed.base, summary
             )
             report["publication"] = conclusion.evidence
+            if conclusion.evidence.get("commit") or conclusion.evidence.get("owner") == "worker":
+                self.store.record_observation(job.id, publication_observed=time.time())
             mr = conclusion.evidence.get("merge_request", {})
             if mr.get("verified"):
                 report["mr_iid"] = mr["iid"]
@@ -162,6 +169,7 @@ class Worker:
         return self.stop.is_set() or self.store.cancel_requested(job.id)
 
     def _finish(self, job: Job, status: str, report: dict, reason: str = "") -> None:
+        self.observation.phase(job, "finalizing")
         if reason:
             report["reason"] = reason
         report["requires_human_review"] = status in {"needs_human", "not_a_code_issue", "canceled"}
@@ -175,6 +183,7 @@ class Worker:
         logfile = self.settings.state_dir / "logs" / f"job-{job.id}-dry-run.log"
         logfile.touch(mode=0o600)
         logfile.write_text(text)
+        self.observation.register_private_file(job.id, logfile)
         report.update({"eligibility_verified": not self.offline, "prompt_path": str(logfile)})
         self._finish(
             job, "dry_run", report, "No agent, commit, push or pipeline claim was performed"

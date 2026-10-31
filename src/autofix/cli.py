@@ -12,10 +12,9 @@ import uuid
 from dataclasses import replace
 from pathlib import Path
 
-from autofix.agent_runs import AgentRuns
 from autofix.config import ConfigError, Settings
+from autofix.controls import OperatorControls, local_actor
 from autofix.gitlab import GitLab
-from autofix.models import Event
 from autofix.runtime import Runtime
 from autofix.store import Store
 from autofix.text import configure_logging, redact
@@ -38,16 +37,40 @@ def parser() -> argparse.ArgumentParser:
         "cancel", help="Cancel queued/running work and stop owned processes"
     )
     cancel.add_argument("job_id", type=int)
+    cancel.add_argument(
+        "--idempotency-key", help="Reuse only to retry the identical operator intent"
+    )
+    acknowledge = commands.add_parser(
+        "acknowledge", help="Mark finished human-required work seen, not resolved"
+    )
+    acknowledge.add_argument("job_id", type=int)
+    acknowledge.add_argument("--idempotency-key")
     run = commands.add_parser("run", help="Queue a manual run, or execute one MR with --once")
     run.add_argument("kind", choices=("mr", "issue"))
     run.add_argument("iid", type=int)
     run.add_argument("--project", type=int)
+    run.add_argument("--idempotency-key")
     run.add_argument(
         "--once", action="store_true", help="Execute only this MR with the receiver stopped"
     )
     reset = commands.add_parser("reset-attempts", help="Reset a reviewed MR's repair budget")
     reset.add_argument("iid", type=int)
     reset.add_argument("--project", type=int)
+    reset.add_argument("--idempotency-key")
+    monitoring = commands.add_parser(
+        "monitoring", help="Local dashboard account administration and offline migration"
+    )
+    monitoring_commands = monitoring.add_subparsers(dest="monitoring_command", required=True)
+    monitoring_commands.add_parser(
+        "migrate", help="Upgrade operational SQLite offline, taking a private backup"
+    )
+    account = monitoring_commands.add_parser(
+        "account-create", help="Provision the single local account; hidden password prompts"
+    )
+    account.add_argument("--username", required=True)
+    monitoring_commands.add_parser(
+        "password-reset", help="Replace the password locally and revoke every browser session"
+    )
     commands.add_parser("doctor", help="Check tooling/configuration without starting an agent")
     commands.add_parser("service-template", help="Print the systemd unit; never runs sudo")
     postgres = commands.add_parser(
@@ -87,38 +110,46 @@ def api_for(settings: Settings) -> GitLab:
     return GitLab(settings.gitlab_url, settings.gitlab_token)
 
 
-def serve(settings: Settings, args) -> None:
-    from waitress import create_server
+def service_running(settings):
+    try:
+        with (settings.state_dir / "service.lock").open("r") as lock:
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                return True
+    except FileNotFoundError:
+        pass
+    return False
 
-    from autofix.app import create_app
+
+def serve(settings: Settings, args) -> None:
+    from autofix.serving import HTTPServing
 
     runtime = Runtime(settings, offline=args.offline, offline_user_id=args.user_id)
-    server = None
-
-    def interrupt(_signal, _frame):
-        raise KeyboardInterrupt
-
-    signal.signal(signal.SIGTERM, interrupt)
+    serving = None
+    previous = {}
     try:
-        runtime.start()
-        server = create_server(
-            create_app(settings, runtime.intake, runtime.healthy),
-            host=settings.host,
-            port=settings.port,
-            threads=4,
-            clear_untrusted_proxy_headers=True,
-        )
-        print(
-            f"Listening on http://{settings.host}:{settings.port} (dry_run={settings.dry_run})",
-            flush=True,
-        )
-        server.run()
+        serving = HTTPServing.for_runtime(runtime)
+        for sig in (signal.SIGINT, signal.SIGTERM):
+            previous[sig] = signal.getsignal(sig)
+            signal.signal(sig, lambda *_: serving.request_stop())
+        serving.start()
+        for name, address in serving.addresses.items():
+            print(
+                f"{name}: http://{address[0]}:{address[1]} (dry_run={settings.dry_run})", flush=True
+            )
+        serving.wait()
     except KeyboardInterrupt:
         pass
     finally:
-        if server:
-            server.close()
-        runtime.stop()
+        try:
+            if serving:
+                serving.stop()
+            else:
+                runtime.stop()
+        finally:
+            for sig, handler in previous.items():
+                signal.signal(sig, handler)
 
 
 def service_template(settings: Settings) -> str:
@@ -254,57 +285,98 @@ def dispatch(settings: Settings, args) -> None:
     if args.command == "serve":
         serve(settings, args)
         return
+    if (
+        args.command == "monitoring"
+        and args.monitoring_command == "migrate"
+        and service_running(settings)
+    ):
+        raise ConfigError("Offline migration requires the service to be stopped")
     settings.prepare_state()
     store = Store(settings.db_path)
-    if args.command == "status":
+    if args.command == "monitoring":
+        from autofix.browser_auth import BrowserAuthentication
+
+        if args.monitoring_command == "migrate":
+            print(
+                f"Migration complete; backup: {store.migration_backup}"
+                if store.migration_backup
+                else "Schema is current; no migration or backup was needed"
+            )
+            return
+        password = getpass.getpass("New local dashboard password (12+ characters): ")
+        if password != getpass.getpass("Confirm new password: "):
+            raise ConfigError("Passwords did not match; account state was not changed")
+        authentication = BrowserAuthentication(store)
+        if args.monitoring_command == "account-create":
+            authentication.provision(args.username, password)
+            print("Local dashboard account created; no HTTP listener was enabled")
+        else:
+            authentication.reset_password(password)
+            print("Local dashboard password replaced; all browser sessions revoked")
+    elif args.command == "status":
         print(json.dumps(store.status(max(1, args.limit)), indent=2))
     elif args.command == "report":
         report = store.report(args.job_id)
         if report is None:
             raise ConfigError("Unknown job ID")
         print(json.dumps(report, indent=2))
-    elif args.command == "cancel":
-        if not AgentRuns.cancel_job(store, args.job_id):
-            raise ConfigError("Job is unknown or no longer queued/running")
-        print("Cancellation requested. Partial/published work is preserved for review.")
+    elif args.command in {"cancel", "acknowledge"}:
+        reply = OperatorControls(settings, store).apply(
+            args.command,
+            {"job_id": args.job_id},
+            key=args.idempotency_key or str(uuid.uuid4()),
+            actor=local_actor(),
+        )
+        print(f"Action {reply.body['action_id']}: {reply.body['result']['message']}")
     elif args.command == "reset-attempts":
         project = project_for(settings, args.project)
-        store.reset_attempts(f"mr:{project.id}:{args.iid}")
-        print("MR budget reset; no job was launched")
+        reply = OperatorControls(settings, store).apply(
+            "reset_budget",
+            {"project_id": project.id, "mr_iid": args.iid},
+            key=args.idempotency_key or str(uuid.uuid4()),
+            actor=local_actor(),
+        )
+        print(f"Action {reply.body['action_id']}: {reply.body['result']['message']}")
     elif args.command == "run":
         if args.iid < 1:
             raise ConfigError("IID must be positive")
         if args.once and args.kind != "mr":
             raise ConfigError("--once is restricted to supervised MR runs")
         project = project_for(settings, args.project)
-        api = api_for(settings)
-        if args.kind == "issue":
-            event = Event("issue_fix", project.id, args.iid, branch=f"fix/issue-{args.iid}")
-        else:
-            mr = api.mr(project.id, args.iid)
-            pipelines = api.mr_pipelines(project.id, args.iid)
-            latest = max(pipelines, key=lambda item: int(item["id"])) if pipelines else None
-            if not latest or latest.get("status") not in {"success", "failed", "canceled"}:
-                raise ConfigError("The latest MR pipeline is not a supported terminal status")
-            status = latest["status"]
-            event = Event(
-                "mr_success" if status == "success" else "mr_fix",
-                project.id,
-                args.iid,
-                int(latest["id"]),
-                latest["sha"],
-                mr["source_branch"],
-                status,
+        if not args.once:
+            if not service_running(settings):
+                raise ConfigError("Queue-only starts require the existing service to be running")
+            controls = OperatorControls(
+                settings, store, api_for(settings) if args.kind == "mr" else None
             )
-        key = f"manual:{event.resource}:{uuid.uuid4().hex}"
+            reply = controls.apply(
+                "start",
+                {
+                    "project_id": project.id,
+                    "resource_type": "issue" if args.kind == "issue" else "merge_request",
+                    "resource_iid": args.iid,
+                },
+                key=args.idempotency_key or str(uuid.uuid4()),
+                actor=local_actor(),
+            )
+            print(
+                f"Action {reply.body['action_id']}: job {reply.body['job_id']} queued; "
+                "execution admission remains pending."
+            )
+            return
+        if args.idempotency_key:
+            raise ConfigError(
+                "--idempotency-key is for queue-only starts, not supervised --once execution"
+            )
         if args.once:
             runtime = Runtime(settings)
+            runtime.controls.api = api_for(settings)
             previous = {}
             try:
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     previous[sig] = signal.getsignal(sig)
                     signal.signal(sig, lambda *_: runtime.stop_event.set())
-                report = runtime.run_once(event, key)
+                report = runtime.run_manual_once(project.id, args.iid)
             finally:
                 runtime.stop()
                 for sig, handler in previous.items():
@@ -315,11 +387,6 @@ def dispatch(settings: Settings, args) -> None:
                     "One-shot requires review; inspect its report before restarting automation"
                 )
             return
-        store.enqueue(event, key)
-        print(
-            f"Queued {event.resource}; service re-checks eligibility and budget. "
-            "This explicit run may reconsider a claimed pipeline."
-        )
 
 
 def main() -> None:

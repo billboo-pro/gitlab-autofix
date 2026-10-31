@@ -155,6 +155,12 @@ class Settings:
     log_max_bytes: int = 20 * 1024 * 1024
     log_retention_days: int = 14
     test_postgres: PostgresConfig | None = None
+    monitoring_enabled: bool = False
+    monitoring_port: int = 5001
+    monitoring_origins: tuple[str, ...] = ()
+    receipt_retention_days: int = 30
+    action_retention_days: int = 0
+    report_retention_days: int = 0
 
     @property
     def db_path(self) -> Path:
@@ -225,7 +231,50 @@ class Settings:
             log_max_bytes=integer("LOG_MAX_BYTES", 20 * 1024 * 1024),
             log_retention_days=integer("LOG_RETENTION_DAYS", 14),
             test_postgres=postgres,
+            monitoring_enabled=boolean(get("MONITORING_ENABLED", "false"), "MONITORING_ENABLED"),
+            monitoring_port=integer("MONITORING_PORT", 5001),
+            monitoring_origins=tuple(
+                part.strip() for part in get("MONITORING_ORIGINS").split(",") if part.strip()
+            ),
+            receipt_retention_days=integer("RECEIPT_RETENTION_DAYS", 30),
+            action_retention_days=integer("ACTION_RETENTION_DAYS", 0, 0),
+            report_retention_days=integer("REPORT_RETENTION_DAYS", 0, 0),
         )
+
+    def validate_monitoring(self):
+        if not self.monitoring_enabled:
+            return
+        if (
+            type(self.monitoring_port) is not int
+            or not 1 <= self.monitoring_port <= 65535
+            or self.monitoring_port == self.port
+        ):
+            raise ConfigError("MONITORING_PORT must be a valid separate local port")
+        if not self.monitoring_origins:
+            raise ConfigError("Enabled monitoring requires explicit MONITORING_ORIGINS")
+        for origin in self.monitoring_origins:
+            try:
+                parsed = urlsplit(origin)
+                port = parsed.port
+            except ValueError as exc:
+                raise ConfigError(
+                    "MONITORING_ORIGINS must contain exact local HTTP origins"
+                ) from exc
+            if (
+                parsed.scheme != "http"
+                or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+                or parsed.username
+                or parsed.password
+                or parsed.path
+                or parsed.query
+                or parsed.fragment
+                or (port is not None and not 1 <= port <= 65535)
+                or port == self.port
+                or origin != f"http://{parsed.netloc}"
+            ):
+                raise ConfigError(
+                    "MONITORING_ORIGINS must contain exact local HTTP origins on non-webhook ports"
+                )
 
     def validate_service(self, *, offline: bool = False) -> None:
         if len(self.webhook_secret) < 32:

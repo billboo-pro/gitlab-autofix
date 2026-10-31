@@ -1,0 +1,426 @@
+{
+  "openapi": "3.1.2",
+  "info": {
+    "title": "Autofix local monitoring interface",
+    "version": "1.0.0",
+    "description": "Implemented opt-in local monitoring contract. One local operator, a separate loopback listener, and a same-origin local frontend proxy. Product v2 introduces this first /api/v1 contract. Internal reports, credentials, filesystem paths and GitLab tokens are not public DTOs. See monitoring-setup.md for provisioning, proxy and verification requirements."
+  },
+  "servers": [{"url": "/api/v1", "description": "Local frontend proxy or direct loopback listener; never the public webhook listener"}],
+  "security": [{"browser_session": []}],
+  "x-review-status": "Planning baseline approved in Q51; v1 readiness and implementation separately authorized; full contract/schema/example validation is a development and CI gate",
+  "x-local-only": true,
+  "x-max-json-request-bytes": 16384,
+  "tags": [{"name": "Auth"}, {"name": "Monitoring"}, {"name": "Jobs"}, {"name": "Evidence"}, {"name": "Budgets"}, {"name": "Intake"}, {"name": "Actions"}],
+  "paths": {
+    "/auth/session": {
+      "get": {
+        "operationId": "get_session", "tags": ["Auth"], "security": [],
+        "summary": "Bootstrap browser authentication or inspect the current login",
+        "description": "Anonymous access reveals login state and a session-bound CSRF token, never operational data. Establishes an anonymous HttpOnly browser cookie when needed. Authenticated sessions survive backend restarts; there is no server idle or absolute expiry. Browser closing may clear the session cookie.",
+        "responses": {"200": {"$ref": "#/components/responses/Session"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/auth/login": {
+      "post": {
+        "operationId": "login", "tags": ["Auth"], "summary": "Sign in with the locally provisioned account",
+        "security": [{"browser_session": [], "csrf_header": []}],
+        "description": "Use the anonymous bootstrap cookie and CSRF token from GET /auth/session. Successful login rotates session identity and CSRF material. Invalid username/password uses a generic 401; throttling uses 429. No signup, email, recovery or GitLab-login flow.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LoginInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/LoginSession"}, "401": {"$ref": "#/components/responses/Error"}, "429": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/auth/logout": {
+      "post": {
+        "operationId": "logout", "tags": ["Auth"], "summary": "Revoke the current server-backed login session",
+        "security": [{"browser_session": [], "csrf_header": []}],
+        "description": "Clear the browser cookie and revoke its server record. This does not cancel already-admitted work. Local CLI password reset revokes all sessions.",
+        "responses": {"204": {"description": "Session revoked", "headers": {"Set-Cookie": {"$ref": "#/components/headers/SessionCookie"}, "Cache-Control": {"$ref": "#/components/headers/NoStore"}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/overview": {
+      "get": {
+        "operationId": "get_overview", "tags": ["Monitoring"], "summary": "Current queue, activity and attention summary",
+        "description": "Poll approximately every two seconds. Normal connected-operation status freshness is at most five seconds. Frontend snapshots become stale/disconnected when fresh requests fail; a new response timestamp is not proof of agent progress.",
+        "responses": {"200": {"description": "Observed overview", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Overview"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/health": {
+      "get": {
+        "operationId": "get_health", "tags": ["Monitoring"], "summary": "Current local runtime health and capacity",
+        "description": "200 can contain degraded health. Liveness does not certify agent progress, GitLab connectivity or repair correctness. No resource-history graphs or automatic recovery. This authenticated local endpoint is distinct from the existing public /healthz.",
+        "responses": {"200": {"description": "Observed health", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/projects": {
+      "get": {
+        "operationId": "list_projects", "tags": ["Monitoring"], "summary": "Safe configured-project choices",
+        "description": "Only configured identifiers, paths and derived web links. No raw settings, tokens, clone credentials, profiles or fixture configuration. This is not a GitLab project catalogue.",
+        "responses": {"200": {"description": "Configured projects", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProjectList"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs": {
+      "get": {
+        "operationId": "list_jobs", "tags": ["Jobs"], "summary": "Filtered history, queued/running jobs or attention items",
+        "description": "Newest created/queued time first, with ID tie-breaking. Resource filters use recorded original or resolved identities, including independently observed publication associations; never guessed branches or live GitLab reads. resource_iid requires project_id and resource_type. Cursors are opaque and bound to filters. Refresh from the first page for new records; changing status/attention can change membership across pages.",
+        "parameters": [{"$ref": "#/components/parameters/Limit"}, {"$ref": "#/components/parameters/Cursor"}, {"$ref": "#/components/parameters/ProjectFilter"}, {"$ref": "#/components/parameters/ResourceType"}, {"$ref": "#/components/parameters/ResourceIid"}, {"$ref": "#/components/parameters/Lifecycle"}, {"$ref": "#/components/parameters/Outcome"}, {"$ref": "#/components/parameters/Attention"}, {"$ref": "#/components/parameters/CreatedFrom"}, {"$ref": "#/components/parameters/CreatedBefore"}],
+        "responses": {"200": {"description": "Job page", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/JobPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      },
+      "post": {
+        "operationId": "start_job", "tags": ["Jobs"], "summary": "Queue normal work for an existing issue or MR",
+        "security": [{"browser_session": [], "csrf_header": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Input identifies the Requested Resource, not the resolved Execution Target. Existing project, owner/readiness, scope/profile, attempt-budget and dry-run/live rules remain authoritative. MR pipeline selection is backend-owned; absent/nonterminal selected pipelines reject, success/staleness may produce reporting-only work. Queuing is not agent launch or repair admission. New starts on known busy targets return 409; matching committed replays do not reselect a pipeline. No URL, prompt, branch, revision, pipeline, profile or force override.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartInput"}, "examples": {"issue": {"value": {"project_id": 123, "resource_type": "issue", "resource_iid": 45}}, "merge_request": {"value": {"project_id": 123, "resource_type": "merge_request", "resource_iid": 67}}}}}},
+        "responses": {"202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "get": {
+        "operationId": "get_job", "tags": ["Jobs"], "summary": "Job, projected report and independent evidence",
+        "description": "Lifecycle, execution outcome, agent claims, worker verification and publication are separate. Never equate publication or any passing checks with complete issue acceptance. Missing historical data remains explicit; no raw result JSON or filesystem selectors.",
+        "responses": {"200": {"description": "Job detail", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/JobDetail"}}}}, "404": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}/cancel": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "post": {
+        "operationId": "cancel_job", "tags": ["Jobs"], "summary": "Request cancellation without rollback",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Only queued/running jobs accept a new request. 202 records the stop request, not proof that a process stopped or nothing was published. Preserve existing commits/MRs and Publication Evidence. A terminal race returns 409; matching prior successful requests remain replayable.",
+        "requestBody": {"$ref": "#/components/requestBodies/Empty"},
+        "responses": {"202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}/acknowledgment": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "put": {
+        "operationId": "acknowledge_job", "tags": ["Jobs"], "summary": "Mark a finished attention item seen",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Only finished jobs requiring attention qualify. Repeated acknowledgment keeps the original seen time. It does not resolve a blocker, alter the execution outcome or reset a budget. No undo/bulk operation.",
+        "requestBody": {"$ref": "#/components/requestBodies/Empty"},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}/logs": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "get": {
+        "operationId": "get_job_logs", "tags": ["Evidence"], "summary": "Bounded incremental display-safe log text",
+        "description": "At most 64 KiB of UTF-8 redacted text before JSON escaping. With no cursor, default to tail or request beginning. position cannot accompany cursor. Continuation is scoped to the job and log generation; changed generations return 409 log_generation_changed. Capped capture is explicit. Last output is not proof of useful progress. No raw credential/internal-state files or agent reasoning stream.",
+        "parameters": [{"$ref": "#/components/parameters/LogCursor"}, {"$ref": "#/components/parameters/LogPosition"}, {"$ref": "#/components/parameters/LogLimit"}],
+        "responses": {"200": {"description": "Log chunk or explicit pending/unavailable state", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/LogChunk"}}}}, "409": {"$ref": "#/components/responses/Error"}, "410": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}/artifacts": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "get": {
+        "operationId": "list_job_artifacts", "tags": ["Evidence"], "summary": "Registered job-owned evidence manifest",
+        "description": "Expose only explicitly registered display-safe roles, not every text/JSON/PNG file in a directory. Credential/config/lease files and arbitrary paths never become artifacts. Retain availability metadata after content expiry. Screenshots remain confidential and are not guaranteed text-redacted.",
+        "parameters": [{"$ref": "#/components/parameters/Limit"}, {"$ref": "#/components/parameters/Cursor"}],
+        "responses": {"200": {"description": "Artifact manifest page", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ArtifactPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/jobs/{job_id}/artifacts/{artifact_id}": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}, {"$ref": "#/components/parameters/ArtifactId"}],
+      "get": {
+        "operationId": "get_job_artifact", "tags": ["Evidence"], "summary": "Read registered artifact content by opaque ID",
+        "description": "No path/name parameter. Enforce ownership, role, safe content and symlink/path restrictions. Unknown IDs return 404, expired content 410, other unavailable states 409. Native JSON evidence is sanitized producer data, not an internal job-record contract. Content must not execute as HTML/SVG; text/JSON downloads use attachment and nosniff protections.",
+        "responses": {"200": {"description": "Allowed native artifact content", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}, "Content-Disposition": {"schema": {"type": "string"}}, "X-Content-Type-Options": {"schema": {"type": "string", "const": "nosniff"}}}, "content": {"text/plain": {"schema": {"type": "string"}}, "application/json": {"schema": {}}, "image/png": {}}}, "404": {"$ref": "#/components/responses/Error"}, "409": {"$ref": "#/components/responses/Error"}, "410": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/projects/{project_id}/merge-requests/{mr_iid}/attempt-budget": {
+      "parameters": [{"$ref": "#/components/parameters/ProjectId"}, {"$ref": "#/components/parameters/MrIid"}],
+      "get": {
+        "operationId": "get_attempt_budget", "tags": ["Budgets"], "summary": "Observed local MR budget and reset availability",
+        "description": "Count/limit/remaining and known active-work guards are a snapshot, not fresh GitLab eligibility or a guarantee a subsequent action succeeds. Zero local attempts does not prove the MR exists. Include original MR jobs and issue jobs already bound to it, not guessed future associations.",
+        "responses": {"200": {"description": "Budget snapshot", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AttemptBudget"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/projects/{project_id}/merge-requests/{mr_iid}/attempt-budget/reset": {
+      "parameters": [{"$ref": "#/components/parameters/ProjectId"}, {"$ref": "#/components/parameters/MrIid"}],
+      "post": {
+        "operationId": "reset_attempt_budget", "tags": ["Budgets"], "summary": "Audited atomic counter reset to zero",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Atomically guard known queued/running MR work, reset the counter and commit the action result. Include bound issue-origin jobs. Do not block unrelated unresolved issue jobs; later binding/charging uses the post-reset budget. No history deletion, pipeline unclaim, refund, automatic start or repair authorization. Matching committed replay returns its historical result, not another reset.",
+        "requestBody": {"$ref": "#/components/requestBodies/Empty"},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/webhook-receipts": {
+      "get": {
+        "operationId": "list_webhook_receipts", "tags": ["Intake"], "summary": "Authenticated receipt and intake-decision history",
+        "description": "Only requests reaching application webhook authentication and passing it belong here. Not total public traffic/attack history. Retain safe normalized metadata, stable reason codes and immutable observed job relationships; no raw bodies, arbitrary headers or secrets. Duplicate/ignored receipts can reference an existing job. Later manual pipeline claims must not rewrite old receipt relationships.",
+        "parameters": [{"$ref": "#/components/parameters/Limit"}, {"$ref": "#/components/parameters/Cursor"}, {"$ref": "#/components/parameters/ProjectFilter"}, {"$ref": "#/components/parameters/ReceiptDecision"}, {"$ref": "#/components/parameters/ReceivedFrom"}, {"$ref": "#/components/parameters/ReceivedBefore"}],
+        "responses": {"200": {"description": "Receipt page", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReceiptPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/actions": {
+      "get": {
+        "operationId": "list_actions", "tags": ["Actions"], "summary": "Logical operator-action audit history",
+        "description": "Includes accepted/refused/interrupted actions from HTTP and local CLI. Matching transport retries represent one action/effect; replay count records retries. Do not expose credentials, raw headers, idempotency secrets or private runtime configuration.",
+        "parameters": [{"$ref": "#/components/parameters/Limit"}, {"$ref": "#/components/parameters/Cursor"}, {"$ref": "#/components/parameters/ProjectFilter"}, {"$ref": "#/components/parameters/ActionKind"}, {"$ref": "#/components/parameters/ActionState"}, {"$ref": "#/components/parameters/RequestedFrom"}, {"$ref": "#/components/parameters/RequestedBefore"}],
+        "responses": {"200": {"description": "Action page", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ActionPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/actions/{action_id}": {
+      "parameters": [{"$ref": "#/components/parameters/ActionId"}],
+      "get": {
+        "operationId": "get_action", "tags": ["Actions"], "summary": "Action result and linked work",
+        "description": "An applied start means queued; applied cancellation means a stop request was recorded. Neither is the job's final outcome. On restart, unfinished controls become interrupted, not automatically executed. A new deliberate request/key is required; committed effects remain replayable.",
+        "responses": {"200": {"description": "Observed action", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ActionDetail"}}}}, "404": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    }
+  },
+  "components": {
+    "securitySchemes": {
+      "browser_session": {"type": "apiKey", "in": "cookie", "name": "autofix_session", "description": "Opaque, HttpOnly, host-only browser-session cookie. Operational endpoints require authenticated server-backed state. Login accepts the anonymous bootstrap session. No server time-based expiry; logout revokes current state and CLI password reset revokes all sessions. No bearer/local-storage token or permanent-sign-in flow."},
+      "csrf_header": {"type": "apiKey", "in": "header", "name": "X-CSRF-Token", "description": "Token bound to the current browser session and checked together with strict permitted local origins. Obtain from GET /auth/session; login rotates it. This declaration is documentation, not runtime enforcement."}
+    },
+    "headers": {
+      "NoStore": {"description": "Do not cache confidential/current monitoring data", "schema": {"type": "string", "const": "no-store"}},
+      "SessionCookie": {"description": "Set/rotate/clear the opaque cookie. HttpOnly, SameSite=Strict, host-only, Path=/api/v1. Normal login uses no Expires/Max-Age; logout clears it. Plain HTTP is supported only on loopback; remote/TLS ingress is outside this version.", "schema": {"type": "string"}},
+      "RetryAfter": {"description": "Seconds before another attempt when rate-limited or temporarily unavailable", "schema": {"type": "integer", "minimum": 1}}
+    },
+    "parameters": {
+      "JobId": {"name": "job_id", "in": "path", "required": true, "description": "Local Automation Job ID, not a GitLab CI job ID", "schema": {"$ref": "#/components/schemas/IntegerId"}},
+      "ProjectId": {"name": "project_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/IntegerId"}},
+      "MrIid": {"name": "mr_iid", "in": "path", "required": true, "description": "MR number within the configured project", "schema": {"$ref": "#/components/schemas/IntegerId"}},
+      "ArtifactId": {"name": "artifact_id", "in": "path", "required": true, "description": "Opaque registry ID, never a filename or path", "schema": {"$ref": "#/components/schemas/OpaqueId"}},
+      "ActionId": {"name": "action_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/OpaqueId"}},
+      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "New opaque key per operator intent; reuse only for matching transport retries. Different operation/subject/input with a bound key conflicts. Committed bindings remain durable and replays never reselect pipelines. Never use a password or session token as a key.", "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"}, "example": "cc3d40b7-e386-446d-a6ee-32eb3f3b1869"},
+      "Limit": {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
+      "Cursor": {"name": "cursor", "in": "query", "description": "Opaque continuation bound to this list and its filters; do not parse or reuse with changed filters", "schema": {"$ref": "#/components/schemas/Cursor"}},
+      "ProjectFilter": {"name": "project_id", "in": "query", "schema": {"$ref": "#/components/schemas/IntegerId"}},
+      "ResourceType": {"name": "resource_type", "in": "query", "schema": {"type": "string", "enum": ["issue", "merge_request"]}},
+      "ResourceIid": {"name": "resource_iid", "in": "query", "description": "Requires project_id and resource_type; matches recorded original/resolved resource associations", "schema": {"$ref": "#/components/schemas/IntegerId"}},
+      "Lifecycle": {"name": "lifecycle", "in": "query", "schema": {"$ref": "#/components/schemas/JobLifecycle"}},
+      "Outcome": {"name": "outcome", "in": "query", "schema": {"$ref": "#/components/schemas/ExecutionOutcome"}},
+      "Attention": {"name": "attention", "in": "query", "schema": {"type": "string", "enum": ["any", "unacknowledged", "acknowledged", "not_required"], "default": "any"}},
+      "CreatedFrom": {"name": "created_from", "in": "query", "description": "Inclusive queued/created-time boundary; must precede created_before when both supplied", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "CreatedBefore": {"name": "created_before", "in": "query", "description": "Exclusive queued/created-time boundary", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "ReceivedFrom": {"name": "received_from", "in": "query", "description": "Inclusive receipt-time boundary", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "ReceivedBefore": {"name": "received_before", "in": "query", "description": "Exclusive receipt-time boundary; must follow received_from", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "RequestedFrom": {"name": "requested_from", "in": "query", "description": "Inclusive operator-request-time boundary", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "RequestedBefore": {"name": "requested_before", "in": "query", "description": "Exclusive operator-request-time boundary; must follow requested_from", "schema": {"$ref": "#/components/schemas/UtcTimestamp"}},
+      "LogCursor": {"name": "cursor", "in": "query", "description": "Continuation bound to this job and log generation; cannot accompany position", "schema": {"$ref": "#/components/schemas/Cursor"}},
+      "LogPosition": {"name": "position", "in": "query", "description": "Only when no cursor is supplied", "schema": {"type": "string", "enum": ["tail", "beginning"], "default": "tail"}},
+      "LogLimit": {"name": "limit_bytes", "in": "query", "description": "Maximum UTF-8 text bytes before JSON escaping", "schema": {"type": "integer", "minimum": 1, "maximum": 65536, "default": 65536}},
+      "ReceiptDecision": {"name": "decision", "in": "query", "schema": {"type": "string", "enum": ["pending", "accepted", "duplicate", "ignored", "invalid", "interrupted", "unknown"]}},
+      "ActionKind": {"name": "kind", "in": "query", "schema": {"$ref": "#/components/schemas/ActionKind"}},
+      "ActionState": {"name": "state", "in": "query", "schema": {"$ref": "#/components/schemas/ActionState"}}
+    },
+    "requestBodies": {
+      "Empty": {"required": true, "content": {"application/json": {"schema": {"type": "object", "additionalProperties": false}, "example": {}}}}
+    },
+    "responses": {
+      "Session": {"description": "Login state and current session-bound CSRF token", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}, "Set-Cookie": {"$ref": "#/components/headers/SessionCookie"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/SessionState"}, "examples": {"anonymous_bootstrap": {"value": {"authenticated": false, "operator": null, "csrf_token": "example-only-csrf-token-not-a-real-secret", "observed_at": "2026-10-31T12:00:00Z"}}}}}},
+      "LoginSession": {"description": "Authenticated login state with rotated session/CSRF material", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}, "Set-Cookie": {"$ref": "#/components/headers/SessionCookie"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/AuthenticatedSession"}, "example": {"authenticated": true, "operator": {"id": "c19c9ac6-9a85-4424-b828-ea3fceab0e8f", "username": "operator"}, "csrf_token": "rotated-example-csrf-token-not-a-real-secret", "observed_at": "2026-10-31T12:00:01Z"}}}},
+      "ControlAccepted": {"description": "Request accepted or a matching request still processing; follow action/job, not a repair-completion claim", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ControlReceipt"}, "example": {"action_id": "d32bd894-dfa2-4c1d-897d-9e643f518711", "state": "applied", "job_id": 7, "replayed": false, "result": {"effect": "queued", "job_id": 7, "attempts_before": null, "attempts_after": null, "acknowledged_at": null, "reason_code": null, "message": "Work queued; execution admission remains pending.", "applied_at": "2026-10-31T12:00:00Z"}, "observed_at": "2026-10-31T12:00:00Z"}}}},
+      "ControlApplied": {"description": "Reset/acknowledgment applied or a matching completed request replayed", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ControlReceipt"}}}},
+      "Error": {"description": "Structured error. Typical statuses: 400 malformed input/cursor, 401 authentication, 403 CSRF/origin, 404 unknown resource, 409 transition/idempotency/unavailability conflict, 410 expired content, 413 request size, 415 media type, 422 invalid fields, 429 throttling, 503 temporary dependency/store/stopping failure. No raw exception, secret or request-body echo. Clients must handle unrecognized reason codes safely.", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}, "Retry-After": {"$ref": "#/components/headers/RetryAfter"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ErrorResponse"}, "example": {"error": {"code": "target_busy", "message": "Known work for this resource is already queued or running.", "fields": [], "related_job_ids": [7]}, "action_id": "bc0f5a6a-a184-4416-ad15-fdf2492c8f4a", "request_id": "ab117036-b494-4be3-ae50-b95b751fe40f"}}}}
+    },
+    "schemas": {
+      "IntegerId": {"type": "integer", "format": "int64", "minimum": 1},
+      "OpaqueId": {"type": "string", "format": "uuid"},
+      "Cursor": {"type": "string", "minLength": 1, "maxLength": 2048},
+      "UtcTimestamp": {"type": "string", "format": "date-time", "pattern": "Z$", "description": "RFC 3339 UTC timestamp ending in Z", "examples": ["2026-10-31T12:00:00Z"]},
+      "NullableTimestamp": {"anyOf": [{"$ref": "#/components/schemas/UtcTimestamp"}, {"type": "null"}]},
+      "NullableId": {"anyOf": [{"$ref": "#/components/schemas/IntegerId"}, {"type": "null"}]},
+      "NullableText": {"type": ["string", "null"], "maxLength": 8192},
+      "NullableRevision": {"type": ["string", "null"], "maxLength": 128, "description": "Observed Git revision, null when unavailable; different trigger/candidate/publication revisions must not be conflated"},
+      "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
+      "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
+      "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "unknown"]},
+      "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
+      "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes"},
+      "Resource": {
+        "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}}
+      },
+      "StartInput": {
+        "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
+        "description": "Requested Resource only. Does not specify the resolved Execution Target or override backend authorization.",
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}}
+      },
+      "LoginInput": {
+        "type": "object", "additionalProperties": false, "required": ["username", "password"],
+        "properties": {"username": {"type": "string", "minLength": 1, "maxLength": 128}, "password": {"type": "string", "minLength": 1, "maxLength": 1024, "writeOnly": true, "description": "Never logged, echoed, audited or returned"}}
+      },
+      "Operator": {
+        "type": "object", "additionalProperties": false, "required": ["id", "username"],
+        "description": "Local dashboard account, distinct from the Automation Owner's GitLab identity",
+        "properties": {"id": {"$ref": "#/components/schemas/OpaqueId"}, "username": {"type": "string", "maxLength": 128}}
+      },
+      "SessionState": {
+        "type": "object", "additionalProperties": false, "required": ["authenticated", "operator", "csrf_token", "observed_at"],
+        "properties": {"authenticated": {"type": "boolean"}, "operator": {"anyOf": [{"$ref": "#/components/schemas/Operator"}, {"type": "null"}]}, "csrf_token": {"type": "string", "minLength": 32, "maxLength": 256, "description": "Session-bound token; keep in memory, never in audit/log payloads"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}},
+        "allOf": [{"if": {"properties": {"authenticated": {"const": false}}}, "then": {"properties": {"operator": {"type": "null"}}}, "else": {"properties": {"operator": {"$ref": "#/components/schemas/Operator"}}}}]
+      },
+      "AuthenticatedSession": {"allOf": [{"$ref": "#/components/schemas/SessionState"}, {"properties": {"authenticated": {"const": true}}}]},
+      "Project": {
+        "type": "object", "additionalProperties": false, "required": ["id", "path", "web_url"],
+        "properties": {"id": {"$ref": "#/components/schemas/IntegerId"}, "path": {"type": "string", "maxLength": 2048}, "web_url": {"type": "string", "format": "uri", "maxLength": 4096}}
+      },
+      "ProjectList": {
+        "type": "object", "additionalProperties": false, "required": ["items", "observed_at"],
+        "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Project"}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "ObservedContext": {
+        "type": "object", "additionalProperties": false, "required": ["observed_at", "project_path", "title", "web_url"],
+        "description": "Historical observation captured during normal processing; untrusted display text. Never present newly fetched/current titles as historical observations.",
+        "properties": {"observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}, "project_path": {"type": ["string", "null"], "maxLength": 2048}, "title": {"type": ["string", "null"], "maxLength": 4096}, "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}}
+      },
+      "Trigger": {
+        "type": "object", "additionalProperties": false, "required": ["origin", "kind", "pipeline_id", "pipeline_status", "pipeline_sha", "branch", "receipt_id", "action_id"],
+        "description": "Normalized original trigger, not the raw webhook or resolved work revision",
+        "properties": {"origin": {"type": "string", "enum": ["webhook", "manual", "unknown"]}, "kind": {"type": "string", "enum": ["issue", "pipeline", "unknown"]}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"}, "pipeline_status": {"type": ["string", "null"], "maxLength": 64}, "pipeline_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "receipt_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}, "action_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}}
+      },
+      "ExecutionTarget": {
+        "type": "object", "additionalProperties": false, "required": ["project_id", "merge_request_iid", "source_branch", "target_branch", "source_revision", "work_kind", "observed_at"],
+        "description": "Resolved authorized work identity. A new issue can have no MR yet; resulting MR delivery belongs in Publication Evidence. Pipeline SHA may differ from MR source revision.",
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "merge_request_iid": {"$ref": "#/components/schemas/NullableId"}, "source_branch": {"type": ["string", "null"], "maxLength": 2048}, "target_branch": {"type": ["string", "null"], "maxLength": 2048}, "source_revision": {"$ref": "#/components/schemas/NullableRevision"}, "work_kind": {"type": "string", "enum": ["coding", "reporting", "unknown"]}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
+      "Progress": {
+        "type": "object", "additionalProperties": false, "required": ["phase", "phase_observed_at", "process_started_at", "last_output_at"],
+        "description": "Current/last directly observed milestones, not model-ready signals, thoughts, percent complete or a hung verdict. Legacy/never-observed values are null. Interpret alongside lifecycle.",
+        "properties": {"phase": {"type": ["string", "null"], "enum": ["resolving_target", "preparing", "agent", "worker_checks", "publishing", "verifying_publication", "finalizing", "unknown", null]}, "phase_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "process_started_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "last_output_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
+      "Attention": {
+        "type": "object", "additionalProperties": false, "required": ["requires_human_review", "acknowledged", "acknowledged_at"],
+        "description": "Acknowledged means a recorded seen mark, not blocker resolution, CI review, approval or proof someone never read an older report.",
+        "properties": {"requires_human_review": {"type": ["boolean", "null"]}, "acknowledged": {"type": "boolean"}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
+      "JobSummary": {
+        "type": "object", "additionalProperties": false,
+        "required": ["id", "project_id", "resource", "trigger", "lifecycle", "outcome", "execution_mode", "created_at", "started_at", "finished_at", "context", "progress", "attention", "cancel_requested", "can_cancel"],
+        "properties": {
+          "id": {"$ref": "#/components/schemas/IntegerId"}, "project_id": {"$ref": "#/components/schemas/NullableId"},
+          "resource": {"anyOf": [{"$ref": "#/components/schemas/Resource"}, {"type": "null"}]}, "trigger": {"$ref": "#/components/schemas/Trigger"},
+          "lifecycle": {"$ref": "#/components/schemas/JobLifecycle"}, "outcome": {"anyOf": [{"$ref": "#/components/schemas/ExecutionOutcome"}, {"type": "null"}], "description": "Null before a terminal outcome; unknown for unsupported historical values"},
+          "execution_mode": {"type": "string", "enum": ["live", "dry_run", "unknown"], "description": "Observed mode, not a caller override or guarantee about a not-yet-admitted queued job"},
+          "created_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "started_at": {"$ref": "#/components/schemas/NullableTimestamp", "description": "Worker claim/preparation start, not necessarily agent-process launch"}, "finished_at": {"$ref": "#/components/schemas/NullableTimestamp"},
+          "context": {"anyOf": [{"$ref": "#/components/schemas/ObservedContext"}, {"type": "null"}]}, "progress": {"$ref": "#/components/schemas/Progress"}, "attention": {"$ref": "#/components/schemas/Attention"},
+          "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"}
+        }
+      },
+      "JobPage": {
+        "type": "object", "additionalProperties": false, "required": ["items", "next_cursor", "observed_at"],
+        "properties": {"items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/JobSummary"}}, "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Report": {
+        "type": "object", "additionalProperties": false, "required": ["availability", "diagnosis", "discussion_summary", "attempted_solutions", "changes", "limitations", "agent_claim"],
+        "description": "Bounded projected narrative, not the internal result object or complete agent chat. Existing v1 narratives can already be truncated. Agent-authored text never establishes independent verification.",
+        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "diagnosis": {"$ref": "#/components/schemas/NullableText"}, "discussion_summary": {"$ref": "#/components/schemas/NullableText"}, "attempted_solutions": {"type": "array", "maxItems": 10, "items": {"type": "string", "maxLength": 8192}}, "changes": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "agent_claim": {"anyOf": [{"$ref": "#/components/schemas/AgentClaim"}, {"type": "null"}]}}
+      },
+      "AgentClaim": {
+        "type": "object", "additionalProperties": false, "required": ["outcome", "verification_summary"],
+        "description": "Explicitly unverified agent assertion; prepared is an agent claim, not a published job outcome",
+        "properties": {"outcome": {"type": ["string", "null"], "maxLength": 64}, "verification_summary": {"$ref": "#/components/schemas/NullableText"}}
+      },
+      "CheckResult": {
+        "type": "object", "additionalProperties": false, "required": ["name", "kind", "required", "status", "revision", "exit_code", "artifact_ids"],
+        "description": "Worker-observed check; skipped/unavailable required checks are evidence gaps, not passes",
+        "properties": {"name": {"type": "string", "maxLength": 256}, "kind": {"type": "string", "maxLength": 64}, "required": {"type": "boolean"}, "status": {"type": "string", "enum": ["passed", "failed", "skipped", "unavailable", "unknown"]}, "revision": {"$ref": "#/components/schemas/NullableRevision"}, "exit_code": {"type": ["integer", "null"]}, "artifact_ids": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/OpaqueId"}}}
+      },
+      "Verification": {
+        "type": "object", "additionalProperties": false, "required": ["availability", "status", "candidate_revision", "checks", "total_checks", "checks_truncated", "limitations"],
+        "description": "Independent worker evidence only. No worker proof means unknown/not_recorded, not passing agent claims. Passed required checks still do not establish full originating-issue acceptance. Artifact expiry does not change recorded check correctness.",
+        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "status": {"type": "string", "enum": ["pending", "passed", "failed", "incomplete", "unknown"]}, "candidate_revision": {"$ref": "#/components/schemas/NullableRevision"}, "checks": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/CheckResult"}}, "total_checks": {"type": "integer", "minimum": 0}, "checks_truncated": {"type": "boolean"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}}
+      },
+      "Publication": {
+        "type": "object", "additionalProperties": false, "required": ["availability", "status", "push_verified", "merge_request_verified", "commit_sha", "branch", "merge_request", "web_url", "observed_at"],
+        "description": "Independent delivery observations, never inferred from agent claims or CI success. Verified delivery requires all applicable commit/branch/MR checks. Partial push evidence remains visible on unverified/canceled work.",
+        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "status": {"type": "string", "enum": ["not_attempted", "pending", "verified", "unverified", "unknown"]}, "method": {"type": "string", "enum": ["worker_managed", "agent_legacy", "unknown"], "description": "Directly observed selected publication path. Unknown for older or never-observed jobs; not inferred from agent claims or current configuration."}, "push_verified": {"type": ["boolean", "null"]}, "merge_request_verified": {"type": ["boolean", "null"]}, "commit_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "merge_request": {"anyOf": [{"allOf": [{"$ref": "#/components/schemas/Resource"}, {"properties": {"resource_type": {"const": "merge_request"}}}]}, {"type": "null"}]}, "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
+      "JobDetail": {
+        "type": "object", "additionalProperties": false, "required": ["job", "execution_target", "report", "verification", "publication", "related_job_ids", "related_jobs_truncated", "observed_at"],
+        "properties": {"job": {"$ref": "#/components/schemas/JobSummary"}, "execution_target": {"anyOf": [{"$ref": "#/components/schemas/ExecutionTarget"}, {"type": "null"}]}, "report": {"$ref": "#/components/schemas/Report"}, "verification": {"$ref": "#/components/schemas/Verification"}, "publication": {"$ref": "#/components/schemas/Publication"}, "related_job_ids": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/IntegerId"}}, "related_jobs_truncated": {"type": "boolean"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}},
+        "examples": [{
+          "job": {
+            "id": 7, "project_id": 123, "resource": {"project_id": 123, "resource_type": "merge_request", "resource_iid": 67},
+            "trigger": {"origin": "manual", "kind": "pipeline", "pipeline_id": 88, "pipeline_status": "failed", "pipeline_sha": "1111111111111111111111111111111111111111", "branch": "fix/issue-45", "receipt_id": null, "action_id": "d32bd894-dfa2-4c1d-897d-9e643f518711"},
+            "lifecycle": "finished", "outcome": "canceled", "execution_mode": "live", "created_at": "2026-10-31T12:00:00Z", "started_at": "2026-10-31T12:00:02Z", "finished_at": "2026-10-31T12:00:30Z",
+            "context": {"observed_at": "2026-10-31T12:00:05Z", "project_path": "demo/project", "title": "Fix failing request handler", "web_url": "https://gitlab.example.test/demo/project/-/merge_requests/67"},
+            "progress": {"phase": "verifying_publication", "phase_observed_at": "2026-10-31T12:00:25Z", "process_started_at": "2026-10-31T12:00:10Z", "last_output_at": "2026-10-31T12:00:20Z"},
+            "attention": {"requires_human_review": true, "acknowledged": false, "acknowledged_at": null}, "cancel_requested": true, "can_cancel": false
+          },
+          "execution_target": {"project_id": 123, "merge_request_iid": 67, "source_branch": "fix/issue-45", "target_branch": "main", "source_revision": "2222222222222222222222222222222222222222", "work_kind": "coding", "observed_at": "2026-10-31T12:00:05Z"},
+          "report": {"availability": "available", "diagnosis": "Changes were delivered before cancellation completed.", "discussion_summary": null, "attempted_solutions": ["Prepare a correction and run the required check."], "changes": ["Correct request handling."], "limitations": ["Passing checks do not establish complete originating-issue acceptance."], "agent_claim": {"outcome": "prepared", "verification_summary": "Prepared candidate; worker evidence is authoritative."}},
+          "verification": {"availability": "available", "status": "passed", "candidate_revision": "3333333333333333333333333333333333333333", "checks": [{"name": "required unit check", "kind": "unit", "required": true, "status": "passed", "revision": "3333333333333333333333333333333333333333", "exit_code": 0, "artifact_ids": []}], "total_checks": 1, "checks_truncated": false, "limitations": ["Evidence covers the approved check scope, not every issue acceptance criterion."]},
+          "publication": {"availability": "available", "status": "verified", "push_verified": true, "merge_request_verified": true, "commit_sha": "3333333333333333333333333333333333333333", "branch": "fix/issue-45", "merge_request": {"project_id": 123, "resource_type": "merge_request", "resource_iid": 67}, "web_url": "https://gitlab.example.test/demo/project/-/merge_requests/67", "observed_at": "2026-10-31T12:00:25Z"},
+          "related_job_ids": [], "related_jobs_truncated": false, "observed_at": "2026-10-31T12:00:31Z"
+        }]
+      },
+      "Health": {
+        "type": "object", "additionalProperties": false, "required": ["status", "receiver_alive", "worker_threads_alive", "worker_threads_expected", "housekeeping_heartbeat_at", "queued_jobs", "running_jobs", "oldest_queued_at", "available_slots", "available_memory_mb", "capacity_observed_at", "limitations", "observed_at"],
+        "properties": {"status": {"type": "string", "enum": ["healthy", "degraded", "stopping", "unknown"]}, "receiver_alive": {"type": ["boolean", "null"]}, "worker_threads_alive": {"type": "integer", "minimum": 0}, "worker_threads_expected": {"type": "integer", "minimum": 0}, "housekeeping_heartbeat_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "queued_jobs": {"type": "integer", "minimum": 0}, "running_jobs": {"type": "integer", "minimum": 0}, "oldest_queued_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "available_slots": {"type": ["integer", "null"], "minimum": 0}, "available_memory_mb": {"type": ["integer", "null"], "minimum": 0, "description": "Current admission-capacity estimate, not a resource history or agent memory-peak measurement"}, "capacity_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Overview": {
+        "type": "object", "additionalProperties": false, "required": ["health", "dry_run", "unacknowledged_attention_count", "total_attention_count", "active_jobs", "active_jobs_truncated", "recent_jobs", "observed_at"],
+        "properties": {"health": {"$ref": "#/components/schemas/Health"}, "dry_run": {"type": "boolean", "description": "Current service configuration, not a per-click override"}, "unacknowledged_attention_count": {"type": "integer", "minimum": 0}, "total_attention_count": {"type": "integer", "minimum": 0}, "active_jobs": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/JobSummary"}}, "active_jobs_truncated": {"type": "boolean"}, "recent_jobs": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/JobSummary"}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "LogChunk": {
+        "type": "object", "additionalProperties": false, "required": ["availability", "capture_state", "text", "next_cursor", "generation", "truncated_before", "last_output_at", "expires_at", "observed_at"],
+        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "capture_state": {"type": "string", "enum": ["waiting", "capturing", "capped", "finished", "unknown"]}, "text": {"type": "string", "maxLength": 65536, "description": "At most 64 KiB UTF-8 before JSON escaping; render as text, not HTML"}, "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}], "description": "Can remain at EOF while capture is active; null when no continuation is available"}, "generation": {"type": ["string", "null"], "maxLength": 128}, "truncated_before": {"type": "boolean"}, "last_output_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "expires_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Artifact": {
+        "type": "object", "additionalProperties": false, "required": ["id", "job_id", "role", "display_name", "media_type", "size_bytes", "availability", "created_at", "expires_at", "confidential", "content_url"],
+        "properties": {"id": {"$ref": "#/components/schemas/OpaqueId"}, "job_id": {"$ref": "#/components/schemas/IntegerId"}, "role": {"type": "string", "enum": ["execution_log", "check_log", "check_result", "browser_failure_screenshot", "unknown"]}, "display_name": {"type": "string", "maxLength": 256, "description": "Safe label, never an absolute path or directory selector"}, "media_type": {"type": "string", "enum": ["text/plain", "application/json", "image/png"]}, "size_bytes": {"type": ["integer", "null"], "minimum": 0}, "availability": {"$ref": "#/components/schemas/Availability"}, "created_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "expires_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "confidential": {"type": "boolean", "const": true}, "content_url": {"type": ["string", "null"], "format": "uri-reference", "maxLength": 4096, "description": "Local relative content URL when available, not a raw file path"}}
+      },
+      "ArtifactPage": {
+        "type": "object", "additionalProperties": false, "required": ["items", "next_cursor", "observed_at"],
+        "properties": {"items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/Artifact"}}, "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "AttemptBudget": {
+        "type": "object", "additionalProperties": false, "required": ["project_id", "mr_iid", "attempts_used", "attempt_limit", "remaining_attempts", "can_reset", "blocking_job_ids", "blocking_jobs_truncated", "observed_at"],
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "mr_iid": {"$ref": "#/components/schemas/IntegerId"}, "attempts_used": {"type": "integer", "minimum": 0}, "attempt_limit": {"type": "integer", "minimum": 0}, "remaining_attempts": {"type": "integer", "minimum": 0}, "can_reset": {"type": "boolean", "description": "Snapshot of known-target guards; command rechecks atomically. Not GitLab existence, ownership or repair authorization."}, "blocking_job_ids": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/IntegerId"}}, "blocking_jobs_truncated": {"type": "boolean"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Receipt": {
+        "type": "object", "additionalProperties": false, "required": ["id", "received_at", "event_type", "project_id", "resource", "pipeline_id", "decision", "reason_code", "reason", "job_id"],
+        "properties": {"id": {"$ref": "#/components/schemas/OpaqueId"}, "received_at": {"$ref": "#/components/schemas/UtcTimestamp"}, "event_type": {"type": ["string", "null"], "maxLength": 64}, "project_id": {"$ref": "#/components/schemas/NullableId"}, "resource": {"anyOf": [{"$ref": "#/components/schemas/Resource"}, {"type": "null"}]}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"}, "decision": {"type": "string", "enum": ["pending", "accepted", "duplicate", "ignored", "invalid", "interrupted", "unknown"]}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "reason": {"$ref": "#/components/schemas/NullableText"}, "job_id": {"$ref": "#/components/schemas/NullableId"}}
+      },
+      "ReceiptPage": {
+        "type": "object", "additionalProperties": false, "required": ["items", "next_cursor", "observed_at"],
+        "properties": {"items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/Receipt"}}, "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Actor": {
+        "type": "object", "additionalProperties": false, "required": ["kind", "id", "label"],
+        "description": "Derived from authenticated local account or verified local CLI context, never caller-supplied run-as identity",
+        "properties": {"kind": {"type": "string", "enum": ["dashboard_operator", "local_cli", "unknown"]}, "id": {"type": ["string", "null"], "maxLength": 128}, "label": {"type": "string", "maxLength": 256}}
+      },
+      "ActionResult": {
+        "type": "object", "additionalProperties": false, "required": ["effect", "job_id", "attempts_before", "attempts_after", "acknowledged_at", "reason_code", "message", "applied_at"],
+        "description": "Historical control effect/refusal, not current job state. Cancellation requested is not cancellation completed. A replayed reset reports its original before/after values, not another reset.",
+        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
+      "ControlReceipt": {
+        "type": "object", "additionalProperties": false, "required": ["action_id", "state", "job_id", "replayed", "result", "observed_at"],
+        "properties": {"action_id": {"$ref": "#/components/schemas/OpaqueId"}, "state": {"$ref": "#/components/schemas/ActionState"}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "replayed": {"type": "boolean"}, "result": {"$ref": "#/components/schemas/ActionResult"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "Action": {
+        "type": "object", "additionalProperties": false, "required": ["id", "kind", "state", "actor", "requested_resource", "job_id", "requested_at", "finished_at", "result", "replay_count"],
+        "properties": {"id": {"$ref": "#/components/schemas/OpaqueId"}, "kind": {"$ref": "#/components/schemas/ActionKind"}, "state": {"$ref": "#/components/schemas/ActionState"}, "actor": {"$ref": "#/components/schemas/Actor"}, "requested_resource": {"anyOf": [{"$ref": "#/components/schemas/Resource"}, {"type": "null"}]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "requested_at": {"$ref": "#/components/schemas/UtcTimestamp"}, "finished_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "result": {"$ref": "#/components/schemas/ActionResult"}, "replay_count": {"type": "integer", "minimum": 0}}
+      },
+      "ActionPage": {
+        "type": "object", "additionalProperties": false, "required": ["items", "next_cursor", "observed_at"],
+        "properties": {"items": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/Action"}}, "next_cursor": {"anyOf": [{"$ref": "#/components/schemas/Cursor"}, {"type": "null"}]}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "ActionDetail": {
+        "type": "object", "additionalProperties": false, "required": ["action", "observed_at"],
+        "properties": {"action": {"$ref": "#/components/schemas/Action"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "FieldIssue": {
+        "type": "object", "additionalProperties": false, "required": ["field", "message"],
+        "properties": {"field": {"type": "string", "maxLength": 128}, "message": {"type": "string", "maxLength": 1024, "description": "Safe validation explanation, never the submitted secret value"}}
+      },
+      "ErrorResponse": {
+        "type": "object", "additionalProperties": false, "required": ["error", "action_id", "request_id"],
+        "properties": {
+          "error": {"type": "object", "additionalProperties": false, "required": ["code", "message", "fields", "related_job_ids"], "properties": {"code": {"$ref": "#/components/schemas/ReasonCode"}, "message": {"type": "string", "maxLength": 8192}, "fields": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/FieldIssue"}}, "related_job_ids": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/IntegerId"}}}},
+          "action_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}, "request_id": {"$ref": "#/components/schemas/OpaqueId"}
+        }
+      }
+    }
+  }
+}

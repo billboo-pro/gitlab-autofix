@@ -148,3 +148,79 @@ _Avoid_: Successful repair
 Structured evidence of an Automation Job's diagnosis, discussions, attempted
 solutions, changes, verification and observed publication or pipeline results.
 _Avoid_: Dashboard view
+
+**Monitoring Dashboard**:
+A human-facing view of automation activity, outcomes, supporting evidence and
+operational health across Automation Jobs. It is distinct from a single Execution Report.
+_Avoid_: Execution Report
+
+**Dashboard Operator**:
+The person authorized to observe automation activity and request Operator Actions
+through the Monitoring Dashboard. This authority is distinct from the Automation Owner's GitLab identity.
+_Avoid_: Automation Owner
+
+**Operator Action**:
+A deliberate request from a Dashboard Operator to change automation state or
+acknowledge work requiring attention. Re-deliveries of the same request represent
+one Operator Action, not permission for additional effects.
+_Avoid_: Agent Run, webhook event
+
+**Job Cancellation**:
+A request to stop queued or unfinished work in an Automation Job. It does not undo
+Publication that has already occurred.
+_Avoid_: Rollback, proof that nothing was published
+
+**Budget Reset**:
+A return of one Merge Request's accumulated Autofix Attempt count to zero. It neither
+erases prior execution history nor starts another Automation Job.
+_Avoid_: Retry, history deletion
+
+**Webhook Receipt**:
+One delivery of a GitLab webhook event to the automation system. Multiple receipts
+can correspond to one Automation Job or none.
+_Avoid_: Automation Job, Pipeline Claim
+
+**Intake Decision**:
+The assessment of whether a Webhook Receipt is accepted for work or declined, for
+example because it is duplicate or ineligible. It is distinct from the Automation Job's eventual outcome.
+_Avoid_: Execution outcome, repair result
+
+**Attention Acknowledgment**:
+A Dashboard Operator's acknowledgment that an Automation Job requiring attention
+has been seen. It does not resolve a blocker, change the job's outcome or certify a repair.
+_Avoid_: Resolution, Current Review, successful repair
+
+**Job Lifecycle**:
+An Automation Job's progression from waiting for execution, through active work,
+to finished work. Finishing does not establish a successful repair.
+_Avoid_: Execution Outcome, proof of success
+
+**Execution Outcome**:
+The result attributed to an Automation Job after its work ends. It is distinct from
+Job Lifecycle, an agent's assertion and the evidence required to establish a Verified Repair.
+_Avoid_: Agent claim, CI status
+
+**Execution Phase**:
+A coarse, directly observed stage of an Automation Job's active work. It is not a
+completion percentage, an agent thought stream or proof of useful progress.
+_Avoid_: Job Lifecycle, percent complete, agent reasoning
+
+**Observed GitLab Context**:
+A dated observation of the GitLab resources related to an Automation Job. It is
+historical context, not a guarantee of their current state.
+_Avoid_: Current GitLab state, Execution Target
+
+**Requested Resource**:
+The GitLab issue or Merge Request selected by a Dashboard Operator for manual work.
+It is distinct from the resolved Execution Target, which may be a reused MR for an issue request.
+_Avoid_: Execution Target, guessed branch
+
+**Action Result**:
+The observed effect or refusal of an Operator Action. Queuing work or recording a
+cancellation request is not the Automation Job's Execution Outcome.
+_Avoid_: Execution Outcome, repair success
+
+**Interrupted Action**:
+An Operator Action whose processing stopped unexpectedly before its requested effect
+or refusal was committed. It requires a new deliberate request rather than automatic execution.
+_Avoid_: Automatically retried work, interrupted Automation Job

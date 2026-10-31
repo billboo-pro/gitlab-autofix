@@ -379,6 +379,7 @@ class Runner:
         on_exit=None,
         test_capability=None,
         managed_publication: bool = False,
+        observation=None,
     ) -> RunResult:
         config = self._config(
             marker, project, report_only=report_only, managed_publication=managed_publication
@@ -422,7 +423,22 @@ class Runner:
             f"autofix {job.event.resource} job {job.id}",
             prompt,
         ]
+        capture = None
+
+        def started(process):
+            if on_start:
+                on_start(process)
+            if capture:
+                capture.started()
+
         try:
+            if observation:
+                observation.register_private_file(job.id, log_path)
+            capture = (
+                observation.start_log(job.id, output_format="opencode", secrets=secrets)
+                if observation
+                else None
+            )
             result = supervisor.run(
                 command,
                 cwd=path,
@@ -432,8 +448,9 @@ class Runner:
                 log_path=log_path,
                 log_limit=self.settings.log_max_bytes,
                 secrets=secrets,
-                on_start=on_start,
+                on_start=started,
                 on_exit=on_exit,
+                on_output=capture.feed if capture else None,
             )
             log.info(
                 "Job %s exited=%s peak_memory_mb=%s log=%s",
@@ -456,7 +473,11 @@ class Runner:
                 raise
             raise AgentError(str(exc), details) from exc
         finally:
-            config.unlink(missing_ok=True)
+            try:
+                if capture:
+                    capture.finish()
+            finally:
+                config.unlink(missing_ok=True)
 
     def preflight(
         self, project: Project, target: ExecutionTarget, workspace: Path, marker: str, stop

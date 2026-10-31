@@ -9,6 +9,7 @@ from pathlib import Path
 
 from autofix.config import Settings
 from autofix.models import Job
+from autofix.observation import ExecutionObservation
 from autofix.processes import Supervisor, kill_tagged, stop_scope
 from autofix.publication import PublicationResult
 from autofix.repair_checks import RepairChecks, RepairError, RepairProfile
@@ -121,6 +122,7 @@ class AgentRuns:
         self._active: dict[int, _Resources] = {}
         self._lock = threading.RLock()
         self._closed = False
+        self.observation = ExecutionObservation(settings, store)
 
     @property
     def stopped(self) -> bool:
@@ -152,6 +154,7 @@ class AgentRuns:
             self.store.set_run_marker(job.id, marker)
             self._active[job.id] = resources
         try:
+            self.observation.phase(job, "preparing")
             project = self.settings.projects[target.project_id]
             profile = RepairProfile.load(self.settings, target)
             if require_profile and target.repair_resource and not profile:
@@ -161,6 +164,10 @@ class AgentRuns:
             if profile:
                 details.update(
                     {"managed_publication": True, "repair_profile_sha256": profile.digest}
+                )
+            if not target.report_only:
+                self.store.record_observation(
+                    job.id, publication_method="worker_managed" if profile else "agent_legacy"
                 )
             if target.report_only:
                 workspace = self.settings.state_dir / "runtime" / f"{marker}-workspace"
@@ -186,6 +193,9 @@ class AgentRuns:
             if signal.is_set():
                 raise RunStopped("Canceled during execution preparation")
             if profile:
+                self.observation.register_private_file(
+                    job.id, self.settings.state_dir / "logs" / f"{marker}-mcp-preflight.log"
+                )
                 proof = self.runner.preflight(project, target, workspace, marker, signal)
                 if proof.get("verified") is not True:
                     raise RunRejected("Worker MCP access was not verified; no agent launched")
@@ -244,6 +254,7 @@ class AgentRuns:
                 supervisor=self.supervisor,
                 on_start=resources.attach,
                 on_exit=resources.stop_processes if profile else resources.close,
+                observation=self.observation,
                 **({"test_capability": lease} if lease else {}),
                 **({"managed_publication": True} if profile else {}),
             )
@@ -279,7 +290,8 @@ class AgentRuns:
                     )
                     if verification_lease:
                         resources.attach_database(verification_lease)
-                checked = RepairChecks(self.settings).run(
+                self.observation.phase(job, "worker_checks")
+                checked = RepairChecks(self.settings, observation=self.observation).run(
                     job,
                     target,
                     profile,

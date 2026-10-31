@@ -61,9 +61,10 @@ def eligible_mr(mr: dict, project_id: int, owner_id: int) -> bool:
 
 
 class TargetResolver:
-    def __init__(self, api: GitLab, owner: Identity):
+    def __init__(self, api: GitLab, owner: Identity, *, observe=None):
         self.api = api
         self.owner = owner
+        self.observe = observe
 
     def resolve(self, job: Job, project: Project) -> TargetDecision:
         return (
@@ -75,6 +76,8 @@ class TargetResolver:
     def _pipeline(self, job: Job, project: Project) -> TargetDecision:
         event = job.event
         mr = self.api.mr(project.id, event.iid)
+        if self.observe:
+            self.observe(job, project, mr)
         if not eligible_mr(mr, project.id, self.owner.id):
             return TargetDecision(reason="MR is closed, foreign, forked or not owned by you")
         pipeline = self.api.pipeline(project.id, event.pipeline_id)
@@ -111,7 +114,10 @@ class TargetResolver:
 
     def _issue(self, job: Job, project: Project) -> TargetDecision:
         event = job.event
-        if not issue_ready(self.api.issue(project.id, event.iid), self.owner):
+        issue = self.api.issue(project.id, event.iid)
+        if self.observe:
+            self.observe(job, project, issue)
+        if not issue_ready(issue, self.owner):
             return TargetDecision(
                 reason="Issue is no longer open, assigned to you and ready-for-agent"
             )

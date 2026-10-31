@@ -20,9 +20,10 @@ class PublicationResult:
 
 
 class PublicationVerifier:
-    def __init__(self, api: GitLab, owner: Identity):
+    def __init__(self, api: GitLab, owner: Identity, *, observation=None):
         self.api = api
         self.owner = owner
+        self.observation = observation
 
     @staticmethod
     def _mr_head(mr: dict) -> str:
@@ -95,6 +96,8 @@ class PublicationVerifier:
                 raise RepairError("Canceled before worker push")
             env = safe_environment()
             env["AUTOFIX_JOB_ID"] = marker
+            if self.observation:
+                self.observation.phase(job, "publishing")
             git(
                 workspace,
                 "-c",
@@ -148,6 +151,8 @@ class PublicationVerifier:
                     "Prepared repair has no worker-owned publication conclusion",
                 )
             return PublicationResult(claim.outcome, evidence)
+        if self.observation:
+            self.observation.phase(job, "verifying_publication")
         try:
             env = safe_environment()
             head = git(workspace, "rev-parse", "HEAD", env=env)

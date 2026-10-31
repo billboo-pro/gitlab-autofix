@@ -170,6 +170,7 @@ class Supervisor:
         secrets: tuple[str, ...] = (),
         on_start=None,
         on_exit=None,
+        on_output=None,
     ) -> ProcessResult:
         if self.scoped:
             properties = ["--property=MemoryAccounting=yes"]
@@ -234,6 +235,8 @@ class Supervisor:
                         if not data:
                             selector.unregister(key.fileobj)
                             continue
+                        if on_output:
+                            on_output(data)
                         output.extend(data)
                         if len(output) > 4 * 1024 * 1024:
                             del output[: len(output) - 4 * 1024 * 1024]
