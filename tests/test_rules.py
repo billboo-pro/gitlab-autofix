@@ -1,5 +1,22 @@
+import pytest
+
 from autofix.intake import Intake
-from autofix.rules import decide, issue_ready
+from autofix.rules import InvalidEvent, decide, identifier, issue_ready
+
+
+@pytest.mark.parametrize(
+    "value", [True, False, None, [], {}, 0, -1, 1.5, float("inf"), float("nan"), 2**63, str(2**63)]
+)
+def test_identifier_rejects_invalid_types_and_values_outside_the_store_range(value):
+    with pytest.raises(InvalidEvent):
+        identifier(value, "fixture id")
+
+
+@pytest.mark.parametrize(
+    "value,expected", [(1, 1), ("900", 900), ("000900", 900), (2**63 - 1, 2**63 - 1)]
+)
+def test_identifier_preserves_integer_and_numeric_string_compatibility(value, expected):
+    assert identifier(value, "fixture id") == expected
 
 
 def test_pipeline_triggerer_is_not_treated_as_mr_author(pipeline_payload, identity):

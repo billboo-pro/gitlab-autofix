@@ -1,5 +1,6 @@
 """Resolve one authorized execution target without changing its original trigger."""
 
+import re
 from dataclasses import asdict, dataclass
 from typing import Literal
 
@@ -20,6 +21,8 @@ class ExecutionTarget:
     mr_iid: int | None = None
     pipeline_status: str = ""
     pipeline_current: bool | None = None
+    base_branch_sha: str = ""
+    source_branch_exists: bool | None = None
 
     @property
     def report_only(self) -> bool:
@@ -151,6 +154,19 @@ class TargetResolver:
                 outcome="needs_human",
                 reason="Issue branch exists without an unambiguous eligible MR; refusing overwrite",
             )
+        base = self.api.branch(project.id, project.default_branch).get("commit", {}).get("id", "")
+        if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
+            return TargetDecision(
+                outcome="needs_human",
+                reason="New issue branch has no observed target-base authority",
+            )
         return TargetDecision(
-            ExecutionTarget(project.id, event.branch, project.default_branch, "issue_new")
+            ExecutionTarget(
+                project.id,
+                event.branch,
+                project.default_branch,
+                "issue_new",
+                base_branch_sha=base,
+                source_branch_exists=False,
+            )
         )

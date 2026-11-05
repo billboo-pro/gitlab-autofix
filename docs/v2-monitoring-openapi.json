@@ -1,14 +1,14 @@
 {
   "openapi": "3.1.2",
   "info": {
-    "title": "Autofix local monitoring interface",
+    "title": "Autofix monitoring interface",
     "version": "1.0.0",
-    "description": "Implemented opt-in local monitoring contract. One local operator, a separate loopback listener, and a same-origin local frontend proxy. Product v2 introduces this first /api/v1 contract. Internal reports, credentials, filesystem paths and GitLab tokens are not public DTOs. See monitoring-setup.md for provisioning, proxy and verification requirements."
+    "description": "Implemented opt-in monitoring contract. Individually revocable Dashboard Operators, a separate loopback listener and same-origin frontend requests. An optional explicitly configured private HTTPS origin uses Secure audience-bound cookies; ingress/production frontend rollout is separately gated. Product v2 introduces this first /api/v1 contract. Internal reports, credentials, filesystem paths and GitLab tokens are not public DTOs. See monitoring-setup.md for provisioning, proxy and verification requirements."
   },
-  "servers": [{"url": "/api/v1", "description": "Local frontend proxy or direct loopback listener; never the public webhook listener"}],
+  "servers": [{"url": "/api/v1", "description": "Same-origin dashboard adapter, local frontend proxy or direct loopback listener; never the public webhook listener"}],
   "security": [{"browser_session": []}],
   "x-review-status": "Planning baseline approved in Q51; v1 readiness and implementation separately authorized; full contract/schema/example validation is a development and CI gate",
-  "x-local-only": true,
+  "x-loopback-listeners-only": true,
   "x-max-json-request-bytes": 16384,
   "tags": [{"name": "Auth"}, {"name": "Monitoring"}, {"name": "Jobs"}, {"name": "Evidence"}, {"name": "Budgets"}, {"name": "Intake"}, {"name": "Actions"}],
   "paths": {
@@ -33,7 +33,7 @@
       "post": {
         "operationId": "logout", "tags": ["Auth"], "summary": "Revoke the current server-backed login session",
         "security": [{"browser_session": [], "csrf_header": []}],
-        "description": "Clear the browser cookie and revoke its server record. This does not cancel already-admitted work. Local CLI password reset revokes all sessions.",
+        "description": "Clear the browser cookie and revoke its server record. This does not cancel already-admitted work. Local CLI password reset, disable and session revocation affect only the selected account; other operators remain usable.",
         "responses": {"204": {"description": "Session revoked", "headers": {"Set-Cookie": {"$ref": "#/components/headers/SessionCookie"}, "Cache-Control": {"$ref": "#/components/headers/NoStore"}}}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
@@ -42,6 +42,16 @@
         "operationId": "get_overview", "tags": ["Monitoring"], "summary": "Current queue, activity and attention summary",
         "description": "Poll approximately every two seconds. Normal connected-operation status freshness is at most five seconds. Frontend snapshots become stale/disconnected when fresh requests fail; a new response timestamp is not proof of agent progress.",
         "responses": {"200": {"description": "Observed overview", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Overview"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/automation/hold": {
+      "post": {
+        "operationId": "hold_automation", "tags": ["Controls"], "summary": "Request Automation Hold for the observed Runtime",
+        "description": "Both authenticated operators may request hold. Admitted work may drain; hold is not cancellation, publication undo or permission to resume. Stale Runtime identities refuse. Matching retries return historical effects only. No HTTP enable operation exists.",
+        "security": [{"browser_session": [], "csrf_header": []}],
+        "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/HoldInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
     "/health": {
@@ -173,12 +183,12 @@
   },
   "components": {
     "securitySchemes": {
-      "browser_session": {"type": "apiKey", "in": "cookie", "name": "autofix_session", "description": "Opaque, HttpOnly, host-only browser-session cookie. Operational endpoints require authenticated server-backed state. Login accepts the anonymous bootstrap session. No server time-based expiry; logout revokes current state and CLI password reset revokes all sessions. No bearer/local-storage token or permanent-sign-in flow."},
-      "csrf_header": {"type": "apiKey", "in": "header", "name": "X-CSRF-Token", "description": "Token bound to the current browser session and checked together with strict permitted local origins. Obtain from GET /auth/session; login rotates it. This declaration is documentation, not runtime enforcement."}
+      "browser_session": {"type": "apiKey", "in": "cookie", "name": "autofix_session", "description": "Opaque, HttpOnly, host-only browser-session cookie. Operational endpoints require authenticated server-backed state. Login accepts the anonymous bootstrap session. No server time-based expiry; logout revokes current state and local CLI reset/disable/revoke affects only the selected account. Local and configured private-HTTPS audiences cannot borrow sessions. No bearer/local-storage token or permanent-sign-in flow."},
+      "csrf_header": {"type": "apiKey", "in": "header", "name": "X-CSRF-Token", "description": "Token bound to the current browser session and checked together with its exact configured same-origin policy. Obtain from GET /auth/session; login rotates it. This declaration is documentation, not runtime enforcement."}
     },
     "headers": {
       "NoStore": {"description": "Do not cache confidential/current monitoring data", "schema": {"type": "string", "const": "no-store"}},
-      "SessionCookie": {"description": "Set/rotate/clear the opaque cookie. HttpOnly, SameSite=Strict, host-only, Path=/api/v1. Normal login uses no Expires/Max-Age; logout clears it. Plain HTTP is supported only on loopback; remote/TLS ingress is outside this version.", "schema": {"type": "string"}},
+      "SessionCookie": {"description": "Set/rotate/clear the opaque cookie. HttpOnly, SameSite=Strict, host-only, Path=/api/v1; Secure for the configured private HTTPS audience. Normal login uses no Expires/Max-Age; logout clears it with matching attributes. Local HTTP stays loopback-only. TLS/ingress activation is separately gated.", "schema": {"type": "string"}},
       "RetryAfter": {"description": "Seconds before another attempt when rate-limited or temporarily unavailable", "schema": {"type": "integer", "minimum": 1}}
     },
     "parameters": {
@@ -187,7 +197,7 @@
       "MrIid": {"name": "mr_iid", "in": "path", "required": true, "description": "MR number within the configured project", "schema": {"$ref": "#/components/schemas/IntegerId"}},
       "ArtifactId": {"name": "artifact_id", "in": "path", "required": true, "description": "Opaque registry ID, never a filename or path", "schema": {"$ref": "#/components/schemas/OpaqueId"}},
       "ActionId": {"name": "action_id", "in": "path", "required": true, "schema": {"$ref": "#/components/schemas/OpaqueId"}},
-      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "New opaque key per operator intent; reuse only for matching transport retries. Different operation/subject/input with a bound key conflicts. Committed bindings remain durable and replays never reselect pipelines. Never use a password or session token as a key.", "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"}, "example": "cc3d40b7-e386-446d-a6ee-32eb3f3b1869"},
+      "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": true, "description": "New opaque key per operator intent; reuse only for the same verified principal and matching operation/subject/input. Keys are globally reserved and principal-owned. Another principal receives 409 idempotency_actor_conflict; unattributable legacy ownership receives 409 idempotency_owner_unavailable. Both refuse without another effect. Committed bindings remain durable across retention/relogin and replays never reselect pipelines. Never use a password or session token as a key.", "schema": {"type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[!-~]+$"}, "example": "cc3d40b7-e386-446d-a6ee-32eb3f3b1869"},
       "Limit": {"name": "limit", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 50}},
       "Cursor": {"name": "cursor", "in": "query", "description": "Opaque continuation bound to this list and its filters; do not parse or reuse with changed filters", "schema": {"$ref": "#/components/schemas/Cursor"}},
       "ProjectFilter": {"name": "project_id", "in": "query", "schema": {"$ref": "#/components/schemas/IntegerId"}},
@@ -231,12 +241,16 @@
       "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
       "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
       "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
-      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "unknown"]},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "hold", "unknown"]},
       "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
-      "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes"},
+      "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes. Operational access uses authentication_required (401) for revoked/disabled/wrong-audience sessions. Principal-owned control conflicts use idempotency_actor_conflict or idempotency_owner_unavailable (409); untrusted private ingress uses ingress_not_allowed (403). These are not an exhaustive enum."},
       "Resource": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
         "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}}
+      },
+      "HoldInput": {
+        "type": "object", "additionalProperties": false, "required": ["runtime_id"],
+        "properties": {"runtime_id": {"$ref": "#/components/schemas/OpaqueId"}}
       },
       "StartInput": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
@@ -353,8 +367,25 @@
         }]
       },
       "Health": {
-        "type": "object", "additionalProperties": false, "required": ["status", "receiver_alive", "worker_threads_alive", "worker_threads_expected", "housekeeping_heartbeat_at", "queued_jobs", "running_jobs", "oldest_queued_at", "available_slots", "available_memory_mb", "capacity_observed_at", "limitations", "observed_at"],
-        "properties": {"status": {"type": "string", "enum": ["healthy", "degraded", "stopping", "unknown"]}, "receiver_alive": {"type": ["boolean", "null"]}, "worker_threads_alive": {"type": "integer", "minimum": 0}, "worker_threads_expected": {"type": "integer", "minimum": 0}, "housekeeping_heartbeat_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "queued_jobs": {"type": "integer", "minimum": 0}, "running_jobs": {"type": "integer", "minimum": 0}, "oldest_queued_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "available_slots": {"type": ["integer", "null"], "minimum": 0}, "available_memory_mb": {"type": ["integer", "null"], "minimum": 0, "description": "Current admission-capacity estimate, not a resource history or agent memory-peak measurement"}, "capacity_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+        "type": "object", "additionalProperties": false, "required": ["automation", "status", "receiver_alive", "worker_threads_alive", "worker_threads_expected", "housekeeping_heartbeat_at", "queued_jobs", "running_jobs", "oldest_queued_at", "available_slots", "available_memory_mb", "capacity_observed_at", "limitations", "observed_at"],
+        "properties": {"automation": {"$ref": "#/components/schemas/AutomationSnapshot"}, "status": {"type": "string", "enum": ["healthy", "degraded", "stopping", "unknown"]}, "receiver_alive": {"type": ["boolean", "null"]}, "worker_threads_alive": {"type": "integer", "minimum": 0}, "worker_threads_expected": {"type": "integer", "minimum": 0}, "housekeeping_heartbeat_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "queued_jobs": {"type": "integer", "minimum": 0}, "running_jobs": {"type": "integer", "minimum": 0}, "oldest_queued_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "available_slots": {"type": ["integer", "null"], "minimum": 0}, "available_memory_mb": {"type": ["integer", "null"], "minimum": 0, "description": "Current admission-capacity estimate, not a resource history or agent memory-peak measurement"}, "capacity_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "AutomationSnapshot": {
+        "type": "object", "additionalProperties": false,
+        "required": ["state", "runtime_id", "release_id", "config_digest", "policy_digest", "active_work", "publication_in_flight", "historical_backlog", "reconciliation_required", "reason_code", "observed_at"],
+        "properties": {
+          "state": {"enum": ["held", "draining", "enabled", "unknown"]},
+          "runtime_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]},
+          "release_id": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+          "config_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+          "policy_digest": {"type": ["string", "null"], "pattern": "^[a-f0-9]{64}$"},
+          "active_work": {"type": "integer", "minimum": 0},
+          "publication_in_flight": {"type": "integer", "minimum": 0},
+          "historical_backlog": {"type": "integer", "minimum": 0},
+          "reconciliation_required": {"type": "boolean"},
+          "reason_code": {"$ref": "#/components/schemas/ReasonCode"},
+          "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}
+        }
       },
       "Overview": {
         "type": "object", "additionalProperties": false, "required": ["health", "dry_run", "unacknowledged_attention_count", "total_attention_count", "active_jobs", "active_jobs_truncated", "recent_jobs", "observed_at"],
@@ -392,7 +423,7 @@
       "ActionResult": {
         "type": "object", "additionalProperties": false, "required": ["effect", "job_id", "attempts_before", "attempts_after", "acknowledged_at", "reason_code", "message", "applied_at"],
         "description": "Historical control effect/refusal, not current job state. Cancellation requested is not cancellation completed. A replayed reset reports its original before/after values, not another reset.",
-        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
       },
       "ControlReceipt": {
         "type": "object", "additionalProperties": false, "required": ["action_id", "state", "job_id", "replayed", "result", "observed_at"],

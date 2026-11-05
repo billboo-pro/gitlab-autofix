@@ -97,8 +97,9 @@ class RunResult:
 
 
 class Runner:
-    def __init__(self, settings: Settings):
+    def __init__(self, settings: Settings, *, automation=None):
         self.settings = settings
+        self.automation = automation
 
     def _prompt_source(self, name: str) -> str:
         source = self.settings.root / "prompts" / name
@@ -174,7 +175,15 @@ class Runner:
                 else "Full pushed commit hash, or empty if not pushed"
             ),
             issue_publication=(
-                f"After required verification, reuse existing MR !{existing_mr}. "
+                "Prepare only a local candidate for worker-controlled issue delivery. "
+                "Keep the originating issue and all mandatory acceptance requirements in scope. "
+                + (
+                    f"The worker will deliver only to reused MR !{existing_mr}. "
+                    if existing_mr
+                    else "The worker owns creation of the designated issue branch/MR. "
+                )
+                if managed_publication
+                else f"After required verification, reuse existing MR !{existing_mr}. "
                 "Do not create a new branch or MR. "
                 f"Push only to its existing source branch {job.event.branch}."
                 if existing_mr
@@ -224,8 +233,10 @@ class Runner:
             job,
             event=replace(
                 job.event,
-                kind="mr_fix" if managed_publication else job.event.kind,
-                iid=target.mr_iid if managed_publication else job.event.iid,
+                kind=job.event.kind,
+                iid=job.event.iid
+                if job.event.kind == "issue_fix"
+                else target.mr_iid or job.event.iid,
                 branch=target.branch,
                 pipeline_status=target.pipeline_status or job.event.pipeline_status,
             ),
@@ -381,6 +392,11 @@ class Runner:
         managed_publication: bool = False,
         observation=None,
     ) -> RunResult:
+        if self.automation is None:
+            raise AgentError("Automation Hold: agent launch has no current execution authority")
+        self.automation.require_execution(job)
+        if not report_only and not managed_publication:
+            raise AgentError("Automatic coding requires qualified worker-controlled publication")
         config = self._config(
             marker, project, report_only=report_only, managed_publication=managed_publication
         )
@@ -451,6 +467,7 @@ class Runner:
                 on_start=started,
                 on_exit=on_exit,
                 on_output=capture.feed if capture else None,
+                launch_admission=lambda: self.automation.effect(job, "agent_launch"),
             )
             log.info(
                 "Job %s exited=%s peak_memory_mb=%s log=%s",

@@ -1,6 +1,6 @@
 [project]
 name = "gitlab-autofix"
-version = "0.1.0"
+version = "1.0.0rc1"
 description = "Webhook-only GitLab automation with OpenCode and structured execution reports"
 readme = "README.md"
 requires-python = ">=3.12"
@@ -32,6 +32,9 @@ packages = ["src/autofix"]
 
 [tool.hatch.build.targets.wheel.force-include]
 "prompts" = "autofix/prompts"
+"docs/v2-monitoring-openapi.json" = "autofix/monitoring-openapi.json"
+"docs/standing-automation-policy-v1.schema.json" = "autofix/standing-automation-policy-v1.schema.json"
+"release/release.json" = "autofix/release.json"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

@@ -115,6 +115,7 @@ class Workspaces:
         issue: bool,
         marker: str = "",
         fresh: bool = False,
+        base_branch: str | None = None,
     ) -> tuple[Path, str]:
         if not branch or branch.startswith("-") or branch == project.default_branch:
             raise WorkspaceError("Refusing an unsafe or default source branch")
@@ -173,7 +174,7 @@ class Workspaces:
         # Even committed work from a crashed run must not be silently overwritten.
         if git(path, "log", "--oneline", "--branches", "--not", "--remotes", env=env):
             raise WorkspaceError(f"Workspace has unpublished commits; inspect it manually: {path}")
-        base = project.default_branch if issue else branch
+        base = (base_branch or project.default_branch) if issue else branch
         git(path, "checkout", "-B", branch, f"origin/{base}", env=env)
         if issue and self._has_upstream(path, branch):
             git(path, "config", "--remove-section", f"branch.{branch}", env=env)

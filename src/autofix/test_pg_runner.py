@@ -76,7 +76,9 @@ def require_pass(summary, *, expected_path=None, minimum_cases=1):
         for test in suite.get("assertionResults", []):
             if test.get("status") != "passed":
                 raise RuntimeError("Required PostgreSQL case did not execute and pass")
-            if expected_path is not None and not isinstance(test.get("fullName"), str):
+            if expected_path is not None and (
+                not isinstance(test.get("fullName"), str) or not test["fullName"].strip()
+            ):
                 raise RuntimeError("Required check case has no identity")
             observed += 1
     if expected_path is not None and observed != total:

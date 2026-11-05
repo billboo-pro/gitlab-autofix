@@ -10,6 +10,9 @@ import uuid
 from contextlib import contextmanager
 from pathlib import Path
 
+from autofix.automation import SCHEMA_KEY as AUTOMATION_SCHEMA_KEY
+from autofix.automation import Automation
+from autofix.automation import install as install_automation
 from autofix.models import Event, Job
 from autofix.monitoring_storage import SCHEMA_KEY
 from autofix.monitoring_storage import install as install_monitoring
@@ -69,8 +72,197 @@ def decode_report(value: str | None) -> dict:
 
 class Store:
     def __init__(self, path: Path):
-        self.path = path
+        """Open compatible state passively; never prepare or migrate on a read/start."""
+        self.path = Path(path)
         self.migration_backup = None
+        if self.path.is_symlink():
+            raise RuntimeError("Refusing a symlinked operational database")
+        try:
+            if not self.path.is_file() or self._needs_migration():
+                raise RuntimeError("State requires explicit offline preparation with Store.upgrade")
+            self._validate_compatible()
+        except sqlite3.Error:
+            raise RuntimeError("Incompatible state requires explicit owner maintenance") from None
+        self.automation = Automation(self)
+
+    @classmethod
+    def upgrade(cls, path: Path):
+        """Explicit stopped-owner preparation, also used for owned disposable fixtures."""
+        store = cls.__new__(cls)
+        store.path = Path(path)
+        store.migration_backup = None
+        if store.path.is_symlink() or store.path.parent.is_symlink():
+            raise RuntimeError("Explicit preparation refuses symlinked state")
+        for owned in (store.path.parent, store.path):
+            if owned.exists() and owned.stat().st_uid != os.getuid():
+                raise RuntimeError("Explicit preparation requires the existing local OS owner")
+        store._upgrade()
+        store._validate_compatible()
+        store.automation = Automation(store)
+        return store
+
+    def _validate_compatible(self):
+        if self.path.stat().st_uid != os.getuid() or self.path.stat().st_mode & 0o077:
+            raise RuntimeError(
+                "Compatible state must be private and locally owned; maintenance is required"
+            )
+        required = {
+            "meta",
+            "deliveries",
+            "jobs",
+            "issues",
+            "attempts",
+            "pipeline_claims",
+            "job_observations",
+            "control_requests",
+            "operator_actions",
+            "webhook_receipts",
+            "issue_delivery_bindings",
+            "dashboard_accounts",
+            "browser_sessions",
+            "login_throttle",
+            "account_login_throttle",
+            "artifacts",
+            "job_logs",
+            "private_job_files",
+            "security_audit_events",
+            "security_audit_state",
+            "automation_state",
+            "automation_jobs",
+            "automation_owner_requests",
+            "automation_effects",
+            "automation_dispositions",
+            "automation_pending_owners",
+        }
+        columns = {
+            "jobs": {"cancel_requested", "target", "target_resource", "run_marker"},
+            "control_requests": {"principal_kind", "principal_id", "fingerprint", "response"},
+            "browser_sessions": {"audience", "account_version"},
+            "security_audit_events": {
+                "kind",
+                "principal_kind",
+                "principal_id",
+                "audience",
+                "resource_kind",
+                "resource_id",
+                "outcome",
+                "reason_code",
+                "action_id",
+                "request_id",
+                "window_started",
+                "poll_key",
+                "first_observed",
+                "last_observed",
+                "count",
+            },
+            "security_audit_state": {"singleton", "gap_count", "last_gap", "retention_days"},
+            "automation_state": {
+                "runtime_id",
+                "hold_serial",
+                "scope",
+                "authorization_id",
+                "enabled",
+                "owner_uid",
+                "release_id",
+                "config_digest",
+                "policy_digest",
+                "reason_code",
+                "observed",
+            },
+            "automation_jobs": {
+                "job_id",
+                "runtime_id",
+                "authorization_id",
+                "release_id",
+                "config_digest",
+                "policy_digest",
+                "intake_source",
+            },
+            "automation_owner_requests": {
+                "id",
+                "runtime_id",
+                "owner_uid",
+                "kind",
+                "input",
+                "hold_serial",
+                "state",
+                "requested",
+                "completed",
+                "reason_code",
+            },
+            "automation_effects": {
+                "id",
+                "runtime_id",
+                "job_id",
+                "kind",
+                "state",
+                "reason_code",
+                "created",
+                "completed",
+            },
+            "automation_dispositions": {
+                "job_id",
+                "decision",
+                "approval_ref",
+                "owner_uid",
+                "observed",
+            },
+            "automation_pending_owners": {"kind", "id", "runtime_id"},
+        }
+        with self.snapshot() as connection:
+            tables = {
+                row[0]
+                for row in connection.execute("SELECT name FROM sqlite_master WHERE type='table'")
+            }
+            if not required <= tables or any(
+                not names <= {row[1] for row in connection.execute(f"PRAGMA table_info({table})")}
+                for table, names in columns.items()
+            ):
+                raise RuntimeError("Incompatible schema requires explicit owner maintenance")
+            for key in ("schema:2", "schema:3", SCHEMA_KEY, AUTOMATION_SCHEMA_KEY):
+                row = connection.execute("SELECT value FROM meta WHERE key=?", (key,)).fetchone()
+                if row is None or row[0] != "complete":
+                    raise RuntimeError(
+                        "Incompatible schema identity requires explicit owner maintenance"
+                    )
+            if (
+                connection.execute(
+                    "SELECT COUNT(*) FROM automation_state WHERE singleton=1"
+                ).fetchone()[0]
+                != 1
+            ):
+                raise RuntimeError("Incompatible hold state requires explicit owner maintenance")
+            if (
+                connection.execute(
+                    "SELECT COUNT(*) FROM security_audit_state WHERE singleton=1 AND gap_count>=0 "
+                    "AND typeof(gap_count)='integer' AND retention_days>=30 "
+                    "AND typeof(retention_days)='integer'"
+                ).fetchone()[0]
+                != 1
+            ):
+                raise RuntimeError("Incompatible audit state requires explicit owner maintenance")
+            audit_indexes = connection.execute(
+                "PRAGMA index_list(security_audit_events)"
+            ).fetchall()
+
+            def index_columns(name):
+                quoted = '"' + name.replace('"', '""') + '"'
+                return tuple(row[2] for row in connection.execute(f"PRAGMA index_info({quoted})"))
+
+            if (
+                not any(row[1] == "security_audit_expiry" for row in audit_indexes)
+                or index_columns("security_audit_expiry") != ("last_observed", "id")
+                or not any(row[1] == "security_audit_action" for row in audit_indexes)
+                or index_columns("security_audit_action") != ("action_id", "kind", "last_observed")
+                or not any(
+                    row[2] and index_columns(row[1]) == ("poll_key",) for row in audit_indexes
+                )
+            ):
+                raise RuntimeError("Incompatible audit indexes require explicit owner maintenance")
+        self.monitoring_key()
+
+    def _upgrade(self):
+        path = self.path
         path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
         existed = path.exists()
         if path.is_symlink():
@@ -90,6 +282,8 @@ class Store:
                 if self._needs_migration():
                     if existed:
                         self._backup()
+                    else:
+                        path.touch(mode=0o600, exist_ok=False)
                     with self.connect() as connection:
                         connection.execute("PRAGMA journal_mode=WAL")
                     with self.transaction() as connection:
@@ -110,16 +304,40 @@ class Store:
                         self._migrate(connection)
                         self._migrate_targets(connection)
                         install_monitoring(connection)
+                        install_automation(connection)
+                        connection.execute(
+                            "INSERT OR IGNORE INTO meta VALUES ('monitoring:cursor_key',?)",
+                            (secrets.token_hex(32),),
+                        )
         path.chmod(0o600)
 
     def _needs_migration(self):
         if not self.path.exists():
             return True
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             if not connection.execute("SELECT 1 FROM sqlite_master WHERE name='meta'").fetchone():
                 return True
             keys = {row[0] for row in connection.execute("SELECT key FROM meta")}
-            return not {"schema:2", "schema:3", SCHEMA_KEY} <= keys
+            supported = int(SCHEMA_KEY.rsplit(":", 1)[1])
+            for key in keys:
+                if key.startswith("schema:monitoring:"):
+                    version = key.removeprefix("schema:monitoring:")
+                    if not version.isdigit() or int(version) > supported:
+                        raise RuntimeError("Operational database uses a newer monitoring schema")
+                if key.startswith("schema:automation:"):
+                    version = key.removeprefix("schema:automation:")
+                    if not version.isdigit() or int(version) > 1:
+                        raise RuntimeError("Operational database uses a newer automation schema")
+            return (
+                not {
+                    "schema:2",
+                    "schema:3",
+                    SCHEMA_KEY,
+                    AUTOMATION_SCHEMA_KEY,
+                    "monitoring:cursor_key",
+                }
+                <= keys
+            )
 
     def _backup(self):
         directory = self.path.parent / "backups"
@@ -134,8 +352,9 @@ class Store:
         self.migration_backup = path
 
     @contextmanager
-    def connect(self):
-        connection = sqlite3.connect(self.path, timeout=10, isolation_level=None)
+    def connect(self, *, readonly=False):
+        uri = self.path.absolute().as_uri() + ("?mode=ro" if readonly else "?mode=rw")
+        connection = sqlite3.connect(uri, uri=True, timeout=10, isolation_level=None)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA busy_timeout=10000")
         connection.execute("PRAGMA synchronous=FULL")
@@ -159,7 +378,7 @@ class Store:
     @contextmanager
     def snapshot(self):
         """One consistent read transaction for composite monitoring projections."""
-        with self.connect() as connection:
+        with self.connect(readonly=True) as connection:
             connection.execute("BEGIN")
             try:
                 yield connection
@@ -167,16 +386,28 @@ class Store:
                 connection.rollback()
 
     def monitoring_key(self):
-        with self.transaction() as connection:
-            connection.execute(
-                "INSERT OR IGNORE INTO meta VALUES ('monitoring:cursor_key',?)",
-                (secrets.token_hex(32),),
-            )
-            return bytes.fromhex(
-                connection.execute(
-                    "SELECT value FROM meta WHERE key='monitoring:cursor_key'"
-                ).fetchone()[0]
-            )
+        with self.snapshot() as connection:
+            row = connection.execute(
+                "SELECT value FROM meta WHERE key='monitoring:cursor_key'"
+            ).fetchone()
+        try:
+            key = bytes.fromhex(row[0]) if row else b""
+            if len(key) != 32:
+                raise ValueError
+            return key
+        except (TypeError, ValueError):
+            raise RuntimeError("Monitoring key requires explicit offline preparation") from None
+
+    def control_request_ownership(self):
+        """Safe migration inventory; never expose request keys or historical responses."""
+        with self.snapshot() as connection:
+            row = connection.execute(
+                "SELECT COUNT(*) AS total, SUM(CASE WHEN principal_kind IN "
+                "('local_cli','dashboard_operator') AND length(principal_id) BETWEEN 1 AND 128 "
+                "THEN 1 ELSE 0 END) AS owned FROM control_requests"
+            ).fetchone()
+        owned = row["owned"] or 0
+        return {"principal_owned": owned, "owner_unavailable": row["total"] - owned}
 
     @staticmethod
     def active_for_resource(connection, resource):
@@ -260,8 +491,9 @@ class Store:
                 )
         connection.execute("INSERT INTO meta VALUES ('schema:3', 'complete')")
 
-    @staticmethod
-    def _enqueue(connection, event: Event, key: str) -> bool:
+    def _enqueue(self, connection, event: Event, key: str, *, intake_source="manual") -> bool:
+        if not self.automation.admits(connection, event, source=intake_source):
+            return False
         cursor = connection.execute(
             """INSERT OR IGNORE INTO jobs
                (dedupe_key, resource, branch_key, kind, event, created)
@@ -276,6 +508,7 @@ class Store:
             ),
         )
         if cursor.rowcount:
+            self.automation.bind_job(connection, cursor.lastrowid, source=intake_source)
             connection.execute(
                 "INSERT INTO job_observations(job_id,origin) VALUES (?,?)",
                 (cursor.lastrowid, "manual" if key.startswith("manual:") else "unknown"),
@@ -288,6 +521,16 @@ class Store:
 
     def enqueue_pipeline(self, event: Event, *, receipt_id: str | None = None) -> bool:
         with self.transaction() as connection:
+            if not self.automation.admits(connection, event, source="webhook"):
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "ignored",
+                    "automation_held",
+                    "Automation Hold refuses new work",
+                    event=event,
+                )
+                return False
             claimed = connection.execute(
                 "SELECT job_id FROM pipeline_claims WHERE project_id=? AND pipeline_id=?",
                 (event.project_id, event.pipeline_id),
@@ -327,7 +570,7 @@ class Store:
                 return False
             # A skipped running-job check does NOT claim the ID. A later webhook can reconsider it.
             key = f"{event.pipeline_key}:check:{uuid.uuid4().hex}"
-            queued = self._enqueue(connection, event, key)
+            queued = self._enqueue(connection, event, key, intake_source="webhook")
             job_id = connection.execute(
                 "SELECT id FROM jobs WHERE dedupe_key=?", (key,)
             ).fetchone()[0]
@@ -358,6 +601,7 @@ class Store:
                     event_type if event_type in {"pipeline", "issue"} else None,
                 ),
             )
+            self.automation.record_intent(connection, "receipt", receipt_id)
         return receipt_id
 
     def receipt_metadata(self, receipt_id, payload):
@@ -444,6 +688,7 @@ class Store:
 
     def claim_pipeline(self, job: Job) -> bool:
         with self.transaction() as connection:
+            self.automation.require_execution(job, connection=connection)
             if job.key.startswith("manual:"):
                 connection.execute(
                     """INSERT INTO pipeline_claims VALUES (?, ?, ?, ?)
@@ -480,6 +725,16 @@ class Store:
         receipt_id: str | None = None,
     ) -> bool:
         with self.transaction() as connection:
+            if not self.automation.admits(connection, event, source="webhook"):
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "ignored",
+                    "automation_held",
+                    "Automation Hold refuses new work",
+                    event=event,
+                )
+                return False
             if (
                 delivery_key
                 and not connection.execute(
@@ -544,7 +799,9 @@ class Store:
                 (event.resource, int(ready), cycle, updated_at),
             )
             queued = (
-                self._enqueue(connection, event, f"{event.resource}:cycle:{cycle}")
+                self._enqueue(
+                    connection, event, f"{event.resource}:cycle:{cycle}", intake_source="webhook"
+                )
                 if became_ready
                 else False
             )
@@ -579,14 +836,29 @@ class Store:
 
     def claim(self, *, key: str | None = None) -> Job | None:
         with self.transaction() as connection:
+            authority = self.automation.claim_identity(connection)
+            if authority is None:
+                return None
             row = connection.execute(
-                """SELECT j.* FROM jobs j WHERE status='queued' AND cancel_requested=0
+                """SELECT j.* FROM jobs j JOIN automation_jobs admission ON admission.job_id=j.id
+                   WHERE status='queued' AND cancel_requested=0
+                   AND admission.runtime_id=? AND admission.release_id=?
+                   AND admission.config_digest=? AND admission.policy_digest=?
+                   AND NOT EXISTS (SELECT 1 FROM automation_dispositions d
+                                   WHERE d.job_id=j.id AND d.decision='keep_held')
                    AND (? IS NULL OR j.dedupe_key=?)
                    AND NOT EXISTS (SELECT 1 FROM jobs active WHERE active.status='running'
                      AND (active.resource=j.resource OR
                           (j.branch_key IS NOT NULL AND active.branch_key=j.branch_key)))
                    ORDER BY id LIMIT 1""",
-                (key, key),
+                (
+                    authority["runtime_id"],
+                    authority["release_id"],
+                    authority["config_digest"],
+                    authority["policy_digest"],
+                    key,
+                    key,
+                ),
             ).fetchone()
             if not row:
                 return None
@@ -594,6 +866,15 @@ class Store:
                 "UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), row["id"])
             )
             return Job(row["id"], row["dedupe_key"], Event(**json.loads(row["event"])))
+
+    def execution_intake(self, job_id):
+        with self.snapshot() as connection:
+            row = connection.execute(
+                "SELECT intake_source FROM automation_jobs WHERE job_id=?", (job_id,)
+            ).fetchone()
+        if row is None:
+            raise RuntimeError("Job has no admitted intake identity")
+        return row[0]
 
     def bind_target(self, job: Job, target: ExecutionTarget) -> bool:
         with self.transaction() as connection:
@@ -654,8 +935,12 @@ class Store:
         with self.connect() as connection:
             connection.execute("UPDATE jobs SET run_marker=? WHERE id=?", (marker, job_id))
 
-    def reserve_attempt(self, resource: str, limit: int) -> int | None:
+    def reserve_attempt(self, resource: str, limit: int, *, job=None) -> int | None:
         with self.transaction() as connection:
+            if job is not None:
+                self.automation.require_execution(job, connection=connection)
+            elif not self.automation.enabled(connection):
+                return None
             row = connection.execute(
                 "SELECT count FROM attempts WHERE resource=?", (resource,)
             ).fetchone()

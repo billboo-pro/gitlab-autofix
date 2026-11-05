@@ -16,6 +16,75 @@ ACTOR = {"kind": "local_cli", "id": "1000", "label": "fixture-operator"}
 ISSUE = {"project_id": 123, "resource_type": "issue", "resource_iid": 10}
 
 
+@pytest.mark.parametrize("resource_type", [[], {}, ["issue"]])
+def test_shared_controls_reject_malformed_resource_types_before_binding_a_request(
+    settings, store, resource_type
+):
+    controls = OperatorControls(settings, store)
+    with pytest.raises(APIError) as invalid:
+        controls.apply(
+            "start", {**ISSUE, "resource_type": resource_type}, key="invalid", actor=ACTOR
+        )
+    assert invalid.value.status == 422 and invalid.value.code == "invalid_fields"
+    assert MonitoringQueries(settings, store).actions()["items"] == []
+    assert store.status()["jobs"] == []
+    with store.snapshot() as connection:
+        assert connection.execute("SELECT count(*) FROM control_requests").fetchone()[0] == 0
+
+
+def test_another_verified_principal_cannot_replay_a_bound_request(settings, store):
+    controls = OperatorControls(settings, store)
+    original = controls.apply("start", ISSUE, key="principal-owned", actor=ACTOR)
+    with pytest.raises(APIError) as other:
+        controls.apply("start", ISSUE, key="principal-owned", actor={**ACTOR, "id": "1001"})
+    assert other.value.status == 409 and other.value.code == "idempotency_actor_conflict"
+    replay = controls.apply("start", ISSUE, key="principal-owned", actor=ACTOR)
+    assert replay.body["result"] == original.body["result"]
+    assert len(store.status()["jobs"]) == 1
+
+
+def test_dashboard_actor_dictionary_is_not_a_verified_browser_session(settings, store):
+    controls = OperatorControls(settings, store)
+    with pytest.raises(APIError) as unverified:
+        controls.apply(
+            "start",
+            ISSUE,
+            key="unverified-actor",
+            actor={"kind": "dashboard_operator", "id": "fixture-id", "label": "fixture"},
+        )
+    assert unverified.value.status == 401 and unverified.value.code == "authentication_required"
+    assert MonitoringQueries(settings, store).actions()["items"] == []
+    assert store.status()["jobs"] == []
+
+
+def test_legacy_actor_attribution_preserves_committed_retries_and_reserves_unknown_keys(
+    settings, store
+):
+    from autofix.store import Store
+
+    controls = OperatorControls(settings, store)
+    original = controls.apply("start", ISSUE, key="known-legacy", actor=ACTOR)
+    second = controls.apply(
+        "start", {**ISSUE, "resource_iid": 11}, key="expired-legacy", actor=ACTOR
+    )
+    # Freeze the pre-multi-operator request layout. Its action view could be pruned.
+    with store.connect() as connection:
+        connection.execute("ALTER TABLE control_requests DROP COLUMN principal_kind")
+        connection.execute("ALTER TABLE control_requests DROP COLUMN principal_id")
+        connection.execute("DELETE FROM operator_actions WHERE id=?", (second.body["action_id"],))
+        connection.execute("DELETE FROM meta WHERE key='schema:monitoring:2'")
+        connection.execute("INSERT OR REPLACE INTO meta VALUES ('schema:monitoring:1','complete')")
+
+    upgraded = Store(store.path)
+    controls = OperatorControls(settings, upgraded)
+    replay = controls.apply("start", ISSUE, key="known-legacy", actor=ACTOR)
+    assert replay.body["result"] == original.body["result"] and replay.body["replayed"] is True
+    with pytest.raises(APIError) as unknown:
+        controls.apply("start", {**ISSUE, "resource_iid": 11}, key="expired-legacy", actor=ACTOR)
+    assert unknown.value.code == "idempotency_owner_unavailable"
+    assert len(upgraded.status()["jobs"]) == 2
+
+
 def test_concurrent_identical_starts_create_one_action_and_effect_and_busy_refusals_are_audited(
     settings, store
 ):

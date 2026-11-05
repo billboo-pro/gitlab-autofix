@@ -7,14 +7,16 @@ After=network-online.target user@@UID@.service
 Type=simple
 User=@USER@
 WorkingDirectory=@ROOT@
-ExecStart="@UV@" run --frozen --no-dev --project "@ROOT@" autofix serve
+ExecStart="@PYTHON@" -m autofix.cli --root "@ROOT@" serve
 Environment="PATH=@PATH@"
 Environment="XDG_RUNTIME_DIR=/run/user/@UID@"
 Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/@UID@/bus"
-Restart=on-failure
-RestartSec=5
-TimeoutStopSec=30
-KillMode=control-group
+# Every explicit start/reboot is held; a failure never blindly restarts work.
+Restart=no
+# Normal stop waits for owned HTTP/worker finalization. Emergency kill is separate.
+TimeoutStopSec=infinity
+KillMode=mixed
+KillSignal=SIGTERM
 UMask=0077
 Nice=5
 NoNewPrivileges=true

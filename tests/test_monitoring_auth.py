@@ -1,10 +1,10 @@
 from dataclasses import replace
 
 import pytest
+from automation_helpers import historical_job
 from monitoring_helpers import assert_contract, sign_in
 
 from autofix.browser_auth import BrowserAuthentication
-from autofix.models import Event
 from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_app import create_monitoring_app
 from autofix.store import Store
@@ -19,6 +19,84 @@ def authenticated_app(settings, store):
     authentication.provision("operator", PASSWORD)
     app = create_monitoring_app(settings, authentication, MonitoringQueries(settings, store))
     return app, authentication
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b"{",
+        b'{"username":"operator","username":"duplicate","password":"unused"}',
+        b'{"username":"operator","password":NaN}',
+        b'{"username":"operator","password":Infinity}',
+        b'{"username":"operator","password":-Infinity}',
+        b'{"username":"operator","password":1e1000}',
+        b'{"username":"operator","password":"\\ud800"}',
+        b'{"username":"\\udfff","password":"unused"}',
+        b'{"username":"operator","password":"\xff"}',
+    ],
+    ids=[
+        "syntax",
+        "duplicate",
+        "nan",
+        "infinity",
+        "negative-infinity",
+        "overflowing-number",
+        "surrogate-password",
+        "surrogate-username",
+        "invalid-utf8",
+    ],
+)
+def test_malformed_login_json_is_rejected_without_session_or_operational_effects(
+    settings, store, body
+):
+    app, _ = authenticated_app(settings, store)
+    client = app.test_client()
+    csrf = client.get("/api/v1/auth/session", base_url=ORIGIN).json["csrf_token"]
+    response = client.post(
+        "/api/v1/auth/login",
+        base_url=ORIGIN,
+        data=body,
+        content_type="application/json",
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    assert response.status_code == 400
+    assert_contract("ErrorResponse", response.json)
+    assert response.json["error"]["code"] == "invalid_json"
+    assert client.get("/api/v1/auth/session", base_url=ORIGIN).json["authenticated"] is False
+    assert store.status()["jobs"] == []
+    with store.snapshot() as connection:
+        assert connection.execute("SELECT count(*) FROM login_throttle").fetchone()[0] == 0
+
+
+def test_deep_valid_json_reaches_field_validation_without_attempting_login(settings, store):
+    app, _ = authenticated_app(settings, store)
+    client = app.test_client()
+    csrf = client.get("/api/v1/auth/session", base_url=ORIGIN).json["csrf_token"]
+    response = client.post(
+        "/api/v1/auth/login",
+        base_url=ORIGIN,
+        data=b'{"username":"operator","password":' + b"[" * 8000 + b"0" + b"]" * 8000 + b"}",
+        content_type="application/json",
+        headers={"Origin": ORIGIN, "X-CSRF-Token": csrf},
+    )
+    # Decoder recursion limits vary by interpreter; neither path may attempt login.
+    assert response.status_code in {400, 422}
+    assert_contract("ErrorResponse", response.json)
+    with store.snapshot() as connection:
+        assert connection.execute("SELECT count(*) FROM login_throttle").fetchone()[0] == 0
+
+
+def test_valid_unicode_credentials_are_not_rejected_as_malformed_json(settings, store):
+    configuration = replace(settings, monitoring_enabled=True, monitoring_origins=(ORIGIN,))
+    authentication = BrowserAuthentication(store)
+    username, password = "op\u00e9rator\U0001f642", "unicode-fixture-password-\U0001f512"
+    authentication.provision(username, password)
+    app = create_monitoring_app(
+        configuration, authentication, MonitoringQueries(configuration, store)
+    )
+    client = app.test_client()
+    sign_in(client, username=username, password=password)
+    assert client.get("/api/v1/auth/session", base_url=ORIGIN).json["authenticated"] is True
 
 
 def test_bootstrap_login_rotates_revocable_browser_session_and_csrf(settings, store):
@@ -76,7 +154,7 @@ def test_session_survives_restart_and_time_but_logout_and_password_reset_revoke(
     first_csrf = sign_in(first)
     second = app.test_client()
     sign_in(second)
-    store.enqueue(Event("issue_fix", 123, 10), "still-queued")
+    historical_job(store, iid=10)  # Preserved prior work, not a held admission bypass.
     authentication.reset_password("replacement-fixture-password")
     assert first.get("/api/v1/jobs", base_url=ORIGIN).status_code == 401
     assert second.get("/api/v1/jobs", base_url=ORIGIN).status_code == 401
@@ -101,7 +179,9 @@ def test_host_origin_and_fetch_guards_ignore_forwarded_headers(settings, store, 
     assert_contract("ErrorResponse", response.json)
 
 
-def test_login_throttle_is_global_durable_and_errors_never_echo_credentials(settings, store):
+def test_login_throttle_is_account_scoped_durable_and_errors_never_echo_credentials(
+    settings, store
+):
     app, _ = authenticated_app(settings, store)
     client = app.test_client()
     csrf = client.get("/api/v1/auth/session", base_url=ORIGIN).json["csrf_token"]
@@ -111,7 +191,7 @@ def test_login_throttle_is_global_durable_and_errors_never_echo_credentials(sett
             "/api/v1/auth/login",
             base_url=ORIGIN,
             headers=headers,
-            json={"username": "unknown", "password": "private-invalid-password"},
+            json={"username": "operator", "password": "private-invalid-password"},
         )
         assert response.status_code == 401
         assert "private-invalid-password" not in response.get_data(as_text=True)

@@ -1,4 +1,5 @@
 import threading
+from fnmatch import fnmatchcase
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -124,6 +125,20 @@ class GitLab:
     def branch(self, project_id: int, branch: str) -> dict:
         return self.get(f"projects/{project_id}/repository/branches/{quote(branch, safe='')}")
 
+    def branch_protected(self, project_id: int, branch: str) -> bool:
+        """Observe complete project/inherited protection, including absent branch names."""
+        rules = self.pages(f"projects/{project_id}/protected_branches")
+        for rule in rules:
+            name = rule.get("name") if isinstance(rule, dict) else None
+            if (
+                not isinstance(name, str)
+                or not name
+                or len(name) > 255
+                or any(ord(char) < 32 or char in "?[]{}" for char in name)
+            ):
+                raise GitLabError("Protected-branch authority is missing or unsupported")
+        return any(fnmatchcase(branch, rule["name"]) for rule in rules)
+
     def existing_issue_mrs(self, project_id: int, branch: str) -> list[dict]:
         return self.pages(
             f"projects/{project_id}/merge_requests",
@@ -131,6 +146,53 @@ class GitLab:
             source_branch=branch,
             scope="all",
         )
+
+    def create_worker_mr(
+        self,
+        project: Project,
+        *,
+        source_branch: str,
+        target_branch: str,
+        issue_iid: int,
+        candidate: str,
+    ):
+        """One bounded publisher-owned create; no generic write/merge/retry interface."""
+        if source_branch in {project.default_branch, target_branch} or issue_iid < 1:
+            raise GitLabError("Worker MR delivery scope is invalid")
+        payload = {
+            "source_branch": source_branch,
+            "target_branch": target_branch,
+            "title": f"Issue #{issue_iid}: prepared delivery",
+            "description": f"Related to #{issue_iid}.\n\nWorker-verified candidate `{candidate}`. "
+            "Required local checks and publication are not post-publication CI "
+            "or complete issue acceptance.",
+            "remove_source_branch": False,
+            "allow_collaboration": False,
+        }
+        try:
+            # GET retry policy must not apply even to connection attempts for this write.
+            with requests.Session() as session:
+                session.headers.update({"PRIVATE-TOKEN": self.token})
+                session.mount("https://", HTTPAdapter(max_retries=0))
+                response = session.post(
+                    f"{self.url}/api/v4/projects/{project.id}/merge_requests",
+                    json=payload,
+                    timeout=(5, 30),
+                    allow_redirects=False,
+                )
+        except requests.RequestException as exc:
+            raise GitLabError(
+                "Worker MR creation outcome is unknown; reconcile before retry"
+            ) from exc
+        if not 200 <= response.status_code < 300:
+            raise GitLabError(
+                f"Worker MR creation returned HTTP {response.status_code}; reconcile delivery",
+                response.status_code,
+            )
+        try:
+            return response.json()
+        except ValueError as exc:
+            raise GitLabError("Worker MR creation response is unknown; reconcile delivery") from exc
 
     def link(self, project: Project, kind: str, iid: int) -> str:
         path = quote(project.path, safe="/")

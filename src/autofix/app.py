@@ -45,6 +45,8 @@ def create_app(settings: Settings, intake: Intake, healthy=None) -> Flask:
             log.warning("Invalid webhook payload: %s", type(exc).__name__)
             return jsonify(error="invalid event payload"), 400
         # No GitLab requests or agent execution happen inside this request.
+        if reason == "automation held":
+            return jsonify(status="refused", reason_code="automation_held"), 409
         log.info("Webhook %s: %s", "queued" if queued else "ignored", reason)
         return jsonify(status="queued" if queued else "ignored"), 200
 

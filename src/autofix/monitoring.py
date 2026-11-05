@@ -305,6 +305,11 @@ class MonitoringQueries:
             "SELECT min(created) FROM jobs WHERE status='queued'"
         ).fetchone()[0]
         observed = self.runtime.health_snapshot() if self.runtime else {}
+        automation = self.store.automation.snapshot(connection)
+        if not self.runtime or not getattr(
+            getattr(self.runtime, "automation", None), "runtime_id", None
+        ):
+            automation["state"] = "unknown"
         return {
             "status": observed.get("status", "unknown"),
             "receiver_alive": observed.get("receiver_alive"),
@@ -319,6 +324,7 @@ class MonitoringQueries:
             "available_slots": observed.get("available_slots"),
             "available_memory_mb": observed.get("available_memory_mb"),
             "capacity_observed_at": timestamp(observed.get("capacity_observed")),
+            "automation": automation,
             "limitations": [
                 "Liveness and last output do not certify useful agent progress, "
                 "dependency connectivity or repair correctness."
@@ -404,7 +410,7 @@ class MonitoringQueries:
             values,
             {"project_id", "kind", "state", "requested_from", "requested_before"},
             enums={
-                "kind": {"start", "cancel", "reset_budget", "acknowledge", "unknown"},
+                "kind": {"start", "cancel", "reset_budget", "acknowledge", "hold", "unknown"},
                 "state": {"pending", "applied", "no_op", "rejected", "interrupted", "unknown"},
             },
             date_prefix="requested",

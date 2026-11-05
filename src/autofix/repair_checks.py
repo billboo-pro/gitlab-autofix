@@ -570,7 +570,7 @@ class RepairProfile:
 @dataclass(frozen=True)
 class CandidateRevision:
     project_id: int
-    mr_iid: int
+    mr_iid: int | None
     branch: str
     base: str
     commit: str
@@ -621,6 +621,8 @@ class CheckedCandidate:
     checks: tuple[dict, ...]
     fixture_teardown: str
     integration_commit: str = ""
+    authorization: object | None = None
+    process_teardown: str = "not verified"
 
     @property
     def evidence(self) -> dict:
@@ -632,10 +634,25 @@ class CheckedCandidate:
             "repair_profile_sha256": self.profile_sha256,
             "checks": list(self.checks),
             "fixture_teardown": self.fixture_teardown,
+            "process_teardown": self.process_teardown,
+            **(
+                {
+                    "standing_policy_id": self.authorization.policy_id,
+                    "standing_rule_id": self.authorization.rule_id,
+                    "standing_policy_sha256": self.authorization.policy_digest,
+                    "standing_policy_set_sha256": self.authorization.policy_set_digest,
+                }
+                if self.authorization is not None
+                else {}
+            ),
             **({"integration_commit": self.integration_commit} if self.integration_commit else {}),
         }
 
     def assert_current(self, job: Job, target: ExecutionTarget, workspace: Path, base: str):
+        if self.authorization is not None:
+            self.authorization.assert_current()
+            if self.authorization.job_id != job.id or self.authorization.target != target:
+                raise RepairError("Standing authorization does not bind this candidate/job/target")
         if (
             self.job_id != job.id
             or not self.checks
@@ -644,6 +661,8 @@ class CheckedCandidate:
             raise RepairError("Missing or invalid worker-owned verification evidence")
         if self.fixture_teardown not in {"verified", "not required"}:
             raise RepairError("Required fixture teardown was not verified")
+        if self.process_teardown != "verified":
+            raise RepairError("Required check process teardown was not verified")
         if (
             self.profile_path.is_symlink()
             or hashlib.sha256(self.profile_path.read_bytes()).hexdigest() != self.profile_sha256
@@ -665,10 +684,10 @@ class _CheckStop:
 class RepairChecks:
     """Run explicitly authorized checks after the agent stops, then bind their evidence."""
 
-    def __init__(self, settings: Settings, *, observation=None):
+    def __init__(self, settings: Settings, *, observation=None, supervisor=None):
         self.settings = settings
         self.observation = observation
-        self.supervisor = Supervisor(
+        self.supervisor = supervisor or Supervisor(
             settings.systemd_scope, min(settings.agent_memory_mb or 2048, 2048)
         )
 
@@ -685,6 +704,7 @@ class RepairChecks:
         scope_base: str | None = None,
         database=None,
         on_start=None,
+        authorization=None,
     ) -> CheckedCandidate:
         parent = self.settings.state_dir / "check-evidence"
         if parent.is_symlink():
@@ -697,11 +717,14 @@ class RepairChecks:
             "owner": "worker",
             "checks": [],
             "fixture_teardown": "pending" if database else "not required",
+            "process_teardown": "pending",
             "artifact_directory": str(out),
         }
         secrets = self.settings.secrets + (database.secrets if database else ())
         records = evidence["checks"]
         registered_sources = []
+        command_count = 0
+        runner_versions = {}
         env = safe_environment()
         env.update(
             {
@@ -717,18 +740,23 @@ class RepairChecks:
         if database:
             env = checked_environment({**env, **database.environment})
 
-        def run_command(argv, record):
+        def run_command(argv, record, *, capture=False):
+            nonlocal command_count
             if stop.is_set():
                 raise RepairError("Worker verification canceled before its required check")
             signal = _CheckStop(stop)
             timer = threading.Timer(600, signal.expired.set)
             timer.start()
-            logfile = out / f"command-{len(records)}.log"
+            command_count += 1
+            logfile = out / f"command-{command_count}.log"
             registered_sources.append(("check_log", logfile, len(records) - 1))
+            process = None
 
-            def started(process):
+            def started(child):
+                nonlocal process
+                process = child
                 if on_start:
-                    on_start(process)
+                    on_start(child)
                 if self.observation:
                     self.observation.process_started(job.id, "worker_checks")
 
@@ -756,16 +784,43 @@ class RepairChecks:
                 )
                 if signal.expired.is_set() or result.cancelled:
                     raise RepairError("Required worker check timed out or was canceled")
-                return result.returncode
+                return result if capture else result.returncode
             finally:
                 timer.cancel()
-                if on_start:
-                    on_start(None)
+                try:
+                    self.supervisor.cleanup(marker, process)
+                    record["process_teardown"] = "verified"
+                    evidence["process_teardown"] = "verified"
+                except Exception as exc:
+                    evidence["process_teardown"] = "not verified"
+                    raise RepairError(
+                        "Worker check process teardown could not be verified"
+                    ) from exc
+                finally:
+                    if on_start:
+                        on_start(None)
 
         try:
+            if authorization is not None:
+                authorization.assert_current()
+                if authorization.job_id != job.id or authorization.target != target:
+                    raise RepairError("Standing verification authorization differs from job/target")
             revision = CandidateRevision.observe(target, workspace, base)
             evidence.update(asdict(revision))
             scope_from = scope_base or base
+            if (
+                authorization is not None
+                and authorization.supplemental is not None
+                and scope_from != base
+            ):
+                handoff = authorization.supplemental.handoff
+                if (
+                    handoff is None
+                    or not handoff.integration
+                    or git(workspace, "rev-parse", f"{scope_from}^{{tree}}", env=env)
+                    != handoff.expected_tree
+                ):
+                    raise RepairError("Supplemental scope base has no bound reviewed integration")
             # Pushing publishes reachable history, not only the final net tree diff.
             # Commits before scope_from are the reviewed candidate/verified integration and are
             # bound by hash/tree above; everything reachable from a published target branch is
@@ -777,6 +832,17 @@ class RepairChecks:
                 f"{scope_from}..{revision.commit}",
                 env=safe_environment(),
             ).splitlines()
+            scoped_commits = set(commits)
+            if authorization is not None and scope_from != base:
+                # A supplemental handoff can narrow the agent-work range, never the
+                # standing authority for all newly reachable published history.
+                commits = git(
+                    workspace,
+                    "rev-list",
+                    "--reverse",
+                    f"{base}..{revision.commit}",
+                    env=safe_environment(),
+                ).splitlines()
             evidence["checked_history_commits"] = commits
             for commit in commits:
                 names = git(
@@ -799,6 +865,16 @@ class RepairChecks:
                         raise RepairError(
                             "Candidate history exceeds the approved changed-file scope"
                         )
+                    if (
+                        authorization is not None
+                        and authorization.supplemental is not None
+                        and commit in scoped_commits
+                        and not any(
+                            fnmatchcase(name, value)
+                            for value in authorization.supplemental.allowed_changes
+                        )
+                    ):
+                        raise RepairError("Candidate history exceeds supplemental approved scope")
                     if PurePosixPath(name).name.startswith(".env") and not name.endswith(
                         ".example"
                     ):
@@ -822,6 +898,15 @@ class RepairChecks:
                 relative_path(name)
                 if not any(fnmatchcase(name, pattern) for pattern in profile.allowed_changes):
                     raise RepairError("Candidate changes exceed the operator-approved repair scope")
+                if (
+                    authorization is not None
+                    and authorization.supplemental is not None
+                    and not any(
+                        fnmatchcase(name, value)
+                        for value in authorization.supplemental.allowed_changes
+                    )
+                ):
+                    raise RepairError("Candidate changes exceed supplemental approved scope")
                 if PurePosixPath(name).name.startswith(".env") and not name.endswith(".example"):
                     raise RepairError("Credential/environment files cannot be repair publication")
             if profile.needs_postgres and database is None:
@@ -848,6 +933,28 @@ class RepairChecks:
                 )
                 registered_sources.append(("check_result", result_path, len(records) - 1))
                 if check.kind == "browser":
+                    version_command = (
+                        "pnpm",
+                        "--filter",
+                        "@banter/web",
+                        "exec",
+                        "playwright",
+                        "--version",
+                    )
+                    if version_command not in runner_versions:
+                        probe = run_command(list(version_command), record, capture=True)
+                        output = getattr(probe, "output", "")
+                        if (
+                            probe.returncode
+                            or not isinstance(output, str)
+                            or output.strip() != "Version 1.52.0"
+                        ):
+                            raise RepairError(
+                                "Required Playwright runner version is missing or unsupported; "
+                                "approved helper pin is 1.52.0"
+                            )
+                        runner_versions[version_command] = "1.52.0"
+                    record["runner_version"] = runner_versions[version_command]
                     browser_report = out / f"browser-{index}" / "playwright.json"
                     code = run_command(
                         [
@@ -901,6 +1008,22 @@ class RepairChecks:
                         "run",
                         "./" + str(local),
                     ]
+                version_command = (*prefix[:-2], "--version")
+                if version_command not in runner_versions:
+                    probe = run_command(list(version_command), record, capture=True)
+                    output = getattr(probe, "output", "")
+                    version = (
+                        re.match(r"^vitest/(3\.2\.\d+)(?:\s|$)", output.strip())
+                        if isinstance(output, str) and len(output) <= 1024
+                        else None
+                    )
+                    if probe.returncode or version is None:
+                        raise RepairError(
+                            "Required Vitest runner version is missing or unsupported; "
+                            "supported CLI line is 3.2.x"
+                        )
+                    runner_versions[version_command] = version.group(1)
+                record["runner_version"] = runner_versions[version_command]
                 code = run_command(
                     [
                         *prefix,
@@ -940,6 +1063,8 @@ class RepairChecks:
                 tuple(records),
                 evidence["fixture_teardown"],
                 evidence.get("integration_commit", ""),
+                authorization,
+                evidence["process_teardown"],
             )
             checked.assert_current(job, target, workspace, base)
             evidence["local_checks_passed"] = True

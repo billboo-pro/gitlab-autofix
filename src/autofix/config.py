@@ -3,6 +3,7 @@ import re
 import tomllib
 import uuid
 from dataclasses import dataclass, field
+from ipaddress import ip_address
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -158,9 +159,13 @@ class Settings:
     monitoring_enabled: bool = False
     monitoring_port: int = 5001
     monitoring_origins: tuple[str, ...] = ()
+    monitoring_private_origin: str = ""
+    monitoring_frontend_dir: Path | None = None
+    monitoring_dashboard_port: int = 5173
     receipt_retention_days: int = 30
     action_retention_days: int = 0
     report_retention_days: int = 0
+    audit_retention_days: int = 30
 
     @property
     def db_path(self) -> Path:
@@ -204,6 +209,10 @@ class Settings:
         postgres = PostgresConfig.load(env, projects, max_agents)
         if postgres and postgres.projects and vitest_workers > 2:
             raise ConfigError("The PostgreSQL test pilot requires VITEST_WORKERS at most 2")
+        frontend_dir = get("MONITORING_FRONTEND_DIR")
+        audit_retention = integer("AUDIT_RETENTION_DAYS", 30, 30)
+        if audit_retention >= 2**31:
+            raise ConfigError("AUDIT_RETENTION_DAYS must be a bounded applicable audit policy")
         return cls(
             root=root,
             state_dir=absolute_path(get("STATE_DIR", state_default), root),
@@ -236,12 +245,43 @@ class Settings:
             monitoring_origins=tuple(
                 part.strip() for part in get("MONITORING_ORIGINS").split(",") if part.strip()
             ),
+            monitoring_private_origin=get("MONITORING_PRIVATE_ORIGIN"),
+            # Preserve this path's symlinks/parent segments for fail-closed bundle validation.
+            monitoring_frontend_dir=(root / Path(frontend_dir).expanduser())
+            if frontend_dir
+            else None,
+            monitoring_dashboard_port=integer("MONITORING_DASHBOARD_PORT", 5173),
             receipt_retention_days=integer("RECEIPT_RETENTION_DAYS", 30),
             action_retention_days=integer("ACTION_RETENTION_DAYS", 0, 0),
             report_retention_days=integer("REPORT_RETENTION_DAYS", 0, 0),
+            audit_retention_days=audit_retention,
         )
 
     def validate_monitoring(self):
+        if (
+            type(self.audit_retention_days) is not int
+            or not 30 <= self.audit_retention_days < 2**31
+        ):
+            raise ConfigError("Audit retention must be a bounded policy of at least 30 days")
+        if self.monitoring_frontend_dir is not None:
+            if not self.monitoring_enabled:
+                raise ConfigError("Dashboard serving requires MONITORING_ENABLED=true")
+            if (
+                not isinstance(self.monitoring_frontend_dir, Path)
+                or not self.monitoring_frontend_dir.is_absolute()
+                or ".." in self.monitoring_frontend_dir.parts
+            ):
+                raise ConfigError(
+                    "MONITORING_FRONTEND_DIR must be absolute without parent traversal"
+                )
+            if (
+                type(self.monitoring_dashboard_port) is not int
+                or not 1 <= self.monitoring_dashboard_port <= 65535
+                or self.monitoring_dashboard_port in (self.port, self.monitoring_port)
+            ):
+                raise ConfigError(
+                    "MONITORING_DASHBOARD_PORT must be a valid separate loopback port"
+                )
         if not self.monitoring_enabled:
             return
         if (
@@ -250,8 +290,45 @@ class Settings:
             or self.monitoring_port == self.port
         ):
             raise ConfigError("MONITORING_PORT must be a valid separate local port")
-        if not self.monitoring_origins:
+        if not self.monitoring_origins and not self.monitoring_private_origin:
             raise ConfigError("Enabled monitoring requires explicit MONITORING_ORIGINS")
+        if self.monitoring_private_origin:
+            try:
+                private = urlsplit(self.monitoring_private_origin)
+                private_port = private.port
+            except ValueError as exc:
+                raise ConfigError(
+                    "MONITORING_PRIVATE_ORIGIN must be one exact HTTPS origin"
+                ) from exc
+            try:
+                ip_address(private.hostname or "")
+                private_is_ip = True
+            except ValueError:
+                private_is_ip = False
+            canonical_private = f"https://{private.hostname}"
+            if private_port is not None and private_port != 443:
+                canonical_private += f":{private_port}"
+            if (
+                private.scheme != "https"
+                or not private.hostname
+                or "." not in private.hostname
+                or private_is_ip
+                or any(
+                    not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                    for label in private.hostname.split(".")
+                )
+                or private.hostname in {"127.0.0.1", "localhost", "::1"}
+                or private.username
+                or private.password
+                or private.path
+                or private.query
+                or private.fragment
+                or (private_port is not None and not 1 <= private_port <= 65535)
+                or self.monitoring_private_origin != canonical_private
+            ):
+                raise ConfigError(
+                    "MONITORING_PRIVATE_ORIGIN must be one exact private HTTPS origin"
+                )
         for origin in self.monitoring_origins:
             try:
                 parsed = urlsplit(origin)
@@ -285,9 +362,13 @@ class Settings:
             raise ConfigError("Set GITLAB_TOKEN to the app's dedicated GitLab token")
 
     def prepare_state(self) -> None:
+        if self.state_dir.is_symlink() or (
+            self.state_dir.exists() and self.state_dir.stat().st_uid != os.getuid()
+        ):
+            raise ConfigError("State preparation requires the existing local OS owner")
         self.state_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.state_dir.chmod(0o700)
-        for name in ("logs", "runtime", "reports"):
+        for name in ("logs", "runtime", "reports", "monitoring-files"):
             path = self.state_dir / name
             path.mkdir(exist_ok=True, mode=0o700)
             path.chmod(0o700)

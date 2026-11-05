@@ -4,6 +4,7 @@ import pytest
 
 from autofix.app import create_app
 from autofix.intake import Intake
+from autofix.monitoring import MonitoringQueries
 
 
 def client(settings, store, identity):
@@ -56,6 +57,27 @@ def test_bad_json_and_size_limit(settings, store, identity):
     assert (
         web.post("/gitlab-webhook", json={"padding": "x" * 500}, headers=headers).status_code == 413
     )
+
+
+@pytest.mark.parametrize(
+    "section,field", [("project", "id"), ("object_attributes", "id"), ("merge_request", "iid")]
+)
+@pytest.mark.parametrize("value", [2**63, float("inf"), 1.5])
+def test_invalid_webhook_identifiers_are_audited_without_queuing(
+    settings, store, identity, pipeline_payload, section, field, value
+):
+    pipeline_payload[section][field] = value
+    response = client(settings, store, identity).post(
+        "/gitlab-webhook",
+        json=pipeline_payload,
+        headers={"X-Gitlab-Token": settings.webhook_secret},
+    )
+    assert response.status_code == 400
+    assert response.json == {"error": "invalid event payload"}
+    assert store.status()["jobs"] == []
+    receipt = MonitoringQueries(settings, store).receipts()["items"][0]
+    assert receipt["decision"] == "invalid"
+    assert receipt["reason_code"] == "invalid_payload"
 
 
 def test_health_never_contains_private_config(settings, store, identity):

@@ -29,6 +29,9 @@ class FakeRuntime:
         self.started += 1
         self.owns_state = True
 
+    def begin_shutdown(self):
+        pass  # Native cases are deferred; Runtime's admission phase is tested offline.
+
     def stop(self):
         self.owns_state = False
 
@@ -201,7 +204,7 @@ def test_io_failure_is_supervised_and_all_listeners_and_ownership_are_released(
     )
     try:
         serving.start()
-        with pytest.raises(RuntimeError, match="both listeners"):
+        with pytest.raises(RuntimeError, match="all configured listeners"):
             serving.wait()
     finally:
         serving.stop()

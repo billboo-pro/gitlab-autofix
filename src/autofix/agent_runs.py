@@ -7,12 +7,13 @@ import uuid
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from autofix.automation import AutomationError
 from autofix.config import Settings
 from autofix.models import Job
 from autofix.observation import ExecutionObservation
 from autofix.processes import Supervisor, kill_tagged, stop_scope
 from autofix.publication import PublicationResult
-from autofix.repair_checks import RepairChecks, RepairError, RepairProfile
+from autofix.repair_checks import RepairChecks, RepairError
 from autofix.review_comments import ReviewBriefing
 from autofix.runner import AgentError, Runner, RunResult
 from autofix.store import Store
@@ -53,6 +54,7 @@ class _Resources:
         self.process = None
         self.database = None
         self.closed = False
+        self.cleanup_failed = False
         self.lock = threading.RLock()
 
     def attach(self, process) -> None:
@@ -68,20 +70,31 @@ class _Resources:
                 return
             self.closed = True
             try:
-                self.stop_processes(process)
-            finally:
-                if self.database:
-                    self.database.close()
+                try:
+                    self.stop_processes(process)
+                finally:
+                    self.close_database()
+            except Exception:
+                self.cleanup_failed = True
+                raise
 
     def stop_processes(self, process=None) -> None:
         with self.lock:
-            self.supervisor.cleanup(self.marker, process or self.process)
+            try:
+                self.supervisor.cleanup(self.marker, process or self.process)
+            except Exception:
+                self.cleanup_failed = True
+                raise
             self.process = None
 
     def close_database(self) -> None:
         with self.lock:
             if self.database:
-                self.database.close()
+                try:
+                    self.database.close()
+                except Exception:
+                    self.cleanup_failed = True
+                    raise
                 self.database = None
 
     def attach_database(self, lease) -> None:
@@ -111,6 +124,8 @@ class AgentRuns:
         *,
         supervisor: Supervisor | None = None,
         test_databases: TestDatabases | None = None,
+        policies=None,
+        check_supervisor=None,
     ):
         self.settings = settings
         self.store = store
@@ -119,6 +134,8 @@ class AgentRuns:
         self.stop_event = stop
         self.supervisor = supervisor or Supervisor(settings.systemd_scope, settings.agent_memory_mb)
         self.test_databases = test_databases or TestDatabases(settings)
+        self.policies = policies
+        self.check_supervisor = check_supervisor
         self._active: dict[int, _Resources] = {}
         self._lock = threading.RLock()
         self._closed = False
@@ -141,6 +158,7 @@ class AgentRuns:
         publish=None,
         require_profile: bool = False,
         current_review: ReviewBriefing | None = None,
+        authorization=None,
     ) -> CompletedRun:
         marker = f"autofix-{uuid.uuid4().hex}"
         resources = _Resources(marker, self.supervisor)
@@ -148,6 +166,10 @@ class AgentRuns:
         if current_review is not None:
             details["current_review"] = current_review.evidence
         signal = _StopSignal(self, job.id)
+        try:
+            self.store.automation.require_execution(job, target)
+        except AutomationError as exc:
+            raise AgentRunError(str(exc), details) from exc
         with self._lock:
             if signal.is_set():
                 raise AgentRunError("Stopped before creating an agent", details)
@@ -156,10 +178,28 @@ class AgentRuns:
         try:
             self.observation.phase(job, "preparing")
             project = self.settings.projects[target.project_id]
-            profile = RepairProfile.load(self.settings, target)
-            if require_profile and target.repair_resource and not profile:
+            if authorization is None and self.policies is not None:
+                authorization = self.policies.authorize(
+                    job, target, intake_source=self.store.execution_intake(job.id)
+                )
+            if authorization is not None:
+                self.store.automation.require_execution(job, target, authorization=authorization)
+                authorization.assert_current()
+                if authorization.job_id != job.id or authorization.target != target:
+                    raise RunRejected("Standing authorization differs from this job/target")
+                profile = authorization.verification if not target.report_only else None
+                details["standing_authorization"] = {
+                    "policy_id": authorization.policy_id,
+                    "rule_id": authorization.rule_id,
+                    "policy_sha256": authorization.policy_digest,
+                    "policy_set_sha256": authorization.policy_set_digest,
+                }
+            else:
+                profile = None
+            if authorization is None:
                 raise RunRejected(
-                    "Supervised MR repair requires an operator-approved repair profile"
+                    "Automatic coding requires independently qualified worker-controlled coverage; "
+                    "legacy publication is blocked"
                 )
             if profile:
                 details.update(
@@ -180,10 +220,11 @@ class AgentRuns:
                     target.branch,
                     issue=target.create_mr,
                     marker=marker,
-                    **({"fresh": True} if profile else {}),
+                    **({"fresh": True, "base_branch": target.target_branch} if profile else {}),
                 )
                 details["workspace"] = str(workspace)
-                if target.source_sha and base != target.source_sha:
+                expected_base = target.base_branch_sha if target.create_mr else target.source_sha
+                if not expected_base or base != expected_base:
                     raise RunRejected("Source branch advanced; stale repair refused")
                 if profile:
                     handoff = profile.prepare(workspace, base)
@@ -219,9 +260,10 @@ class AgentRuns:
             if signal.is_set():
                 raise RunStopped("Canceled during test capability preparation")
             if target.repair_resource:
+                self.store.automation.require_execution(job, target)
                 details["previous_repairs"] = self.store.history(target.repair_resource, job.id)
                 attempt = self.store.reserve_attempt(
-                    target.repair_resource, self.settings.max_mr_attempts
+                    target.repair_resource, self.settings.max_mr_attempts, job=job
                 )
                 if attempt is None:
                     raise RunRejected("MR repair attempt budget exhausted")
@@ -281,6 +323,10 @@ class AgentRuns:
             if profile and output.summary.outcome == "prepared":
                 if publish is None:
                     raise RunRejected("Prepared repair has no worker-owned publisher")
+                # Runner callbacks are useful, but not the worker's teardown decision.
+                # Refuse verification/delivery if the owned agent cleanup cannot complete.
+                resources.stop_processes()
+                details["agent_teardown"] = {"verified": True, "owner": "worker"}
                 # The agent's fixture contents are not independent verification evidence.
                 resources.close_database()
                 verification_lease = None
@@ -291,7 +337,9 @@ class AgentRuns:
                     if verification_lease:
                         resources.attach_database(verification_lease)
                 self.observation.phase(job, "worker_checks")
-                checked = RepairChecks(self.settings, observation=self.observation).run(
+                checked = RepairChecks(
+                    self.settings, observation=self.observation, supervisor=self.check_supervisor
+                ).run(
                     job,
                     target,
                     profile,
@@ -306,11 +354,13 @@ class AgentRuns:
                     else None,
                     database=verification_lease,
                     on_start=resources.attach,
+                    authorization=authorization,
                 )
                 details["worker_verification"] = checked.evidence
                 conclusion = publish(
                     job, target, project, workspace, base, output.summary, checked, signal, marker
                 )
+                details["publication"] = conclusion.evidence
                 return CompletedRun(output, workspace, base, details, conclusion)
             return CompletedRun(output, workspace, base, details)
         except Exception as exc:
@@ -321,14 +371,29 @@ class AgentRuns:
                     "verified": False,
                     "reason": str(exc),
                 }
+                if (
+                    exc.evidence.get("process_teardown") == "not verified"
+                    or exc.evidence.get("fixture_teardown") == "not verified"
+                ):
+                    resources.cleanup_failed = True
             raise AgentRunError(str(exc), details) from exc
         finally:
+            cleanup_error = None
             try:
                 resources.close()
+            except Exception as exc:
+                cleanup_error = exc
             finally:
                 self._remove_files(marker)
                 with self._lock:
                     self._active.pop(job.id, None)
+            if resources.cleanup_failed:
+                details["teardown"] = {"verified": False, "owner": "worker"}
+                self.store.automation.record_cleanup_failure(job)
+            if cleanup_error is not None:
+                raise AgentRunError(
+                    "Run teardown could not be verified", details
+                ) from cleanup_error
 
     def _remove_files(self, marker: str) -> None:
         if not re.fullmatch(r"autofix-[a-f0-9]{32}", marker):

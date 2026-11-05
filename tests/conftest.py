@@ -26,7 +26,7 @@ def settings(tmp_path):
 
 @pytest.fixture
 def store(settings):
-    return Store(settings.db_path)
+    return Store.upgrade(settings.db_path)
 
 
 @pytest.fixture

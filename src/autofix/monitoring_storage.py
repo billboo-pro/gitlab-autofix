@@ -1,10 +1,14 @@
-"""Additive monitoring schema in the existing operational database.
+"""Versioned monitoring schema in the existing operational database.
 
 No historical observations are synthesized. Request bindings are separate from the
 retained action view so history retention can never reapply an old operator intent.
 """
 
-SCHEMA_KEY = "schema:monitoring:1"
+import json
+
+from autofix.security_audit import install as install_audit
+
+SCHEMA_KEY = "schema:monitoring:3"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_observations (
     job_id INTEGER PRIMARY KEY,
@@ -17,7 +21,8 @@ CREATE TABLE IF NOT EXISTS job_observations (
 CREATE TABLE IF NOT EXISTS control_requests (
     key_hash TEXT PRIMARY KEY, fingerprint TEXT NOT NULL,
     action_id TEXT NOT NULL UNIQUE, state TEXT NOT NULL,
-    response TEXT NOT NULL, response_status INTEGER NOT NULL
+    response TEXT NOT NULL, response_status INTEGER NOT NULL,
+    principal_kind TEXT, principal_id TEXT
 );
 CREATE TABLE IF NOT EXISTS operator_actions (
     id TEXT PRIMARY KEY, kind TEXT NOT NULL, state TEXT NOT NULL,
@@ -36,18 +41,23 @@ CREATE INDEX IF NOT EXISTS receipts_newest ON webhook_receipts(received DESC, id
 CREATE TABLE IF NOT EXISTS issue_delivery_bindings (
     delivery_key TEXT PRIMARY KEY, job_id INTEGER
 );
-CREATE TABLE IF NOT EXISTS dashboard_account (
-    singleton INTEGER PRIMARY KEY CHECK (singleton=1),
-    id TEXT NOT NULL UNIQUE, username TEXT NOT NULL, password_hash TEXT NOT NULL,
-    version INTEGER NOT NULL DEFAULT 1
+CREATE TABLE IF NOT EXISTS dashboard_accounts (
+    id TEXT PRIMARY KEY, username TEXT NOT NULL UNIQUE, password_hash TEXT NOT NULL,
+    version INTEGER NOT NULL DEFAULT 1,
+    enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0,1))
 );
 CREATE TABLE IF NOT EXISTS browser_sessions (
     token_hash TEXT PRIMARY KEY, csrf_token TEXT NOT NULL, account_id TEXT,
-    account_version INTEGER, created REAL NOT NULL
+    account_version INTEGER, created REAL NOT NULL,
+    audience TEXT NOT NULL DEFAULT 'local'
 );
 CREATE TABLE IF NOT EXISTS login_throttle (
     singleton INTEGER PRIMARY KEY CHECK (singleton=1),
     window_started REAL NOT NULL, attempts INTEGER NOT NULL, blocked_until REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS account_login_throttle (
+    username_hash TEXT PRIMARY KEY, window_started REAL NOT NULL,
+    attempts INTEGER NOT NULL, blocked_until REAL NOT NULL
 );
 CREATE TABLE IF NOT EXISTS artifacts (
     id TEXT PRIMARY KEY, job_id INTEGER NOT NULL, role TEXT NOT NULL,
@@ -73,4 +83,41 @@ def install(connection):
     for statement in SCHEMA.split(";"):
         if statement.strip():
             connection.execute(statement)
+    install_audit(connection)
+    columns = {row[1] for row in connection.execute("PRAGMA table_info(control_requests)")}
+    for column in ("principal_kind", "principal_id"):
+        if column not in columns:
+            connection.execute(f"ALTER TABLE control_requests ADD COLUMN {column} TEXT")
+    session_columns = {row[1] for row in connection.execute("PRAGMA table_info(browser_sessions)")}
+    if "audience" not in session_columns:
+        connection.execute(
+            "ALTER TABLE browser_sessions ADD COLUMN audience TEXT NOT NULL DEFAULT 'local'"
+        )
+    for row in connection.execute(
+        "SELECT r.key_hash,a.actor FROM control_requests r "
+        "JOIN operator_actions a ON a.id=r.action_id "
+        "WHERE r.principal_kind IS NULL AND r.principal_id IS NULL"
+    ).fetchall():
+        try:
+            actor = json.loads(row[1])
+        except (ValueError, TypeError):
+            continue
+        if (
+            isinstance(actor, dict)
+            and actor.get("kind") in ("local_cli", "dashboard_operator")
+            and isinstance(actor.get("id"), str)
+            and 1 <= len(actor["id"]) <= 128
+        ):
+            connection.execute(
+                "UPDATE control_requests SET principal_kind=?,principal_id=? WHERE key_hash=?",
+                (actor["kind"], actor["id"], row[0]),
+            )
+    if connection.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='dashboard_account'"
+    ).fetchone():
+        connection.execute(
+            "INSERT INTO dashboard_accounts(id,username,password_hash,version) "
+            "SELECT id,username,password_hash,version FROM dashboard_account"
+        )
+        connection.execute("DROP TABLE dashboard_account")
     connection.execute("INSERT OR REPLACE INTO meta VALUES (?, 'complete')", (SCHEMA_KEY,))

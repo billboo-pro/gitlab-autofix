@@ -15,7 +15,8 @@ from pathlib import Path
 from autofix.evidence import OWNED_NAME, allowed_source, directory_fd
 from autofix.monitoring_types import object_json
 
-RAW_LOG = re.compile(r"job-([1-9][0-9]*)-(?:[a-f0-9]{8}|dry-run)\.log")
+RAW_LOG = re.compile(r"job-([1-9][0-9]{0,18})-(?:[a-f0-9]{8}|dry-run)\.log")
+REPORT_FILE = re.compile(r"job-([1-9][0-9]{0,18})\.json")
 
 
 class MonitoringRetention:
@@ -24,6 +25,7 @@ class MonitoringRetention:
         self.store = store
 
     def _unlink(self, relative):
+        """Confirm an owned path is gone; failures must remain eligible for retry."""
         path = Path(relative)
         if path.is_absolute() or ".." in path.parts:
             return False
@@ -50,18 +52,21 @@ class MonitoringRetention:
                     return True
                 finally:
                     os.close(fd)
+        except FileNotFoundError:
+            return True
         except OSError:
             return False
 
     def prune(self):
         now = time.time()
         cutoff = now - self.settings.log_retention_days * 86400
-        removed = {"artifacts": 0, "private_files": 0, "receipts": 0, "actions": 0}
+        removed = {"artifacts": 0, "private_files": 0, "receipts": 0, "actions": 0, "reports": 0}
         with self.store.transaction() as connection:
             expired = connection.execute(
                 "SELECT a.id,a.job_id,a.relative_path FROM artifacts a "
                 "JOIN jobs j ON j.id=a.job_id WHERE j.status NOT IN ('queued','running') "
-                "AND j.finished<? AND a.availability='available' "
+                "AND ((j.finished<? AND a.availability='available') "
+                "OR (a.availability='expired' AND a.relative_path IS NOT NULL)) "
                 "ORDER BY j.finished,a.id LIMIT 500",
                 (cutoff,),
             ).fetchall()
@@ -71,10 +76,13 @@ class MonitoringRetention:
                     relative
                     and OWNED_NAME.fullmatch(relative)
                     and relative.startswith(f"job-{row['job_id']}/")
+                    and self._unlink("monitoring-files/" + relative)
                 ):
-                    removed["artifacts"] += self._unlink("monitoring-files/" + relative)
+                    removed["artifacts"] += 1
+                    relative = None
                 connection.execute(
-                    "UPDATE artifacts SET availability='expired' WHERE id=?", (row["id"],)
+                    "UPDATE artifacts SET availability='expired',relative_path=? WHERE id=?",
+                    (relative, row["id"]),
                 )
             # Preserve the existing private logs too, but never prune by mtime alone.
             private = connection.execute(
@@ -84,8 +92,10 @@ class MonitoringRetention:
                 (cutoff,),
             ).fetchall()
             for row in private:
-                if allowed_source(row["job_id"], row["relative_path"]):
-                    removed["private_files"] += self._unlink(row["relative_path"])
+                if allowed_source(row["job_id"], row["relative_path"]) and self._unlink(
+                    row["relative_path"]
+                ):
+                    removed["private_files"] += 1
                     connection.execute(
                         "DELETE FROM private_job_files WHERE relative_path=?",
                         (row["relative_path"],),
@@ -102,7 +112,7 @@ class MonitoringRetention:
                             "AND finished<?",
                             (int(match[1]), cutoff),
                         ).fetchone()
-                        if match
+                        if match and int(match[1]) < 2**63
                         else None
                     )
                     if old:
@@ -165,5 +175,25 @@ class MonitoringRetention:
                     connection.execute(
                         "UPDATE job_observations SET report_expired=1 WHERE job_id=?", (row["id"],)
                     )
-                    self._unlink(f"reports/job-{row['id']}.json")
+            # Logical expiry is durable even if removing its exported file fails.
+            # Scan only bounded, job-bound exports so failed/legacy deletions retry
+            # without repeatedly compacting reports or changing their expiry state.
+            report_root = self.settings.state_dir / "reports"
+            if not report_root.is_symlink():
+                for inspected, path in enumerate(report_root.glob("job-*.json")):
+                    if inspected >= 5000 or removed["reports"] >= 500:
+                        break
+                    match = REPORT_FILE.fullmatch(path.name)
+                    expired = (
+                        connection.execute(
+                            "SELECT 1 FROM jobs j JOIN job_observations o ON o.job_id=j.id "
+                            "WHERE j.id=? AND j.status NOT IN ('queued','running') "
+                            "AND j.finished IS NOT NULL AND o.report_expired=1",
+                            (int(match[1]),),
+                        ).fetchone()
+                        if match and int(match[1]) < 2**63
+                        else None
+                    )
+                    if expired:
+                        removed["reports"] += self._unlink("reports/" + path.name)
         return removed

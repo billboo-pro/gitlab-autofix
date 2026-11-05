@@ -1,55 +1,72 @@
 import fcntl
 import logging
-import sqlite3
 import threading
 import time
 import uuid
+from dataclasses import dataclass
 
 from autofix.agent_runs import AgentRuns
+from autofix.automation import AutomationError, configuration_digest, qualify_release
 from autofix.config import Settings
 from autofix.controls import OperatorControls, local_actor
 from autofix.gitlab import GitLab
 from autofix.intake import Intake
 from autofix.models import Event, Identity
 from autofix.processes import available_memory_mb
-from autofix.retention import MonitoringRetention
-from autofix.runner import Runner
+from autofix.release import release_identity
 from autofix.store import Store
 from autofix.worker import Worker
-from autofix.workspaces import Workspaces
 
 log = logging.getLogger(__name__)
 
 
+@dataclass(frozen=True)
+class ExecutionAdapters:
+    api: GitLab
+    identity: Identity
+    runs: AgentRuns
+    worker: Worker
+
+
 class Runtime:
-    def __init__(self, settings: Settings, *, offline: bool = False, offline_user_id: int = 1):
+    def __init__(
+        self,
+        settings: Settings,
+        *,
+        offline: bool = False,
+        offline_user_id: int = 1,
+        memory_available=None,
+        release_id=None,
+        policy_digest=None,
+        qualifier=None,
+        execution_factory=None,
+    ):
         settings.validate_service(offline=offline)
-        settings.prepare_state()
         self.settings = settings
-        self.api = GitLab(settings.gitlab_url, settings.gitlab_token)
-        self.identity = (
-            Identity(settings.user_id or offline_user_id, "offline")
-            if offline
-            else self.api.identity()
-        )
-        if not offline and settings.user_id and settings.user_id != self.identity.id:
-            raise RuntimeError("GITLAB_USER_ID does not match the token owner")
+        self.offline = offline
+        self.offline_user_id = offline_user_id
+        self.release_id = release_id
+        self.policy_digest = policy_digest
+        self.config_digest = configuration_digest(settings)
+        self._qualifier = qualifier or qualify_release
+        self.release_kind = release_identity()["kind"]
+        if self.release_kind == "held-fallback":
+            self._qualifier = self._refuse_held_fallback
+        self._execution_factory = execution_factory or self._execution_adapters
+        self.api: GitLab | None = None
+        self.identity: Identity | None = None
         self.store = Store(settings.db_path)
+        self.automation = self.store.automation
         self.intake = Intake(self.store, settings.projects, self.identity)
-        self.controls = OperatorControls(settings, self.store, None if offline else self.api)
+        self.controls = OperatorControls(settings, self.store)
         self.stop_event = threading.Event()
-        self.runs = AgentRuns(
-            settings, self.store, Runner(settings), Workspaces(settings, self.api), self.stop_event
-        )
-        self.worker = Worker(
-            settings,
-            self.store,
-            self.api,
-            self.identity,
-            self.runs,
-            self.stop_event,
-            offline=offline,
-        )
+        self._queue_exit = threading.Event()
+        self._closing = False
+        # Execution adapters include systemd/capability probes. Do not even
+        # construct them as a side effect of monitoring or held startup.
+        self.runs: AgentRuns | None = None
+        self.worker: Worker | None = None
+        self._memory_available = memory_available or available_memory_mb
         self.threads: list[threading.Thread] = []
         self._lockfile = None
         self._claim_lock = threading.Lock()
@@ -57,8 +74,13 @@ class Runtime:
         self._heartbeat = 0.0
         self._heartbeat_at = None
         self.receiver_observer = None
+        self._owner_request_lock = threading.Lock()
+        self._shutdown_lock = threading.RLock()
+        self._shutdown_held = False
 
     def start(self) -> None:
+        if self._lockfile is not None or self.stop_event.is_set():
+            raise RuntimeError("Runtime has already been started or stopped")
         self._lockfile = (self.settings.state_dir / "service.lock").open("a")
         try:
             fcntl.flock(self._lockfile, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -66,24 +88,27 @@ class Runtime:
             self._lockfile.close()
             self._lockfile = None
             raise RuntimeError("Another service owns this state directory") from exc
-        self.controls.interrupt_pending()
-        self.runs.recover()
+        self.automation.begin_runtime(
+            release_id=self.release_id,
+            config_digest=self.config_digest,
+            policy_digest=self.policy_digest,
+        )
         self._heartbeat = time.monotonic()
         self._heartbeat_at = time.time()
-        self._start_thread("housekeeping", self._housekeeping)
-        for slot in range(1, self.settings.max_agents + 1):
-            self._start_thread(f"worker-{slot}", lambda slot=slot: self._work(slot))
-        log.info(
-            "Service ready: dry_run=%s max_agents=%s scoped=%s",
-            self.settings.dry_run,
-            self.settings.max_agents,
-            self.runs.scoped,
-        )
+        self._start_thread("runtime-heartbeat", self._housekeeping)
+        log.info("Runtime ready in Automation Hold; no execution or recovery admitted")
 
     def _start_thread(self, name: str, target) -> None:
         thread = threading.Thread(name=name, target=target, daemon=True)
         thread.start()
         self.threads.append(thread)
+
+    @staticmethod
+    def _refuse_held_fallback(_request):
+        raise AutomationError(
+            "held_fallback",
+            "This packaged held fallback can never enable General Automation",
+        )
 
     def run_once(self, event: Event, key: str) -> dict:
         """Own the state and execute exactly one manual MR; never start the queue pool."""
@@ -104,6 +129,8 @@ class Runtime:
         )
 
     def _run_owned_once(self, resource, key, selected_event=None):
+        if self.worker is None:
+            raise RuntimeError("Automation Hold refuses one-shot execution; no work was queued")
         if self._lockfile is not None or self.threads:
             raise RuntimeError("One-shot requires a new, unstarted runtime")
         self._lockfile = (self.settings.state_dir / "service.lock").open("a")
@@ -126,7 +153,7 @@ class Runtime:
             )
             if (
                 not self.settings.dry_run
-                and available_memory_mb() < self.settings.min_available_mb + pg_reserve
+                and self._memory_available() < self.settings.min_available_mb + pg_reserve
             ):
                 raise RuntimeError("Insufficient RAM admission headroom; no manual job queued")
             self.controls.interrupt_pending()
@@ -170,14 +197,17 @@ class Runtime:
 
     def _work(self, slot: int) -> None:
         last_warning = 0.0
-        while not self.stop_event.is_set():
+        while not self._queue_exit.is_set():
             try:
+                if not self.automation.enabled():
+                    self._queue_exit.wait(0.1)
+                    continue
                 with self._claim_lock:
                     now = time.monotonic()
                     reserved = sum(
                         1024 for started in self._reservations.values() if now - started < 15
                     )
-                    available = available_memory_mb() - reserved
+                    available = self._memory_available() - reserved
                     pg_reserve = (
                         self.settings.test_postgres.memory_mb
                         if self.settings.test_postgres and self.settings.test_postgres.projects
@@ -203,24 +233,99 @@ class Runtime:
                     last_warning = now
             except Exception:
                 log.exception("Worker %s loop failed", slot)
-            self.stop_event.wait(1)
+            self._queue_exit.wait(0.1)
 
     def _housekeeping(self) -> None:
-        next_prune = 0.0
         while not self.stop_event.is_set():
             self._heartbeat = time.monotonic()
             self._heartbeat_at = time.time()
-            if time.monotonic() >= next_prune:
+            self.process_owner_requests()
+            self.stop_event.wait(0.1)
+
+    def process_owner_requests(self):
+        """Only explicit requests for this process can reach qualification.
+
+        General policy/paired-release/readiness qualification is not implemented
+        by G1. Production must refuse instead of constructing execution adapters.
+        """
+        with self._owner_request_lock:
+            for request in self.automation.pending_enable_requests():
+                effect_id = None
+                adapters = None
                 try:
-                    MonitoringRetention(self.settings, self.store).prune()
-                except (OSError, RuntimeError, sqlite3.Error):
-                    log.warning("Monitoring retention deferred; owned files were not discarded")
-                next_prune = time.monotonic() + 3600
-            self.stop_event.wait(5)
+                    if self._closing:
+                        raise AutomationError("runtime_stopping", "Runtime shutdown is in progress")
+                    grant = self._qualifier(request)
+                    if set(grant.projects) - self.settings.projects.keys():
+                        raise AutomationError(
+                            "invalid_authorization",
+                            "Qualification exceeds configured project scope",
+                        )
+                    effect_id = self.automation.prepare_enable(request, grant)
+                    execution_stop = threading.Event()
+                    adapters = self._execution_factory(
+                        self.settings, self.store, execution_stop, self.automation
+                    )
+                    if adapters.identity.id != grant.automation_owner_id or (
+                        self.settings.user_id and adapters.identity.id != self.settings.user_id
+                    ):
+                        raise AutomationError(
+                            "identity_mismatch",
+                            "Observed application identity does not match approved ownership",
+                        )
+                    self.automation.commit_enable(request, grant, effect_id)
+                except Exception as exc:
+                    if adapters is not None:
+                        adapters.runs.close()
+                    if effect_id:
+                        self.automation.finish_effect(effect_id, reason="activation_refused")
+                    self.automation.reject_enable_request(
+                        request["id"],
+                        exc.code if isinstance(exc, AutomationError) else "activation_failed",
+                    )
+                    continue
+                if self.runs is not None:
+                    self.runs.close()
+                self.api, self.identity, self.runs, self.worker = (
+                    adapters.api,
+                    adapters.identity,
+                    adapters.runs,
+                    adapters.worker,
+                )
+                self.intake.identity = self.identity
+                self.controls.api = None if self.offline else self.api
+                existing = {thread.name for thread in self.threads if thread.is_alive()}
+                for slot in range(1, self.settings.max_agents + 1):
+                    if f"worker-{slot}" not in existing:
+                        self._start_thread(f"worker-{slot}", lambda slot=slot: self._work(slot))
+
+    def _execution_adapters(self, settings, store, stop, automation):
+        from autofix.automation_policies import StandingAutomationPolicies
+        from autofix.runner import Runner
+        from autofix.workspaces import Workspaces
+
+        api = GitLab(settings.gitlab_url, settings.gitlab_token)
+        identity = (
+            Identity(settings.user_id or self.offline_user_id, "offline")
+            if self.offline
+            else api.identity()
+        )
+        policies = StandingAutomationPolicies.load(settings, identity)
+        runs = AgentRuns(
+            settings,
+            store,
+            Runner(settings, automation=automation),
+            Workspaces(settings, api),
+            stop,
+            policies=policies,
+        )
+        worker = Worker(settings, store, api, identity, runs, stop, offline=self.offline)
+        return ExecutionAdapters(api, identity, runs, worker)
 
     def healthy(self) -> bool:
         return (
             not self.stop_event.is_set()
+            and not self._closing
             and time.monotonic() - self._heartbeat < 60
             and all(thread.is_alive() for thread in self.threads)
             and (self.receiver_observer is None or self.receiver_observer())
@@ -233,14 +338,18 @@ class Runtime:
             postgres = self.settings.test_postgres
             memory = max(
                 0,
-                available_memory_mb()
+                self._memory_available()
                 - reserved
                 - (postgres.memory_mb if postgres and postgres.projects else 0),
             )
-            slots = max(0, self.settings.max_agents - len(self._reservations))
+            slots = (
+                max(0, self.settings.max_agents - len(self._reservations))
+                if self.worker and self.automation.enabled()
+                else 0
+            )
         return {
             "status": "stopping"
-            if self.stop_event.is_set()
+            if self.stop_event.is_set() or self._closing
             else "healthy"
             if self.healthy()
             else "degraded",
@@ -248,20 +357,41 @@ class Runtime:
             "worker_threads_alive": sum(
                 thread.is_alive() for thread in self.threads if thread.name.startswith("worker-")
             ),
-            "worker_threads_expected": self.settings.max_agents,
+            "worker_threads_expected": self.settings.max_agents if self.worker else 0,
             "housekeeping_heartbeat": self._heartbeat_at,
             "available_slots": slots,
             "available_memory_mb": memory,
             "capacity_observed": time.time(),
+            "automation": self.automation.snapshot(),
         }
 
+    def begin_shutdown(self) -> None:
+        """Fence admissions before HTTP drain; keep ownership and admitted work alive."""
+        with self._shutdown_lock:
+            self._closing = True
+            self._queue_exit.set()
+            if (
+                self._lockfile is not None
+                and self.automation.runtime_id
+                and not self._shutdown_held
+            ):
+                self.automation.hold(self.automation.runtime_id, reason="shutdown_hold")
+                self._shutdown_held = True
+
     def stop(self) -> None:
-        self.stop_event.set()
-        if self._lockfile is None:
-            return
-        self.runs.close()
-        for thread in self.threads:
-            thread.join()  # Keep ownership until bounded preflight/finalization has exited.
-        self._lockfile.close()
-        self._lockfile = None
-        log.info("Service stopped; queued work and execution reports remain durable")
+        with self._shutdown_lock:
+            self.begin_shutdown()
+            if self._lockfile is None:
+                self.stop_event.set()
+                return
+            for thread in list(self.threads):
+                if thread.name.startswith("worker-"):
+                    thread.join()  # Hold is not cancellation; admitted work reaches its boundary.
+            self.stop_event.set()
+            for thread in list(self.threads):
+                thread.join()
+            if self.runs is not None:
+                self.runs.close()
+            self._lockfile.close()
+            self._lockfile = None
+            log.info("Service stopped; queued work and execution reports remain durable")

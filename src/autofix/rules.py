@@ -10,13 +10,13 @@ class InvalidEvent(ValueError):
 
 
 def identifier(value, name: str) -> int:
-    if isinstance(value, bool):
+    if type(value) not in {int, str}:
         raise InvalidEvent(f"Invalid {name}")
     try:
         result = int(value)
     except (TypeError, ValueError) as exc:
         raise InvalidEvent(f"Missing or invalid {name}") from exc
-    if result < 1:
+    if not 1 <= result < 2**63:
         raise InvalidEvent(f"Invalid {name}")
     return result
 

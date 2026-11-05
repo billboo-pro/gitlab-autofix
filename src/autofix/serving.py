@@ -116,15 +116,88 @@ class _Admission:
                 self.condition.wait()
 
 
+class WaitressTransport:
+    """Pinned native adapter; constructing it neither binds nor starts threads."""
+
+    def __init__(self, settings):
+        self.settings = settings
+        self._map = {}
+        self._servers = []
+        self._dispatchers = []
+
+    def bind(self, name, application, address):
+        dispatcher = ThreadedTaskDispatcher()
+        self._dispatchers.append(dispatcher)
+        host, port = address
+        previous_fds = set(self._map)
+        create_server(
+            application,
+            map=self._map,
+            _dispatcher=dispatcher,
+            host=host,
+            port=port,
+            ipv6=name == "webhook",
+            threads=4,
+            clear_untrusted_proxy_headers=True,
+            asyncore_loop_timeout=0.1,
+            max_request_body_size=self.settings.max_body_bytes if name == "webhook" else 16384,
+        )
+        # A webhook hostname may resolve to several sockets. Never close a
+        # MultiSocketServer wrapper whose map also owns the other applications.
+        listeners = [
+            listener
+            for fd, listener in self._map.items()
+            if fd not in previous_fds and isinstance(listener, BaseWSGIServer)
+        ]
+        if not listeners:
+            raise RuntimeError("HTTP listener binding produced no owned socket")
+        self._servers.extend(listeners)
+        for listener in listeners:
+            if name != "webhook":
+                listener.channel_class = _MonitoringChannel
+        first = listeners[0]
+        return first.effective_host, int(first.effective_port)
+
+    def start_dispatchers(self):
+        for dispatcher in self._dispatchers:
+            dispatcher.set_thread_count(4)
+
+    def healthy(self):
+        return bool(self._servers) and all(
+            server.socket is not None and server.socket.fileno() >= 0 for server in self._servers
+        )
+
+    def pump(self):
+        wasyncore.loop(timeout=0.1, count=1, map=self._map)
+
+    def close_accepting(self):
+        for server in self._servers:
+            wasyncore.dispatcher.close(server)
+
+    def close_channels(self):
+        wasyncore.close_all(self._map)
+
+    def quiesce(self):
+        for dispatcher in self._dispatchers:
+            dispatcher.shutdown(timeout=1)
+            # A finite Waitress timeout is not proof of quiescence.
+            with dispatcher.lock:
+                while dispatcher.threads:
+                    dispatcher.thread_exit_cv.wait()
+
+
 class HTTPServing:
     def __init__(
         self,
         runtime,
         webhook_app,
         monitoring_app=None,
+        dashboard_app=None,
         *,
         webhook_address=None,
         monitoring_address=None,
+        dashboard_address=None,
+        transport=None,
     ):
         self.runtime = runtime
         self.applications = {"webhook": webhook_app}
@@ -137,10 +210,14 @@ class HTTPServing:
                 raise ValueError("Monitoring must bind the explicit loopback address 127.0.0.1")
             self.applications["monitoring"] = monitoring_app
             self.requested["monitoring"] = address
+        if dashboard_app is not None:
+            address = dashboard_address or ("127.0.0.1", runtime.settings.monitoring_dashboard_port)
+            if address[0] != "127.0.0.1":
+                raise ValueError("Dashboard must bind the explicit loopback address 127.0.0.1")
+            self.applications["dashboard"] = dashboard_app
+            self.requested["dashboard"] = address
         self.addresses = {}
-        self._map = {}
-        self._servers = []
-        self._dispatchers = []
+        self.transport = transport if transport is not None else WaitressTransport(runtime.settings)
         self._admission = _Admission()
         self._closing = threading.Event()
         self._accept_closed = threading.Event()
@@ -156,25 +233,33 @@ class HTTPServing:
     def for_runtime(cls, runtime, **addresses):
         from autofix.app import create_app
         from autofix.browser_auth import BrowserAuthentication
-        from autofix.evidence import ensure_directory
+        from autofix.dashboard import create_dashboard_app
+        from autofix.evidence import directory_fd
         from autofix.monitoring import MonitoringQueries
         from autofix.monitoring_app import create_monitoring_app
 
         settings = runtime.settings
-        monitoring = None
+        settings.validate_monitoring()
+        monitoring = dashboard = None
         if settings.monitoring_enabled:
-            settings.validate_monitoring()
-            authentication = BrowserAuthentication(runtime.store)
+            authentication = BrowserAuthentication(runtime.store, audit=runtime.controls.audit)
             authentication.validate_account()
-            ensure_directory(settings.state_dir, "monitoring-files")
+            with directory_fd(settings.state_dir / "monitoring-files"):
+                pass  # Explicit preparation, never held adapter initialization, creates it.
             monitoring = create_monitoring_app(
                 settings,
                 authentication,
                 MonitoringQueries(settings, runtime.store, runtime),
                 runtime.controls,
             )
+            if settings.monitoring_frontend_dir is not None:
+                dashboard = create_dashboard_app(settings, monitoring)
         serving = cls(
-            runtime, create_app(settings, runtime.intake, runtime.healthy), monitoring, **addresses
+            runtime,
+            create_app(settings, runtime.intake, runtime.healthy),
+            monitoring,
+            dashboard,
+            **addresses,
         )
         runtime.receiver_observer = serving.healthy
         return serving
@@ -185,43 +270,11 @@ class HTTPServing:
         try:
             # Bind ALL listeners before starting automation or accepting application work.
             for name, application in self.applications.items():
-                dispatcher = ThreadedTaskDispatcher()
-                self._dispatchers.append(dispatcher)
-                host, port = self.requested[name]
-                previous_fds = set(self._map)
-                create_server(
-                    self._admission.wrap(application),
-                    map=self._map,
-                    _dispatcher=dispatcher,
-                    host=host,
-                    port=port,
-                    ipv6=name == "webhook",
-                    threads=4,
-                    clear_untrusted_proxy_headers=True,
-                    asyncore_loop_timeout=0.1,
-                    max_request_body_size=(
-                        16384 if name == "monitoring" else self.runtime.settings.max_body_bytes
-                    ),
+                self.addresses[name] = self.transport.bind(
+                    name, self._admission.wrap(application), self.requested[name]
                 )
-                # A legacy webhook hostname may resolve to several IPv4/IPv6
-                # sockets. Own each native listener instead of a MultiSocketServer
-                # wrapper whose close() would close the shared monitoring map too.
-                listeners = [
-                    listener
-                    for fd, listener in self._map.items()
-                    if fd not in previous_fds and isinstance(listener, BaseWSGIServer)
-                ]
-                if not listeners:
-                    raise RuntimeError("HTTP listener binding produced no owned socket")
-                self._servers.extend(listeners)
-                for listener in listeners:
-                    if name == "monitoring":
-                        listener.channel_class = _MonitoringChannel
-                first = listeners[0]
-                self.addresses[name] = (first.effective_host, int(first.effective_port))
             self.runtime.start()
-            for dispatcher in self._dispatchers:
-                dispatcher.set_thread_count(4)
+            self.transport.start_dispatchers()
             with self._admission.condition:
                 self._admission.open = True
             self._thread = threading.Thread(target=self._run, name="http-listeners", daemon=True)
@@ -234,18 +287,18 @@ class HTTPServing:
         try:
             while not self._stop_io.is_set():
                 if self._closing.is_set() and not self._accept_closed.is_set():
-                    for server in self._servers:
-                        # Stop listeners, retaining triggers and channels for response draining.
-                        wasyncore.dispatcher.close(server)
+                    self.transport.close_accepting()
                     self._accept_closed.set()
-                if not self._closing.is_set() and any(
-                    server.socket is None or server.socket.fileno() < 0 for server in self._servers
-                ):
+                if not self._closing.is_set() and not self.transport.healthy():
                     raise RuntimeError("An HTTP listener stopped unexpectedly")
-                wasyncore.loop(timeout=0.1, count=1, map=self._map)
+                self.transport.pump()
         except BaseException as exc:
             self._failure = exc
             self._admission.close()
+            try:
+                self.runtime.begin_shutdown()
+            except BaseException:
+                self._failure = RuntimeError("Shutdown hold requires owner review")
         finally:
             self._accept_closed.set()
             self._exited.set()
@@ -262,7 +315,9 @@ class HTTPServing:
         while not self._shutdown_requested and not self._exited.wait(0.1):
             pass
         if self._failure:
-            raise RuntimeError("HTTP serving failed; both listeners must stop") from self._failure
+            raise RuntimeError(
+                "HTTP serving failed; all configured listeners must stop"
+            ) from self._failure
 
     def request_stop(self):
         # Signal handlers only set a Python flag; no reentrant locks or shutdown work.
@@ -273,24 +328,20 @@ class HTTPServing:
             if self._closed:
                 return
             self._admission.close()
+            self.runtime.begin_shutdown()
             self._closing.set()
             if self._thread:
                 self._accept_closed.wait()
             if self._failure:
                 # A failed I/O loop cannot drain output backpressure. Closing channels
                 # unblocks writers; request work must still exit before ownership ends.
-                wasyncore.close_all(self._map)
+                self.transport.close_channels()
             # An in-flight control may still be fetching GitLab or committing its result.
             self._admission.drain()
             self._stop_io.set()
             if self._thread:
                 self._thread.join()
-            for dispatcher in self._dispatchers:
-                dispatcher.shutdown(timeout=1)
-                # Waitress's finite timeout is not proof of quiescence. Keep ownership.
-                with dispatcher.lock:
-                    while dispatcher.threads:
-                        dispatcher.thread_exit_cv.wait()
-            wasyncore.close_all(self._map)
+            self.transport.quiesce()
+            self.transport.close_channels()
             self.runtime.stop()
             self._closed = True

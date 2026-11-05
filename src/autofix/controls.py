@@ -15,9 +15,19 @@ import time
 import uuid
 from dataclasses import dataclass
 
+from autofix.automation import AutomationError
+from autofix.browser_auth import BrowserAuthentication, BrowserSession
 from autofix.models import Event, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope
+from autofix.security_audit import (
+    AuditError,
+    AuditEvent,
+    SecurityAudit,
+    audience_category,
+    canonical_uuid,
+    safe_reason,
+)
 
 log = logging.getLogger(__name__)
 
@@ -26,6 +36,15 @@ log = logging.getLogger(__name__)
 class ControlReply:
     status: int
     body: dict
+
+
+@dataclass(frozen=True)
+class _MaintenanceAuthority:
+    kind: str
+    fingerprint: str
+    owner_uid: int
+    runtime_id: str | None
+    approval_ref: str
 
 
 def action_result(effect, message, **values):
@@ -49,10 +68,59 @@ def local_actor():
 
 
 class OperatorControls:
-    def __init__(self, settings, store, api=None):
+    def __init__(self, settings, store, api=None, *, audit=None):
         self.settings = settings
         self.store = store
         self.api = api
+        self.audit = (
+            audit
+            if audit is not None
+            else SecurityAudit(store, retention_days=settings.audit_retention_days)
+        )
+
+    def _audit_action(
+        self, connection, action_id, kind, outcome, *, reason=None, actor=None, audience=None
+    ):
+        row = connection.execute(
+            "SELECT actor,requested_resource,job_id,kind FROM operator_actions WHERE id=?",
+            (action_id,),
+        ).fetchone()
+        actor = object_json(row["actor"]) if row else actor or {}
+        principal_kind, principal_id = "anonymous", None
+        if actor.get("kind") == "dashboard_operator" and canonical_uuid(actor.get("id")):
+            principal_kind, principal_id = "dashboard_operator", actor["id"]
+        elif actor.get("kind") == "local_cli":
+            self.store.automation.owner_epoch(connection)
+            principal_kind, principal_id = "local_cli", str(os.getuid())
+        resource_kind, resource_id = "control", None
+        resource = object_json(row["requested_resource"]) if row else {}
+        if row and row["kind"] == "hold":
+            resource_kind = "automation"
+        elif row and row["job_id"] is not None:
+            resource_kind, resource_id = "job", row["job_id"]
+        elif (
+            resource.get("resource_type") in {"issue", "merge_request"}
+            and type(resource.get("project_id")) is int
+            and 0 < resource["project_id"] < 2**63
+            and type(resource.get("resource_iid")) is int
+            and 0 < resource["resource_iid"] < 2**63
+        ):
+            resource_kind = resource["resource_type"]
+            resource_id = f"{resource['project_id']}:{resource['resource_iid']}"
+        self.audit.record(
+            AuditEvent(
+                kind,
+                principal_kind=principal_kind,
+                principal_id=principal_id,
+                audience=audience or "unknown",
+                resource_kind=resource_kind,
+                resource_id=resource_id,
+                outcome=outcome,
+                reason_code=safe_reason(reason) if reason else None,
+                action_id=action_id if canonical_uuid(action_id) else None,
+            ),
+            connection=connection,
+        )
 
     def _validate(self, kind, data, key, actor):
         if not isinstance(key, str) or not re.fullmatch(r"[!-~]{1,128}", key):
@@ -66,18 +134,36 @@ class OperatorControls:
             "reset_budget": {"project_id", "mr_iid"},
             "cancel": {"job_id"},
             "acknowledge": {"job_id"},
+            "hold": {"runtime_id"},
         }
         if (
             kind not in expected
             or not isinstance(data, dict)
             or set(data) != expected[kind]
-            or (kind == "start" and data.get("resource_type") not in {"issue", "merge_request"})
+            or (
+                kind == "start"
+                and (
+                    not isinstance(data.get("resource_type"), str)
+                    or data["resource_type"] not in {"issue", "merge_request"}
+                )
+            )
             or any(
                 type(data.get(name)) is not int or not 1 <= data[name] < 2**63
-                for name in expected.get(kind, set()) - {"resource_type"}
+                for name in expected.get(kind, set()) - {"resource_type", "runtime_id"}
             )
         ):
             raise APIError(422, "invalid_fields", "Supply only configured resource identifiers.")
+        if kind == "hold":
+            try:
+                if (
+                    not isinstance(data["runtime_id"], str)
+                    or str(uuid.UUID(data["runtime_id"])) != data["runtime_id"]
+                ):
+                    raise ValueError
+            except (ValueError, AttributeError):
+                raise APIError(
+                    422, "invalid_fields", "Select the observed Runtime identity."
+                ) from None
         if (
             set(actor) != {"kind", "id", "label"}
             or actor["kind"] not in {"dashboard_operator", "local_cli"}
@@ -88,7 +174,7 @@ class OperatorControls:
         ):
             raise APIError(403, "actor_invalid", "Controls require a verified local actor.")
 
-    def _insert(self, connection, action_id, kind, data, actor):
+    def _insert(self, connection, action_id, kind, data, actor, *, audience="local"):
         resource, job_id = None, None
         if kind == "start":
             resource = dict(data)
@@ -98,7 +184,7 @@ class OperatorControls:
                 "resource_type": "merge_request",
                 "resource_iid": data["mr_iid"],
             }
-        else:
+        elif kind != "hold":
             job = connection.execute(
                 "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
             ).fetchone()
@@ -135,6 +221,8 @@ class OperatorControls:
                 json.dumps(result),
             ),
         )
+        self.store.automation.record_intent(connection, "action", action_id)
+        self._audit_action(connection, action_id, "control_request", "pending", audience=audience)
         return {
             "action_id": action_id,
             "state": "pending",
@@ -183,6 +271,13 @@ class OperatorControls:
                 "WHERE key_hash=? AND action_id=?",
                 (state, json.dumps(payload), status, key_hash, action_id),
             )
+        self._audit_action(
+            connection,
+            action_id,
+            "control_result",
+            "refused" if error else "interrupted" if state == "interrupted" else "allowed",
+            reason=error.code if error else result.get("reason_code"),
+        )
         return payload
 
     def _reject(self, connection, action_id, key_hash, error):
@@ -194,7 +289,7 @@ class OperatorControls:
         body = payload["body"]
         if payload["error"]:
             error = payload["error"]
-            raise APIError(
+            failure = APIError(
                 payload["status"],
                 error["code"],
                 error["message"],
@@ -202,6 +297,8 @@ class OperatorControls:
                 related_job_ids=error["related_job_ids"],
                 action_id=body["action_id"],
             )
+            failure.audit_recorded = True
+            raise failure
         body["replayed"] = replayed
         body["observed_at"] = timestamp(now=True)
         return ControlReply(payload["status"], body)
@@ -267,12 +364,129 @@ class OperatorControls:
             ) from None
 
     def apply(self, kind, data, *, key, actor):
-        return self._apply(kind, data, key=key, actor=actor)
+        try:
+            return self._apply(kind, data, key=key, actor=actor)
+        except AuditError:
+            if kind == "hold":
+                self._safety_hold(data, key, actor)
+            raise
+        except APIError as error:
+            if not getattr(error, "audit_recorded", False):
+                self._unbound_refusal(error, actor)
+            raise
 
-    def _apply(self, kind, data, *, key, actor, selected_event=None):
+    def _unbound_refusal(self, error, actor):
+        principal_kind, principal_id, audience = "anonymous", None, "local"
+        with self.store.transaction() as connection:
+            if isinstance(actor, BrowserSession):
+                audience = audience_category(actor.audience)
+                try:
+                    current = BrowserAuthentication(self.store).authorize(connection, actor)
+                except APIError:
+                    pass
+                else:
+                    principal_kind, principal_id = "dashboard_operator", current.operator["id"]
+            elif isinstance(actor, dict) and actor.get("kind") == "local_cli":
+                self.store.automation.owner_epoch(connection)
+                principal_kind, principal_id = "local_cli", str(os.getuid())
+            self.audit.record(
+                AuditEvent(
+                    "control_result",
+                    principal_kind=principal_kind,
+                    principal_id=principal_id,
+                    audience=audience,
+                    resource_kind="control",
+                    outcome="refused",
+                    reason_code=safe_reason(error.code),
+                ),
+                connection=connection,
+            )
+        error.audit_recorded = True
+
+    def _safety_hold(self, data, key, actor):
+        """Fail closed without pretending the requested audited action succeeded."""
+        with self.store.transaction() as connection:
+            if isinstance(actor, BrowserSession):
+                current = BrowserAuthentication(self.store).authorize(connection, actor)
+                verified = {
+                    "kind": "dashboard_operator",
+                    "id": current.operator["id"],
+                    "label": current.operator["username"],
+                }
+            else:
+                self.store.automation.owner_epoch(connection)
+                verified = local_actor()
+            self._validate("hold", data, key, verified)
+            if connection.execute(
+                "SELECT 1 FROM control_requests WHERE key_hash=?",
+                (hashlib.sha256(key.encode()).hexdigest(),),
+            ).fetchone():
+                return  # A historical/conflicting intent must never become a fresh hold.
+            self.store.automation.hold(
+                data["runtime_id"], reason="audit_unavailable", connection=connection
+            )
+            self.audit.mark_gap(connection)
+
+    def apply_maintenance(self, kind, data, *, key, approval_ref):
+        """Local OS-owner capability for one exact existing control/subject only."""
+        try:
+            return self._apply_maintenance(kind, data, key=key, approval_ref=approval_ref)
+        except APIError as error:
+            if not getattr(error, "audit_recorded", False):
+                self._unbound_refusal(error, local_actor())
+            raise
+
+    def _apply_maintenance(self, kind, data, *, key, approval_ref):
+        if kind not in {"cancel", "acknowledge", "reset_budget"}:
+            raise APIError(
+                403,
+                "maintenance_scope_invalid",
+                "Maintenance does not authorize start/launch/publication.",
+            )
+        self.store.automation._approval_reference(approval_ref)
+        actor = local_actor()
+        self._validate(kind, data, key, actor)
+        fingerprint = hashlib.sha256(
+            json.dumps(
+                {"kind": kind, "input": data}, sort_keys=True, separators=(",", ":")
+            ).encode()
+        ).hexdigest()
+        authority = _MaintenanceAuthority(
+            kind, fingerprint, os.getuid(), self.store.automation.owner_epoch(), approval_ref
+        )
+        return self._apply(kind, data, key=key, actor=actor, maintenance=authority)
+
+    def _maintenance_allowed(self, connection, authority, kind, fingerprint):
+        return bool(
+            isinstance(authority, _MaintenanceAuthority)
+            and authority.kind == kind
+            and authority.fingerprint == fingerprint
+            and authority.owner_uid == os.getuid()
+            and authority.runtime_id == self.store.automation.owner_epoch(connection)
+        )
+
+    def _apply(self, kind, data, *, key, actor, selected_event=None, maintenance=None):
         # selected_event is the retained low-level Runtime.run_once seam for an
         # already backend-selected Event. Neither HTTP nor ordinary CLI input
         # exposes it. New supervised CLI requests use the normal selector too.
+        proof = actor if isinstance(actor, BrowserSession) else None
+        audit_audience = audience_category(proof.audience) if proof else "local"
+        if maintenance is not None and proof is not None:
+            raise APIError(403, "owner_required", "Maintenance authority is local OS-owner only.")
+        if proof:
+            if proof.operator is None:
+                raise APIError(
+                    401, "authentication_required", "Sign in before requesting controls."
+                )
+            actor = {
+                "kind": "dashboard_operator",
+                "id": proof.operator["id"],
+                "label": proof.operator["username"],
+            }
+        elif isinstance(actor, dict) and actor.get("kind") == "dashboard_operator":
+            raise APIError(
+                401, "authentication_required", "Controls require a verified browser session."
+            )
         self._validate(kind, data, key, actor)
         data = dict(data)
         actor = {**actor, "label": display_text(actor["label"], self.settings, 256)}
@@ -284,13 +498,30 @@ class OperatorControls:
         ).hexdigest()
         replayed, payload = False, None
         with self.store.transaction() as connection:
+            if proof:
+                BrowserAuthentication(self.store).authorize(connection, proof)
             bound = connection.execute(
                 "SELECT * FROM control_requests WHERE key_hash=?", (key_hash,)
             ).fetchone()
             if bound:
-                if bound["fingerprint"] != fingerprint:
+                if (bound["principal_kind"], bound["principal_id"]) != (actor["kind"], actor["id"]):
                     action_id = str(uuid.uuid4())
-                    self._insert(connection, action_id, kind, data, actor)
+                    self._insert(connection, action_id, kind, data, actor, audience=audit_audience)
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        None,
+                        APIError(
+                            409,
+                            "idempotency_actor_conflict"
+                            if bound["principal_kind"] is not None
+                            else "idempotency_owner_unavailable",
+                            "This request key cannot be used by the current principal.",
+                        ),
+                    )
+                elif bound["fingerprint"] != fingerprint:
+                    action_id = str(uuid.uuid4())
+                    self._insert(connection, action_id, kind, data, actor, audience=audit_audience)
                     payload = self._reject(
                         connection,
                         action_id,
@@ -309,20 +540,82 @@ class OperatorControls:
                     )
                     payload = json.loads(bound["response"])
                     replayed = True
+                    self._audit_action(
+                        connection,
+                        bound["action_id"],
+                        "control_replay",
+                        "refused" if payload["error"] else "replayed",
+                        reason=payload["error"]["code"] if payload["error"] else None,
+                        actor=actor,
+                        audience=audit_audience,
+                    )
             else:
                 action_id = str(uuid.uuid4())
-                body = self._insert(connection, action_id, kind, data, actor)
+                body = self._insert(
+                    connection, action_id, kind, data, actor, audience=audit_audience
+                )
                 pending = {"body": body, "error": None, "status": 202}
                 connection.execute(
-                    "INSERT INTO control_requests VALUES (?,?,?,?,?,202)",
-                    (key_hash, fingerprint, action_id, "pending", json.dumps(pending)),
+                    "INSERT INTO control_requests(key_hash,fingerprint,action_id,state,response,"
+                    "response_status,principal_kind,principal_id) VALUES (?,?,?,?,?,202,?,?)",
+                    (
+                        key_hash,
+                        fingerprint,
+                        action_id,
+                        "pending",
+                        json.dumps(pending),
+                        actor["kind"],
+                        actor["id"],
+                    ),
                 )
-                if "project_id" in data and data["project_id"] not in self.settings.projects:
+                if kind == "hold":
+                    try:
+                        snapshot = self.store.automation.hold(
+                            data["runtime_id"], connection=connection
+                        )
+                    except AutomationError as error:
+                        payload = self._reject(
+                            connection, action_id, key_hash, APIError(409, error.code, str(error))
+                        )
+                    else:
+                        result = action_result(
+                            "hold_requested",
+                            "Hold requested; admitted work is draining."
+                            if snapshot["state"] == "draining"
+                            else "Automation Hold established; no new execution is admitted.",
+                            applied_at=timestamp(now=True),
+                        )
+                        payload = self._save(
+                            connection, action_id, key_hash, result, "applied", 200
+                        )
+                elif "project_id" in data and data["project_id"] not in self.settings.projects:
                     payload = self._reject(
                         connection,
                         action_id,
                         key_hash,
                         APIError(422, "project_not_allowed", "Choose a configured project."),
+                    )
+                elif maintenance is not None and not self._maintenance_allowed(
+                    connection, maintenance, kind, fingerprint
+                ):
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "maintenance_scope_changed",
+                            "Owner maintenance scope changed; no effect was admitted.",
+                        ),
+                    )
+                elif not self.store.automation.enabled(
+                    connection
+                ) and not self._maintenance_allowed(connection, maintenance, kind, fingerprint):
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(409, "automation_held", "Automation Hold refuses this control."),
                     )
                 elif kind == "start":
                     busy = self._busy(connection, data)
@@ -349,8 +642,40 @@ class OperatorControls:
             bound = connection.execute(
                 "SELECT * FROM control_requests WHERE key_hash=?", (key_hash,)
             ).fetchone()
+            authorization_error = None
+            if proof:
+                try:
+                    BrowserAuthentication(self.store).authorize(connection, proof)
+                except APIError as denied:
+                    authorization_error = denied
             if bound["state"] != "pending":
+                if authorization_error:
+                    raise authorization_error
                 payload = json.loads(bound["response"])
+            elif authorization_error:
+                payload = self._reject(connection, action_id, key_hash, authorization_error)
+            elif maintenance is not None and not self._maintenance_allowed(
+                connection, maintenance, kind, fingerprint
+            ):
+                payload = self._reject(
+                    connection,
+                    action_id,
+                    key_hash,
+                    APIError(
+                        409,
+                        "maintenance_scope_changed",
+                        "Owner maintenance scope changed; no effect was admitted.",
+                    ),
+                )
+            elif not self.store.automation.enabled(connection) and not self._maintenance_allowed(
+                connection, maintenance, kind, fingerprint
+            ):
+                payload = self._reject(
+                    connection,
+                    action_id,
+                    key_hash,
+                    APIError(409, "automation_held", "Automation Hold refuses this control."),
+                )
             elif kind == "acknowledge":
                 row = connection.execute(
                     "SELECT status,result,finished FROM jobs WHERE id=?", (data["job_id"],)
@@ -491,6 +816,15 @@ class OperatorControls:
                     )
             elif error:
                 payload = self._reject(connection, action_id, key_hash, error)
+            elif not self.store.automation.admits(connection, event):
+                payload = self._reject(
+                    connection,
+                    action_id,
+                    key_hash,
+                    APIError(
+                        409, "policy_not_covered", "Standing policy does not cover this work."
+                    ),
+                )
             else:
                 busy = self._busy(connection, data)
                 if busy:

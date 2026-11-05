@@ -10,7 +10,7 @@ from autofix.config import Settings
 from autofix.gitlab import GitLab
 from autofix.models import Identity, Job
 from autofix.observation import ExecutionObservation
-from autofix.publication import PublicationVerifier
+from autofix.publication import PublicationResult, PublicationVerifier
 from autofix.review_comments import collect_current_review
 from autofix.runner import Runner
 from autofix.store import Store
@@ -31,6 +31,7 @@ class Worker:
         stop: threading.Event,
         *,
         offline: bool = False,
+        policies=None,
     ):
         self.settings = settings
         self.store = store
@@ -38,9 +39,12 @@ class Worker:
         self.runs = runs
         self.stop = stop
         self.offline = offline
+        self.policies = policies or getattr(runs, "policies", None)
         self.observation = ExecutionObservation(settings, store)
         self.resolver = TargetResolver(api, identity, observe=self.observation.context)
-        self.publication = PublicationVerifier(api, identity, observation=self.observation)
+        self.publication = PublicationVerifier(
+            api, identity, observation=self.observation, automation=store.automation
+        )
 
     def process(self, job: Job, slot: int, *, supervised: bool = False) -> None:
         report = {
@@ -55,6 +59,7 @@ class Worker:
         }
         log.info("Job %s started: %s", job.id, job.event.resource)
         try:
+            self.store.automation.require_execution(job)
             self.observation.mode(job)
             self.observation.phase(job, "resolving_target")
             if self._stopped(job):
@@ -80,10 +85,20 @@ class Worker:
                     self._finish(job, decision.outcome, report, decision.reason)
                     return
                 target = decision.target
+            if self.policies is None:
+                raise AgentRunError("Standing automation policy coverage is required", {})
+            if self.store.automation.snapshot()["policy_digest"] != self.policies.digest:
+                raise AgentRunError(
+                    "Standing policy set does not match the admitted runtime identity", {}
+                )
+            authorization = self.policies.authorize(
+                job, target, intake_source=self.store.execution_intake(job.id)
+            )
             if not self.store.bind_target(job, target):
                 if self._stopped(job):
                     self._finish(job, "canceled", report, "Canceled while resolving the target")
                 return
+            self.store.automation.require_execution(job, target, authorization=authorization)
             report.update(
                 {"report_only": target.report_only, "pipeline_current": target.pipeline_current}
             )
@@ -123,7 +138,8 @@ class Worker:
                 target,
                 slot,
                 publish=self.publication.deliver,
-                require_profile=supervised,
+                require_profile=True,
+                authorization=authorization,
                 **({"current_review": review} if review is not None else {}),
             )
             report.update(completed.details)
@@ -146,9 +162,21 @@ class Worker:
                     "peak_memory_mb": completed.output.peak_mb,
                 }
             )
-            conclusion = completed.publication or self.publication.conclude(
-                job, target, project, completed.workspace, completed.base, summary
-            )
+            if (
+                not target.report_only
+                and completed.publication is None
+                and summary.outcome in {"prepared", "published"}
+            ):
+                conclusion = PublicationResult(
+                    "needs_human",
+                    {"verified": False, "owner": "worker"},
+                    "Coding has no admitted worker-controlled publication conclusion; "
+                    "legacy fallback is blocked",
+                )
+            else:
+                conclusion = completed.publication or self.publication.conclude(
+                    job, target, project, completed.workspace, completed.base, summary
+                )
             report["publication"] = conclusion.evidence
             if conclusion.evidence.get("commit") or conclusion.evidence.get("owner") == "worker":
                 self.store.record_observation(job.id, publication_observed=time.time())

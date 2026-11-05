@@ -26,6 +26,12 @@ class Intake:
         self.identity = identity
 
     def accept(self, payload: dict, delivery_id: str = "", *, receipt_id=None) -> tuple[bool, str]:
+        if not self.store.automation.enabled():
+            self.store.finish_receipt(
+                receipt_id, "ignored", "automation_held", "Automation Hold refuses new work"
+            )
+            return False, "automation held"
+
         def ignored(reason, code, project_id=None):
             self.store.finish_receipt(receipt_id, "ignored", code, reason, project_id=project_id)
             return False, reason
@@ -49,9 +55,13 @@ class Intake:
             }
             return ignored(decision.reason, codes.get(decision.reason, "event_ignored"), project_id)
         if decision.ready is None:
-            return self.store.enqueue_pipeline(
-                decision.event, receipt_id=receipt_id
-            ), decision.reason
+            queued = self.store.enqueue_pipeline(decision.event, receipt_id=receipt_id)
+            return (
+                queued,
+                "automation held"
+                if not queued and not self.store.automation.enabled()
+                else decision.reason,
+            )
         # Content hash also dedupes identical payloads resent with a different delivery header.
         semantic_hash = hashlib.sha256(
             json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
@@ -65,4 +75,9 @@ class Intake:
             delivery_key=key,
             receipt_id=receipt_id,
         )
-        return queued, decision.reason
+        return (
+            queued,
+            "automation held"
+            if not queued and not self.store.automation.enabled()
+            else decision.reason,
+        )

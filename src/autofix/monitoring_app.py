@@ -1,4 +1,4 @@
-"""The local-only HTTP adapter; never mounted on the webhook application."""
+"""Loopback monitoring adapter with explicit origin policy; never the webhook app."""
 
 import json
 import logging
@@ -9,11 +9,34 @@ from urllib.parse import urlsplit
 from flask import Flask, g, jsonify, request
 from werkzeug.exceptions import HTTPException
 
+from autofix.config import ConfigError
 from autofix.monitoring_types import APIError
+from autofix.security_audit import (
+    AuditError,
+    AuditEvent,
+    audience_category,
+    canonical_uuid,
+    safe_reason,
+)
 
 log = logging.getLogger(__name__)
 PREFIX = "/api/v1"
 COOKIE = "autofix_session"
+READ_RESOURCES = {
+    "get_session": "authentication",
+    "list_jobs": "jobs",
+    "get_job": "job",
+    "get_job_logs": "logs",
+    "get_overview": "overview",
+    "get_health": "health",
+    "list_projects": "projects",
+    "get_attempt_budget": "budget",
+    "list_actions": "actions",
+    "get_action": "action",
+    "list_webhook_receipts": "receipts",
+    "list_job_artifacts": "artifacts",
+    "get_job_artifact": "artifact",
+}
 
 
 def _unique_object(pairs):
@@ -32,31 +55,56 @@ def json_body():
         body = json.loads(
             request.get_data(cache=False).decode("utf-8"), object_pairs_hook=_unique_object
         )
-    except (ValueError, UnicodeError):
+        # Python's decoder also accepts non-finite numbers and escaped lone
+        # surrogates. Reject them before field validation, hashing or storage.
+        json.dumps(body, ensure_ascii=False, allow_nan=False).encode("utf-8")
+    except (ValueError, UnicodeError, RecursionError):
         raise APIError(400, "invalid_json", "Send a valid JSON object.") from None
     if not isinstance(body, dict):
         raise APIError(422, "invalid_fields", "Send a JSON object.")
     return body
 
 
+def request_audience(settings):
+    """Shared authority/Origin policy for API and dashboard adapters; no proxy trust."""
+    host = request.environ.get("HTTP_HOST", "")
+    private_host = urlsplit(settings.monitoring_private_origin).netloc
+    allowed_hosts = {urlsplit(origin).netloc for origin in settings.monitoring_origins}
+    if private_host and host == private_host:
+        if request.remote_addr != "127.0.0.1" or request.scheme not in {"http", "https"}:
+            raise APIError(
+                403, "ingress_not_allowed", "Use the explicitly configured private ingress."
+            )
+        expected_origin = audience = settings.monitoring_private_origin
+    elif host in allowed_hosts and request.scheme == "http":
+        expected_origin, audience = f"http://{host}", "local"
+    else:
+        raise APIError(403, "host_not_allowed", "Use an explicitly configured dashboard authority.")
+    origin = request.headers.get("Origin")
+    if (origin is not None and origin != expected_origin) or request.headers.get(
+        "Sec-Fetch-Site"
+    ) == "cross-site":
+        raise APIError(403, "origin_not_allowed", "Use the configured same-origin dashboard.")
+    return audience
+
+
 def create_monitoring_app(settings, authentication, queries, controls=None):
     settings.validate_monitoring()
+    if authentication.audit.retention_days != settings.audit_retention_days or (
+        controls is not None and controls.audit.retention_days != settings.audit_retention_days
+    ):
+        raise ConfigError("Monitoring audit adapters must match the configured retention policy")
     app = Flask(__name__, static_folder=None)
     app.config["MAX_CONTENT_LENGTH"] = 16384
-    allowed_hosts = {urlsplit(origin).netloc for origin in settings.monitoring_origins}
 
     @app.before_request
     def guard():
         g.request_id = str(uuid.uuid4())
-        host = request.environ.get("HTTP_HOST", "")
+        g.audit_audience = "unknown"
+        g.audience = request_audience(settings)
+        g.audit_audience = audience_category(g.audience)
+        g.private_origin = g.audience != "local"
         origin = request.headers.get("Origin")
-        if host not in allowed_hosts or request.scheme != "http":
-            raise APIError(403, "host_not_allowed", "Use an explicitly permitted local host.")
-        if (
-            origin is not None
-            and (origin not in settings.monitoring_origins or origin != f"http://{host}")
-        ) or request.headers.get("Sec-Fetch-Site") == "cross-site":
-            raise APIError(403, "origin_not_allowed", "Use the same-origin local frontend proxy.")
         if request.endpoint is None:
             raise APIError(404, "route_not_found", "Unknown local monitoring route.")
         cookies = request.cookies.getlist(COOKIE)
@@ -66,7 +114,7 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
             )
         g.cookie = cookies[0] if cookies else None
         if request.endpoint not in {"get_session", "login"}:
-            g.session = authentication.require(g.cookie)
+            g.session = authentication.require(g.cookie, audience=g.audience)
         if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             if origin is None:
                 raise APIError(
@@ -74,10 +122,11 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
                     "origin_required",
                     "Changes require the explicitly permitted browser origin.",
                 )
-            authentication.csrf(g.cookie, request.headers.get("X-CSRF-Token"))
+            authentication.csrf(g.cookie, request.headers.get("X-CSRF-Token"), audience=g.audience)
 
     @app.after_request
     def private_response(response):
+        response = release_response(response)
         response.headers["Cache-Control"] = "no-store"
         response.headers["X-Content-Type-Options"] = "nosniff"
         response.headers["Content-Security-Policy"] = "default-src 'none'; frame-ancestors 'none'"
@@ -85,6 +134,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
 
     @app.errorhandler(APIError)
     def api_error(error):
+        g.audit_reason = safe_reason(error.code)
+        g.audit_recorded = getattr(g, "audit_recorded", False) or getattr(
+            error, "audit_recorded", False
+        )
         response = jsonify(error.body(getattr(g, "request_id", str(uuid.uuid4()))))
         response.status_code = error.status
         if error.retry_after:
@@ -116,6 +169,13 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
             )
         )
 
+    @app.errorhandler(AuditError)
+    def audit_error(_error):
+        g.audit_failed = True
+        return api_error(
+            APIError(503, "audit_unavailable", "Security audit is unavailable.", retry_after=1)
+        )
+
     @app.errorhandler(Exception)
     def unexpected_error(error):
         log.error("Local monitoring request failed: %s", type(error).__name__)
@@ -129,16 +189,23 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
         )
 
     def session_response(session):
+        g.reply_session = session
+        g.audit_recorded = True
         response = jsonify(session.dto())
         if session.cookie:
             response.set_cookie(
-                COOKIE, session.cookie, httponly=True, samesite="Strict", path=PREFIX, secure=False
+                COOKIE,
+                session.cookie,
+                httponly=True,
+                samesite="Strict",
+                path=PREFIX,
+                secure=g.private_origin,
             )
         return response
 
     @app.get(PREFIX + "/auth/session")
     def get_session():
-        return session_response(authentication.session(g.cookie))
+        return session_response(authentication.session(g.cookie, audience=g.audience))
 
     @app.post(PREFIX + "/auth/login")
     def login():
@@ -155,15 +222,22 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
             )
         return session_response(
             authentication.login(
-                g.cookie, request.headers["X-CSRF-Token"], body["username"], body["password"]
+                g.cookie,
+                request.headers["X-CSRF-Token"],
+                body["username"],
+                body["password"],
+                audience=g.audience,
             )
         )
 
     @app.post(PREFIX + "/auth/logout")
     def logout():
-        authentication.logout(g.cookie, request.headers["X-CSRF-Token"])
+        authentication.logout(g.cookie, request.headers["X-CSRF-Token"], audience=g.audience)
+        g.audit_recorded = True
         response = app.response_class(status=204)
-        response.delete_cookie(COOKIE, path=PREFIX, httponly=True, samesite="Strict")
+        response.delete_cookie(
+            COOKIE, path=PREFIX, httponly=True, samesite="Strict", secure=g.private_origin
+        )
         return response
 
     def parameters():
@@ -204,17 +278,13 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
             raise APIError(
                 503, "controls_unavailable", "Operator controls are temporarily unavailable."
             )
-        operator = g.session.operator
         reply = controls.apply(
             kind,
             data,
             key=request.headers.get("Idempotency-Key"),
-            actor={
-                "kind": "dashboard_operator",
-                "id": operator["id"],
-                "label": operator["username"],
-            },
+            actor=g.session,
         )
+        g.audit_recorded = True
         return jsonify(reply.body), reply.status
 
     def empty_body():
@@ -224,6 +294,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     @app.post(PREFIX + "/jobs")
     def start_job():
         return control("start", json_body())
+
+    @app.post(PREFIX + "/automation/hold")
+    def hold_automation():
+        return control("hold", json_body())
 
     @app.post(PREFIX + "/jobs/<int:job_id>/cancel")
     def cancel_job(job_id):
@@ -264,5 +338,115 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
         response = app.response_class(content.content, content_type=content.media_type)
         response.headers["Content-Disposition"] = f'attachment; filename="{content.filename}"'
         return response
+
+    def audit_resource():
+        kind = READ_RESOURCES.get(
+            request.endpoint,
+            "control"
+            if request.endpoint
+            in {
+                "start_job",
+                "hold_automation",
+                "cancel_job",
+                "acknowledge_job",
+                "reset_attempt_budget",
+            }
+            else "unknown",
+        )
+        values = request.view_args or {}
+        resource_id = None
+        if kind == "artifact":
+            value = values.get("artifact_id")
+            resource_id = value if canonical_uuid(value) else None
+        elif kind == "action":
+            value = values.get("action_id")
+            resource_id = value if canonical_uuid(value) else None
+        elif kind == "budget":
+            if all(
+                type(values.get(key)) is int and 0 < values[key] < 2**63
+                for key in ("project_id", "mr_iid")
+            ):
+                resource_id = f"{values['project_id']}:{values['mr_iid']}"
+        elif "job_id" in values:
+            value = values["job_id"]
+            resource_id = value if type(value) is int and 0 < value < 2**63 else None
+        return kind, resource_id
+
+    def release_response(response):
+        if getattr(g, "audit_failed", False):
+            return response
+        read = request.endpoint in READ_RESOURCES and request.method in {"GET", "HEAD", "OPTIONS"}
+        reply_session = getattr(g, "reply_session", None)
+        recorded = getattr(g, "audit_recorded", False)
+        if recorded and reply_session is None:
+            return response
+        if not read and reply_session is None and response.status_code < 400:
+            return response
+        kind, resource_id = audit_resource()
+        event_kind = (
+            "artifact_download"
+            if kind == "artifact"
+            else "access_poll"
+            if read
+            else "request_refusal"
+        )
+        try:
+            with authentication.store.transaction() as connection:
+                current = None
+                proof = reply_session or getattr(g, "session", None)
+                if proof is not None:
+                    try:
+                        current = authentication.authorize(
+                            connection, proof, authenticated=reply_session is None
+                        )
+                    except APIError:
+                        if response.status_code < 400:
+                            raise
+                if not recorded:
+                    authentication.audit.record(
+                        AuditEvent(
+                            event_kind,
+                            principal_kind=(
+                                "dashboard_operator"
+                                if current and current.operator
+                                else "anonymous"
+                            ),
+                            principal_id=(
+                                current.operator["id"] if current and current.operator else None
+                            ),
+                            audience=getattr(g, "audit_audience", "unknown"),
+                            resource_kind=kind,
+                            resource_id=resource_id,
+                            outcome="refused" if response.status_code >= 400 else "allowed",
+                            reason_code=(
+                                getattr(g, "audit_reason", "request_refused")
+                                if response.status_code >= 400
+                                else None
+                            ),
+                            request_id=getattr(g, "request_id", None),
+                        ),
+                        connection=connection,
+                    )
+            return response
+        except APIError as error:
+            # Revocation won while content was being read; release no confidential bytes.
+            try:
+                authentication.audit.record(
+                    AuditEvent(
+                        event_kind,
+                        audience=getattr(g, "audit_audience", "unknown"),
+                        resource_kind=kind,
+                        resource_id=resource_id,
+                        outcome="refused",
+                        reason_code=safe_reason(error.code),
+                        request_id=getattr(g, "request_id", None),
+                    )
+                )
+            except (AuditError, sqlite3.Error, ValueError):
+                return audit_error(None)
+            error.audit_recorded = True
+            return api_error(error)
+        except (AuditError, sqlite3.Error, ValueError):
+            return audit_error(None)
 
     return app

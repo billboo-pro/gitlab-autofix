@@ -9,6 +9,7 @@ import signal
 import subprocess
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -171,6 +172,41 @@ class Supervisor:
         on_start=None,
         on_exit=None,
         on_output=None,
+        launch_admission=None,
+    ) -> ProcessResult:
+        admission = launch_admission() if launch_admission else nullcontext()
+        with admission as permit:
+            result = self._run(
+                command,
+                cwd=cwd,
+                env=env,
+                marker=marker,
+                stop=stop,
+                log_path=log_path,
+                log_limit=log_limit,
+                secrets=secrets,
+                on_start=on_start,
+                on_exit=on_exit,
+                on_output=on_output,
+            )
+            if permit is not None:
+                permit.complete()
+            return result
+
+    def _run(
+        self,
+        command: list[str],
+        *,
+        cwd: Path,
+        env: dict[str, str],
+        marker: str,
+        stop: threading.Event,
+        log_path: Path,
+        log_limit: int,
+        secrets: tuple[str, ...] = (),
+        on_start=None,
+        on_exit=None,
+        on_output=None,
     ) -> ProcessResult:
         if self.scoped:
             properties = ["--property=MemoryAccounting=yes"]
@@ -305,3 +341,10 @@ class Supervisor:
                 os.killpg(process.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
+        if process:
+            try:
+                process.wait(timeout=5)
+            except subprocess.TimeoutExpired as exc:
+                raise RuntimeError("Owned job process teardown was not verified") from exc
+        if tagged_pids(marker):
+            raise RuntimeError("Owned job children remain; teardown was not verified")

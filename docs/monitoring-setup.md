@@ -1,13 +1,21 @@
-# Local monitoring backend
+# Local-by-default monitoring backend
 
-The monitoring backend implements the 19 operations in
+The monitoring backend implements the 20 operations in
 [the OpenAPI contract](v2-monitoring-openapi.json). It is **disabled by default**.
-The dashboard frontend is a separate project; no frontend or remote dashboard
-ingress is included here. Existing Funnel/webhook deployment remains unchanged.
+The dashboard frontend is a separate project. An optional validated production-bundle
+adapter is prepared here; no remote dashboard ingress or activation is included.
+Existing Funnel/webhook deployment remains unchanged.
+
+**Current hold:** G1/G2 source evidence was accepted and the
+[G3 source/offline seams](live-readiness-g3-spec.md) were approved, not operational
+use. All setup/start/account commands below are future maintenance instructions,
+not permission to execute them now. Store open is passive: incompatible/missing
+state refuses rather than upgrading. See the [execution plan](live-readiness-execution-plan.md)
+and [emergency/held recovery runbook](emergency-stop-recovery.md) for separate gates.
 
 ## Upgrade and account setup
 
-Run these commands yourself on the backend host with the service stopped:
+After separate migration/startup approval, run these on the backend host with the service stopped:
 
 ```bash
 sudo systemctl stop gitlab-autofix
@@ -20,11 +28,12 @@ Account creation prompts twice for a new password (12–1024 characters), withou
 echoing it. There is no default password, password argument/environment variable,
 signup, GitLab login or HTTP account-management route.
 
-The existing operational SQLite database is extended additively. Before an existing
+Monitoring schema v3 retains the v2 individual accounts/sessions and adds independent
+security/access audit tables/indexes. Before an existing
 database is upgraded, a mode-600 SQLite backup is written under `STATE_DIR/backups`.
 Migration holds `service.lock` and refuses an active service. New installations need
-no backup. Store initialization also performs this offline check, including when
-monitoring is disabled, because observation is always collected. Existing jobs,
+no backup. Only explicit stopped-owner preparation upgrades state; ordinary Store/
+Runtime construction and held startup never migrate or prune. Existing jobs,
 reports, budgets and Pipeline Claims are preserved. Historical titles, phases,
 receipt links and publication methods are not fabricated.
 
@@ -33,15 +42,45 @@ Review/edit your private `.env`:
 ```dotenv
 MONITORING_ENABLED=true
 MONITORING_PORT=5001
-MONITORING_ORIGINS=http://localhost:5173
+MONITORING_ORIGINS=http://localhost:5173,http://127.0.0.1:5173
 ```
 
-Then start the existing service, or run `uv run autofix serve` locally. One process
-owns one automation Runtime and both HTTP listeners. The webhook port remains
+Only under separate held-serving approval, start the identified service/release. One process
+owns one automation Runtime and its separate HTTP applications. The webhook port remains
 `HOST`/`PORT` (normally `127.0.0.1:5000`); monitoring binds **only `127.0.0.1`** on
 its separate port. Missing/invalid account or origin configuration and bind failures
-fail startup before automation workers launch. Disabled monitoring needs no account
+fail startup before serving begins. Every start enters Automation Hold, with no
+queue claiming/recovery/execution or GitLab/LLM contact. Disabled monitoring needs no account
 and opens no additional listener.
+
+### Optional identified production dashboard — still not activated
+
+The owner selected a production adapter in this same process. Setting
+`MONITORING_FRONTEND_DIR` to an explicit approved release directory adds a loopback
+dashboard listener on `MONITORING_DASHBOARD_PORT` (default 5173), distinct from webhook
+5000 and API-only 5001. Empty directory configuration preserves API-only behavior.
+Do not set operational values or start it during the hold.
+
+The adapter directly dispatches `/api/v1` to the same monitoring application/store,
+not through a second Runtime or Vite process. Before any bind/workers, it validates the
+format-1 backend build, exact packaged contract fingerprint, build-ID recipe, configured
+origins, file ownership and asset hashes. The default frontend declares both owner-local
+origins above; they must both be explicitly permitted. A private build additionally
+requires the exact approved `MONITORING_PRIVATE_ORIGIN` in its origin list.
+
+Only known GET/HEAD assets/SPA routes and public `build-info.json` are served. Index
+references must name verified assets. Symlinks, hardlinks, shared-writable files,
+maps, traversal and arbitrary state/workspace files are refused. Validated bytes are
+snapshotted: later file replacement is never served silently. Limits are 256 KiB
+manifest, 8 MiB per asset, 32 MiB total assets and 512 inventory entries. Unlisted
+files remain untouched and inaccessible. Paths are absolute or project-relative
+without `..`; symlink-free Linux release directories are required.
+
+Page CSP permits only the compiled self-hosted scripts/styles/API and blob PNG previews;
+API no-store/default-src-none protections stay separate. All adapters share strict
+authority/Origin/fetch-site checks; forwarded or Tailscale identity headers grant no login.
+The source preserves the existing coordinated lifecycle, but actual three-listener,
+browser and HTTPS verification was not performed. See [handoff execution](frontend-handoff-execution.md).
 
 Do **not** forward port 5001 or the frontend proxy through Funnel, Serve, LAN/public
 ingress or a remote dashboard tunnel. Do not add `/api` routes to the public webhook
@@ -53,9 +92,44 @@ upstream. Remote access/TLS setup is deferred.
 uv run autofix monitoring password-reset
 ```
 
-This local command replaces the password and revokes every browser session,
-including anonymous bootstrap sessions. Logout revokes only its current session.
-Neither operation cancels previously admitted automation work.
+With one account, the username can be omitted for compatibility. With several
+accounts, select the subject explicitly:
+
+```bash
+uv run autofix monitoring account-list
+uv run autofix monitoring account-create --username invitee
+uv run autofix monitoring password-reset --username operator
+uv run autofix monitoring session-revoke --username invitee
+uv run autofix monitoring account-disable --username invitee
+```
+
+These are local OS-owner operations, not HTTP account-management routes. Creation
+and reset prompt for passwords without echoing or accepting them as arguments.
+Reset, disable and session revocation affect only the selected account; logout
+affects only its current session. Neither operation cancels admitted work, clears
+budgets or removes history. Disabled usernames/IDs remain reserved. A password
+reset does not silently re-enable a disabled account.
+
+Explicit recovery of a selected disabled identity is separate:
+
+```text
+autofix monitoring account-recover --username EXACT_DISABLED_USERNAME
+```
+
+The OS owner supplies a new password through two hidden matching prompts. Recovery
+atomically re-enables the same ID/username, rotates password/version, revokes that
+account's local/private sessions, clears only its account throttle and records typed
+audit metadata. Failure/concurrent administration refuses without partial recovery;
+other accounts, the global abuse backstop and admitted work remain unchanged.
+An enabled account uses password reset. No HTTP/signup/recovery/admin route exists.
+
+**Current hold:** do not run these commands on operational state yet. The multi-account
+schema upgrade is real and requires a stopped service plus the normal private backup.
+Retained legacy action actors are copied into durable request ownership; unattributable
+legacy keys stay reserved and refuse replay with `idempotency_owner_unavailable`.
+The migration CLI reports principal-owned and owner-unavailable counts, never keys.
+Rehearse and review that inventory on an approved copy before operational cutover.
+Arbitrary old binaries are not a supported rollback target for the upgraded account schema.
 
 ## Frontend proxy requirements
 
@@ -73,7 +147,8 @@ The separate frontend HTTP server must:
   Render text as text, never active HTML. PNGs are confidential and are not guaranteed
   to have text/credential content redacted.
 
-For direct local debugging, explicitly add `http://127.0.0.1:5001` to
+For the separate development frontend/proxy (not the production adapter), these
+requirements remain unchanged. For direct local debugging, explicitly add `http://127.0.0.1:5001` to
 `MONITORING_ORIGINS`. The browser then uses that same local origin for every request.
 Origins must be exact local HTTP origins (`localhost`, `127.0.0.1` or `[::1]`), with
 no path, wildcard, credentials or webhook-port origin. Frontend configuration is
@@ -85,10 +160,36 @@ The cookie is opaque, HttpOnly, host-only, SameSite=Strict and scoped to `/api/v
 It has no permanent-sign-in expiry. Server-backed sessions survive reloads and
 backend restarts with **no idle or absolute timeout**. Browser closing may clear
 the browser-session cookie. Cookie digests and scrypt password hashes live only in
-the private operational store. Login throttling is global to the local account;
-changing bootstrap cookies does not bypass it.
+the private operational store. Login throttling follows the exact account username
+across bootstrap cookies, with a separate bounded global abuse backstop. One account's
+ordinary failed attempts do not lock out another. No idle/absolute timeout was added.
+Usernames are unique exact/case-sensitive strings; retained usernames are not normalized.
+The account threshold is five attempts per minute; the global backstop is 100 attempts
+per minute, with at most 1024 username-throttle records. Successful login clears only
+that account's counter, not the global backstop.
 
-Illustrative frontend calls (not frontend implementation):
+## Private-origin backend preparation
+
+The backend now has optional `MONITORING_PRIVATE_ORIGIN` policy support, empty by
+default. It must be one canonical exact DNS HTTPS origin, without wildcard, IP address,
+path, credentials, uppercase authority, explicit `:443` or zero-padded ports.
+Do not set it to a guessed hostname or enable ingress during the hold.
+
+For that configured authority, only the explicit IPv4 loopback peer is accepted.
+The original browser HTTPS Origin must survive TLS termination over the local HTTP
+upstream; arbitrary forwarded/identity headers do not establish authority. Private
+cookies are Secure/HttpOnly/Strict/host-only and use a private-origin session audience.
+Local owner/SSH-forward sessions retain their local audience and cannot be borrowed
+for the private origin. Cookie deletion preserves the issuance attributes.
+
+Request policy and the optional production adapter are source-prepared only. No
+Tailscale configuration, certificate, actual private origin, live listener or HTTPS
+browser proof is included. Host/public-Funnel reachability still needs its separately
+approved deployment design and fresh verification.
+
+### Illustrative browser calls
+
+These are examples, not frontend implementation:
 
 ```javascript
 const session = await fetch('/api/v1/auth/session', {
@@ -122,6 +223,8 @@ identity and CSRF material. All operational reads require authentication. Only
 anonymous `/auth/session` bootstrap is allowed without login and reveals no operational
 data. JSON requests are limited to 16 KiB. Start/cancel/reset/acknowledge require an
 `Idempotency-Key`; cancel/reset/acknowledge also require an empty JSON object `{}`.
+Duplicate fields, non-finite numbers and invalid Unicode are rejected with `400`;
+invalid field types return `422`, without reserving a control request or starting work.
 
 Poll overview/active jobs about every two seconds and follow the linked action/job.
 Normal connected status freshness is at most five seconds. Failed requests mean the
@@ -153,6 +256,11 @@ service; they do not start another Runtime or worker pool. Independent starts on
 known busy resources return `409 target_busy`. Matching committed retries replay
 their historical result before busy guards or pipeline selection. Different operation,
 subject or input with a bound key conflicts and is audited without another effect.
+Keys are globally reserved but principal-owned. Another operator receives
+`409 idempotency_actor_conflict`, with a separately audited refusal, not the original
+receipt or another job. The original principal can re-login and deliberately replay
+the same intent with fresh CSRF. Revoked authority is checked inside control admission,
+including after dependency reads; revocation never cancels already admitted jobs.
 
 Supervised `run mr IID --once` also uses shared admission/auditing, holds exclusive
 ownership, executes only its selected job and preserves the existing mandatory live
@@ -170,9 +278,10 @@ queue-only transport-retry flag.
   uses the post-reset counter. History and Pipeline Claims are not reset; no run starts.
 - Acknowledgment marks a finished human-required item seen, retaining its first seen
   time. It does not resolve a blocker or change outcome/budget/evidence.
-- Effects and Action Results commit together. Restart interrupts unfinished controls
-  rather than executing them again. Already committed queued jobs retain normal v1
-  restart behavior; interrupted agents are not automatically resumed.
+- Effects, Action Results and their new audit metadata commit together. Restart enters
+  hold and preserves unfinished controls/receipts/jobs without interruption/recovery
+  or replay. Selected recovery and historical disposition need explicit OS-owner
+  maintenance; activation never bulk-resumes older queued work.
 
 Lifecycle, execution outcome, unverified agent claims, worker verification and
 publication are separate. Passing checks or verified publication never establishes
@@ -205,22 +314,55 @@ not a total traffic or attack-history feed; authentication failures go to securi
 | `LOG_RETENTION_DAYS` | 14 | Owned agent/check logs and browser evidence, from job finish |
 | `REPORT_RETENTION_DAYS` | 0 | Indefinite rich narratives; optional expiry keeps compact verification/publication/attention claims |
 | `ACTION_RETENTION_DAYS` | 0 | Indefinite action view; request/effect/result bindings always remain durable |
+| `AUDIT_RETENTION_DAYS` | 30 | Independent typed security/access metadata; applicable longer policy is a durable floor |
 
-Housekeeping performs bounded pruning. Active files are protected regardless of mtime;
+Security audit excludes account names/labels, credentials/hashes, session/cookie/CSRF
+material, request keys/digests, headers/IPs, query/cursors, filenames/paths and content.
+Routine actor/resource/audience/outcome polling aggregates into UTC 60-second windows;
+deliberate downloads/auth/admin/control events remain individual. Recorded response
+release is not proof of client receipt. Revocation winning content preparation blocks
+release. Audit failure withholds ordinary effects/content; a writable-store safety hold
+still fences execution, returns unavailable and preserves a missing-evidence marker.
+
+Access/audit writes prune at most 500 expired audit rows, never other tables/content.
+Constructor/held startup does not prune. `SecurityAudit.prune()` is an explicit
+stopped-OS-owner audit-only maintenance interface, not a broad retention bypass.
+Unexpired mandatory events are not evicted to claim a storage-size bound. No session
+timeout, operational-history reset, backup erasure or automatic vacuum was added.
+
+Operational content retention is separate and not a held-start exception. Active files are protected regardless of mtime;
 retained metadata describes expiry. No recursive workspace/state deletion, budget reset
 or Pipeline Claim deletion occurs. Backups and unrelated files are not purged; these
 settings are not secure erasure of backups or user copies. Sessions have no time-based
 expiry and are not pruned by these periods.
+Logical content expiry is separate from physical deletion. Failed safe deletions remain
+eligible for bounded retries, including after restart; already-missing files complete
+cleanup. A failed deletion never makes expired evidence or report narratives readable
+again. Symlinks, multiply-linked files and unrelated files remain untouched.
 
-One Waitress I/O loop owns distinct restricted applications and dispatchers. Both ports
-bind before workers start. Shutdown closes HTTP admission/listeners, drains admitted
-WSGI mutations and dispatcher threads, then finalizes automation before releasing
+One Waitress I/O loop owns distinct restricted applications and dispatchers. All required
+ports bind before Runtime startup/HTTP admission. Shutdown closes HTTP admission,
+establishes the execution hold before draining, closes listeners, drains admitted
+WSGI work/iterable close and actual dispatcher exit, then finalizes automation before releasing
 `service.lock`. Closing a listener alone is not treated as quiescence. Unexpected I/O
 failure stops the coordinated serving process; there is no automatic recovery or
 fallback to an insecure/half-working listener. Waitress 3.0.2 is pinned because these
-embedding hooks are explicitly tested; rerun lifecycle/exposure tests before upgrading it.
+embedding hooks have historical tests. Fresh native lifecycle/exposure qualification
+of this changed release remains G6; fake-transport G3 tests are not a substitute.
+
+The repository unit now uses the direct release interpreter, `Restart=no`,
+`TimeoutStopSec=infinity`, main-process SIGTERM and `KillMode=mixed`. It is a source
+policy, not an observation/change of the installed unit. Mixed mode can kill residual
+cgroup processes after main exit; infinity is not protection against emergency kills,
+OOM or reboot. Follow the [owner runbook](emergency-stop-recovery.md), never blind
+restart after uncertain effects.
 
 ## Development verification
+
+During the hold, use only the explicitly approved selections in
+[the G3 specification](live-readiness-g3-spec.md) and the guarded source-stage runner.
+The broad commands
+below include process/listener lanes and are deferred until separately authorized:
 
 ```bash
 uv run python scripts/validate_monitoring_contract.py
@@ -237,3 +379,8 @@ check/process fixtures. They cover route exposure, lifecycle/ownership, login/re
 retry/reset races and rollback/restart, safe evidence/log access, retention and legacy
 projections alongside v1 regressions. No frontend, live GitLab mutation or deployment
 activation is required or performed by this implementation.
+
+For the separate production-bundle browser lane against an owned, temporary backend,
+see [authenticated frontend verification](authenticated-frontend-verification.md).
+It checks real cookies, authenticated polling, stale/recovery and retry/relogin without
+using operational accounts/state, starting workers or authorizing a live pilot.

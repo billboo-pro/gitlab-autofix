@@ -1,4 +1,8 @@
 import fcntl
+import json
+import sqlite3
+
+from test_monitoring_storage import monitoring_v1_database
 
 from autofix import cli
 from autofix.browser_auth import BrowserAuthentication
@@ -86,3 +90,50 @@ def test_local_account_commands_take_hidden_passwords_and_revoke_sessions(
     cli.dispatch(settings, cli.parser().parse_args(["monitoring", "password-reset"]))
     assert authentication.session(logged_in.cookie).operator is None
     assert "private-fixture-password" not in capsys.readouterr().out
+
+
+def test_local_account_listing_and_revocation_never_expose_credentials(settings, store, capsys):
+    authentication = BrowserAuthentication(store)
+    password = "owned-cli-account-fixture-password"
+    owner = authentication.provision("owner", password)
+    invitee = authentication.provision("invitee", password)
+    bootstrap = authentication.session()
+    session = authentication.login(bootstrap.cookie, bootstrap.csrf_token, "owner", password)
+    cli.dispatch(settings, cli.parser().parse_args(["monitoring", "account-list"]))
+    output = capsys.readouterr().out
+    assert owner["id"] in output and invitee["id"] in output
+    assert password not in output and "password_hash" not in output and "csrf_token" not in output
+    cli.dispatch(
+        settings,
+        cli.parser().parse_args(["monitoring", "session-revoke", "--username", "owner"]),
+    )
+    assert authentication.session(session.cookie).operator is None
+    cli.dispatch(
+        settings,
+        cli.parser().parse_args(["monitoring", "account-disable", "--username", "invitee"]),
+    )
+    assert authentication.accounts() == [{**invitee, "enabled": False}, {**owner, "enabled": True}]
+
+
+def test_offline_migration_reports_reserved_request_ownership_counts_without_keys(settings, capsys):
+    monitoring_v1_database(settings.db_path)
+    action_id = "00000000-0000-4000-8000-000000000010"
+    with sqlite3.connect(settings.db_path) as connection:
+        connection.execute(
+            "INSERT INTO operator_actions(id,kind,state,actor,requested,result,response_status) "
+            "VALUES (?,'start','applied',?,1,'{}',202)",
+            (action_id, json.dumps({"kind": "local_cli", "id": "1000", "label": "fixture"})),
+        )
+        connection.executemany(
+            "INSERT INTO control_requests VALUES (?,?,?,'applied','{}',202)",
+            [("a" * 64, "c" * 64, action_id), ("b" * 64, "d" * 64, "expired-action")],
+        )
+
+    cli.dispatch(settings, cli.parser().parse_args(["monitoring", "migrate"]))
+    output = capsys.readouterr().out
+    assert "Request ownership: 1 principal-owned; 1 owner unavailable" in output
+    assert "a" * 64 not in output and "b" * 64 not in output
+    cli.dispatch(settings, cli.parser().parse_args(["monitoring", "migrate"]))
+    repeated = capsys.readouterr().out
+    assert "Schema is current; no migration or backup was needed" in repeated
+    assert "Request ownership: 1 principal-owned; 1 owner unavailable" in repeated

@@ -9,6 +9,7 @@ import subprocess
 import time
 from pathlib import Path
 
+from autofix import __version__
 from autofix.processes import kill_tagged
 from autofix.targets import ExecutionTarget
 from autofix.text import SecretStream
@@ -161,7 +162,7 @@ class GitLabMCPProbe:
             {
                 "protocolVersion": "2025-11-25",
                 "capabilities": {},
-                "clientInfo": {"name": "autofix-preflight", "version": "0.1.0"},
+                "clientInfo": {"name": "autofix-preflight", "version": __version__},
             },
         )
         self.send({"method": "notifications/initialized"})

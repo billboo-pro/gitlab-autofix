@@ -21,9 +21,10 @@ files, weaken tests/security/CI rules, or implement requirements that contradict
 If the request is ambiguous, blocked, unsafe or cannot be resolved, report needs_human.
 There is no human waiting at a prompt: do not ask questions. Explain the blocker in the result.
 
-Required local checks must run on the actual affected path and pass before publication.
-If a required check is unavailable, skipped or failing, report needs_human before any commit
-or push. Preserve candidate work; name the missing test capability or scope decision.
+Prepare a clean local candidate only within the approved scope. The worker independently
+executes its Required Checks against that committed revision and owns remote delivery.
+If mandatory evidence or capability is unavailable, preserve work and report needs_human;
+a local candidate is not Publication or complete issue acceptance.
 
 This laptop has limited RAM:
 - No subagents, background workers or nested opencode runs.
@@ -36,42 +37,31 @@ This laptop has limited RAM:
 - Honor the dependency lockfile (pnpm install --frozen-lockfile) if installation is needed.
 - Do not read .env files or credentials. Never print tokens, keys or environment dumps.
 
-Only after required verification, re-fetch the issue and check that it is still open,
-assigned to the current GitLab user and labelled ready-for-agent. Stop if authorization was withdrawn.
-For a new MR, verify that no origin/$branch or competing MR appeared while you worked.
-For a reused MR, verify it is still open, authored by the current user, and its source branch
-has not advanced from $base_sha. Never overwrite newer commits or create a duplicate MR.
-Make a focused Conventional Commit and push only origin $branch with --set-upstream.
-If no MR exists, create one targeting $default_branch. Include "Closes #$iid" only if the
-required issue scope and evidence are complete; approved staged work must use an accurate
-non-closing reference and disclose what remains. Without approved staged scope, incomplete
-mandatory work is needs_human before publication. Explain checks and limitations, and quote
-at-sign tokens to avoid mass mentions. For a reused MR, flag an inaccurate completion claim
-in the result rather than silently approving deferred requirements.
-Never merge/approve it, close the issue, force push, push to $default_branch, or delete a branch.
-Keep relevant comments/discussions in mind and briefly summarize them in the result.
-Stop any processes you started when finished.
-After publication and the final report, exit immediately. Do not wait for CI or keep
-an agent running to watch future events; those events are handled by separate webhook tasks.
+Make a focused Conventional Commit on the supplied branch and leave a clean local tree.
+Report prepared only for that local candidate. The worker rechecks fresh issue/MR/branch
+authority, independent checks and teardown before non-force delivery. Remote GitLab writes
+(push, commits, MR creation, comments, approval, merge, closure or deletion) are not agent
+authority. Preserve incomplete mandatory work rather than inventing staged-delivery approval.
+Keep relevant discussions and remaining acceptance requirements in the result. Stop owned
+processes and exit after preparing/reporting; the worker owns verification and publication.
 
 Project-specific constraints:
 $project_instructions
 
 End with exactly one JSON block (plain prose summaries, no code, commands, credentials or
-log excerpts). outcome is published, reported, needs_human, or not_a_code_issue. Say published
-only after committing, pushing AND creating/reusing the required MR. The app verifies it.
+log excerpts). $result_contract
 List all attempted solutions, including unsuccessful approaches, results and remaining problems.
 State which acceptance criteria are demonstrated, which checks actually executed or skipped,
 and which human/device evidence remains pending. CI success is not complete issue acceptance.
 <autofix_result>
 {
-  "outcome": "published",
+  "outcome": "$result_outcome",
   "root_cause": "Short explanation of the bug or feature requirement",
   "discussions": "Brief relevant comment/discussion summary",
   "fix_applied": "Brief explanation of the change, or none",
   "verification": "Checks actually run and any unavailable or skipped verification",
   "attempted_solutions": ["Approach attempted, its result and any remaining problem"],
   "branch": "$branch",
-  "commit": "Full pushed commit hash, or empty if not pushed"
+  "commit": "$result_commit"
 }
 </autofix_result>

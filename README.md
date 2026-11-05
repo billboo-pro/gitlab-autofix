@@ -112,6 +112,12 @@ LiteLLM access is assumed. No GitHub account or remote is selected automatically
 
 ## Operation and reports
 
+**Current operational/company hold:** commands here are future instructions, not
+permission to execute them. Every start/restart enters Automation Hold. Source-only
+G3 work does not authorize installed-unit/state/account changes or live verification.
+Use the [execution plan](docs/live-readiness-execution-plan.md) and
+[owner emergency/held recovery runbook](docs/emergency-stop-recovery.md).
+
 ```bash
 uv run autofix status
 uv run autofix report JOB_ID
@@ -129,10 +135,11 @@ It may reconsider a claimed pipeline only because you explicitly requested it. A
 `--project ID` when several projects are configured. Use `autofix --root /path/to/project`
 if invoking outside the repository. Configuration changes require a service restart.
 
-`run mr IID --once` instead holds the service lock and executes only the requested MR
-while the receiver stays stopped; it never drains older queued jobs or resets attempts.
-Live repairs require an explicit private Repair Profile and worker-owned verification
-before publication. Review the report/new CI before restarting general automation.
+`run mr IID --once` is not a prepare-only or hold-bypass command; a new Runtime is
+held and refuses execution without its qualified owner permission. No start/restart
+drains older jobs, recovers work or resets attempts. General coding requires standing
+authorization, independent checks/teardown/fresh authority and worker publication;
+the production qualification adapter still fails closed pending Live Readiness.
 See [supervised repair readiness](docs/mr-repair-readiness.md) for profile, evidence,
 browser-fixture and human-acceptance requirements.
 
@@ -153,9 +160,9 @@ remain available. A missing/invalid agent result becomes a human-required report
 Canceled/interrupted runs retain partial work. Existing queue/attempt records survive upgrades;
 old rich execution summaries are moved to job results while the retired delivery table is removed.
 
-When ready, set `DRY_RUN=false` and restart. Dry-run jobs are not retroactively executed;
-use a new webhook or a deliberate manual run. Live fixes/end-to-end deployment are not run
-as part of building this application.
+`DRY_RUN=false`, a valid policy or a restart does not activate automation. Readiness
+and owner-local enablement are separate; older work requires reviewed individual
+dispositions. Live fixes/end-to-end deployment are not part of source verification.
 
 ## Resource and security boundaries
 
@@ -178,6 +185,10 @@ as part of building this application.
 - **No overall duration timer.** A hung agent can hold a slot indefinitely; use local
   `cancel`. HTTP/Git/MCP/control-call timeouts remain. Interrupted runs require review,
   not an automatic agent restart; already accepted queued work remains durable.
+- The repository unit disables automatic restart and waits for quiescent normal
+  shutdown without a deadline. Its direct interpreter/main-process SIGTERM and
+  `KillMode=mixed` must be qualified against the actual installed unit under G6.
+  Emergency escalation and reconciliation require separate owner approval.
 - Private app-owned clones live under `WORKSPACE_DIR`; personal checkouts are not switched.
   Dirty/unpublished work or ownership mismatches stop reuse rather than being discarded.
 - TLS verification stays enabled. Tokens are loaded from a mode-600 `.env`, never committed.
@@ -252,7 +263,19 @@ V2 work here is the dashboard monitoring API/backend; its frontend is a separate
 See the [monitoring requirements plan](docs/v2-monitoring-api-plan.md),
 [validated OpenAPI contract](docs/v2-monitoring-openapi.json) and
 [implemented local backend/setup guide](docs/monitoring-setup.md).
-Monitoring is disabled unless explicitly enabled; no frontend or remote access is included.
+Monitoring is disabled unless explicitly enabled. An optional validated frontend-bundle
+adapter is source-prepared; no ingress or remote activation is included.
+Individual accounts, principal-owned retries, private-origin policy and production hosting are
+prepared offline; [backend status](docs/backend-implementation-status.md) records the
+implemented slice, safe test selection and outstanding hosting/rollout gates.
+The [frontend handoff execution](docs/frontend-handoff-execution.md) records coordinated
+contract/build validation and the single-Runtime 5173 adapter without service startup.
+
+Preparation-only documents: [activation gates](docs/go-live-readiness.md) and
+[private remote-access proposal](docs/remote-access-backend-proposal.md).
+They are not authorization to start services, run a pilot or change ingress.
+Coordinated implementation plans: [backend](docs/remote-dashboard-implementation-plan.md)
+and [frontend](../gitlab-autofix-frontend/docs/remote-dashboard-implementation-plan.md).
 
 ```bash
 uv run ruff check .
@@ -261,6 +284,10 @@ uv run python scripts/validate_monitoring_contract.py
 uv run pytest
 uv build
 ```
+
+These broad/native/build commands remain deferred during the current hold. Use
+only the exact [G3 offline selections](docs/live-readiness-g3-spec.md); no release
+artifact, native serving/browser/model process or operational queue is implied.
 
 Focused tests use fake GitLab/OpenCode and harmless local child processes. No real CI,
 fix, LLM or GitLab mutation runs in the test suite. When OpenCode V2 is installed, an

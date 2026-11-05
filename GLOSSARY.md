@@ -59,6 +59,21 @@ One accepted execution for an eligible issue transition or MR pipeline event. It
 ends after reporting and any required publication; it does not wait for future CI.
 _Avoid_: Long-lived workflow, GitLab CI job
 
+**General Automation**:
+Event-driven execution of eligible work under standing authorization, without a
+new Operator Action for each Automation Job. It remains limited by the approved scope and safety policy.
+_Avoid_: Supervised Run, unrestricted automation
+
+**Automation Hold**:
+A state blocking new automation admission and the launch of queued work while
+preserving existing work and history. It does not undo effects already admitted or constitute Job Cancellation.
+_Avoid_: Dry run, canceled queue, dashboard-only proof
+
+**Standing Automation Policy**:
+Reusable approved scope and verification/publication conditions governing General
+Automation. It does not replace fresh Execution Target authority or observed Verification Evidence.
+_Avoid_: Agent-selected checklist, fixed-head Repair Profile
+
 **Agent Run**:
 An autonomous reporting or coding effort within an Automation Job.
 _Avoid_: Listener, CI watcher
@@ -153,6 +168,16 @@ _Avoid_: Dashboard view
 A human-facing view of automation activity, outcomes, supporting evidence and
 operational health across Automation Jobs. It is distinct from a single Execution Report.
 _Avoid_: Execution Report
+
+**Live Readiness**:
+Evidence-backed readiness of General Automation and the Monitoring Dashboard to
+operate within an approved scope. It is not activation or proof of a Verified Repair.
+_Avoid_: Already running, deployed, verified repair
+
+**Operational Activation**:
+An explicit owner-approved release of Automation Hold for an identified release
+and scope. It is not proof of a Verified Repair or permission outside that scope.
+_Avoid_: Dashboard startup, automatic resume, readiness sign-off alone
 
 **Dashboard Operator**:
 The person authorized to observe automation activity and request Operator Actions
