@@ -1,12 +1,14 @@
 # Live readiness G5 — versioned paired release specification
 
-**2026-11-05. Source preparation only; repository/build permissions pending.**
+**2026-11-05. Owner approved G5; local release candidate built and inspected.**
 
 The owner accepted [the G4 evidence](live-readiness-g4-evidence.md) and requested
 G5. This document proposes the exact versioning/build/manifest/artifact surfaces
 and local repository operations required under
-[the execution plan](live-readiness-execution-plan.md). No commit, tag, remote,
-dependency change, package build or `dist` replacement is authorized by this draft.
+[the execution plan](live-readiness-execution-plan.md). The owner then selected
+**Approve G5 as specified**, authorizing the local commits/tags and offline builds
+recorded in [the G5 evidence ledger](live-readiness-g5-evidence.md). No remote push,
+deployment, origin binding or activation occurred.
 
 ## Current source facts
 
