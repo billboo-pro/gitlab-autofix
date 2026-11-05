@@ -1,0 +1,114 @@
+# Live readiness G6 — staged final live verification
+
+**2026-11-05. G5 accepted; no G6 permission granted yet.**
+
+The owner accepted [G5 evidence](live-readiness-g5-evidence.md) and asked whether G6
+can execute. G6 cannot run as one blanket approval: the
+[execution plan](live-readiness-execution-plan.md) requires **separately approved
+permissions per sub-gate**, and the company GitLab hold must be lifted separately
+for the read-only capability stage. This document fixes the permission surface and
+the exact stage-1 discovery scope. Nothing here authorizes an operational change.
+
+## Gate state
+
+| Stage | Purpose | Current permission |
+| --- | --- | --- |
+| G6.1 | Read-only discovery and ingress eligibility | **Not granted — requested below** |
+| G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Blocked on G6.1 facts and owner choices |
+| G6.3 | Disposable-state native/TLS/browser qualification | Blocked on G6.2 artifacts and exact process/port permission |
+| G6.4 | Read-only company GitLab/worker capability checks | Blocked on company-hold lift for that exact scope |
+| G6.5 | Narrow end-to-end general-path qualification | Blocked on designated test resources, limits and cost approval |
+| G6.6 | Maintenance and production validation while held | Blocked on separate stopped-service/migration/unit/ingress approvals |
+| G6.7 | Readiness review and go/no-go | Blocked until every preceding requirement passes |
+
+Passing one stage never authorizes the next. Any unmet prerequisite keeps Live
+Readiness blocked; no scope reduction, CI-oracle weakening, retagging, paid-plan
+change or additional host is implied.
+
+## G6.1 — exact proposed read-only discovery
+
+Goal: determine whether the already-researched native Windows Tailscale Services
+route is actually eligible, without changing anything. Source research is not
+deployment evidence.
+
+### A. WSL/backend host reads (no writes, no service start)
+
+- `tailscale version` — installed client version on the backend host, if present.
+- `systemctl cat gitlab-autofix.service`, `systemctl is-enabled`, `systemctl is-active`
+  for that exact unit — installed unit policy and current state only. This is the
+  first inspection of the **installed** unit; the repository template is not proof.
+- `systemd-analyze verify` is **not** proposed (may execute parsers); no reload,
+  restart, start, daemon-reload or unit write.
+- `uname -a`-class OS/kernel and WSL networking mode are read from approved system
+  files; no `/proc` sweep, no environment dump, no `.env` read.
+
+### B. Windows host reads (owner-run or explicitly approved remote read)
+
+- `tailscale version`
+- `tailscale status --json` — node identity, user/tag ownership, peers, endpoints.
+- `tailscale serve status` and `tailscale funnel status` — existing node ingress
+  only; no `--bg`, `--set-path`, `funnel on`, `serve on` or config write.
+- `tailscale debug prefs` only if needed to confirm hostname/tags and no existing
+  Services/HTTPS name conflict; no `tailscale up/down`, no reauth, no tag change.
+- Windows build and WSL `localhostForwarding`/mirrored-mode facts from OS settings.
+
+### C. Owner/admin-console evidence (not readable from the CLI)
+
+The owner must supply or confirm, from the tailnet admin console or billing view:
+
+- plan/commercial eligibility for Services and the required quota;
+- whether the intended Windows host is **tag-owned** (vs user-owned);
+- effective additive grants/ACL for the two permitted people to the intended
+  dashboard endpoint only;
+- any existing Service/certificate/name conflict.
+
+These are account/plan facts, not backend probes. If they cannot be confirmed,
+Stage 1 stops with "eligibility unproven".
+
+### Hard stop conditions for G6.1
+
+- Host is user-owned and would need retagging, or plan/quota/commercial terms change.
+- Installed client is below the documented patched baseline (v1.94.1+ functional,
+  and at least the v1.98.9 advisory fixes; latest stable context v1.104.4).
+- An upgrade, new host, new proxy, paid-plan change, firewall/trusted-peer change or
+  second WSL daemon would be required.
+- Existing Funnel/webhook or owner SSH behavior would change.
+- Installed unit differs from the repository policy in a way that cannot be
+  reconciled without a separate maintenance decision.
+
+Any stop returns the decision to the owner; no fallback topology is implemented.
+
+### Evidence and privacy
+
+Record client/unit versions, booleans (tag ownership, eligibility, grants present),
+non-sensitive host/Service identifiers and command exit status in protected operator
+storage. Do not copy auth keys, node keys, tailnet ACL bodies, account/billing IDs,
+cookies, `.env`, operational state or company content into this repository.
+Repository notes carry sanitized results and references only.
+
+## Later stages — permission dependencies
+
+- **G6.2** needs the owner-selected non-sensitive HTTPS name, Service/certificate
+  lifecycle, exact two-person access, and approval to rebuild/re-hash primary and
+  fallback bundles with that origin. No Host/Origin/wildcard-CORS workaround.
+- **G6.3** needs explicit approval for the real production adapter/held-start path,
+  loopback listeners/ports, two disposable accounts, and owned fixture processes.
+  No GitLab, model/agent or operational queue.
+- **G6.4** needs the company GitLab hold lifted **for read-only checks only**, plus
+  the dedicated application identity/project scope and permission for worker-MCP
+  reads. PG/model/provider checks need their own resource permission.
+- **G6.5** needs named test projects/branches/issues/MRs, exact checks, one-agent
+  serial limit, attempt/resource/cost limits and publication targets. Operational
+  backlog/claims/budgets stay preserved and unreleased.
+- **G6.6** needs individual approvals for stopped-service backup/migration, account
+  provisioning/recovery, unit/config/ingress changes, historical dispositions and
+  explicitly held serving. Auth/audit writes are newer effects and do not license
+  restoring a pre-maintenance backup.
+- **G6.7** binds all evidence to the exact release/config/policy/schema and scope;
+  only then can the owner decide go/no-go. Activation remains a separate decision.
+
+## Immediate recommendation
+
+Authorize **G6.1 only**. It is read-only, should be quick, and will either establish
+a viable native Services route or produce a clear owner decision list before any
+configuration, certificate, rebuild or live process is touched.

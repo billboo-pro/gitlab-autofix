@@ -129,3 +129,13 @@ publication, packaged-origin binding or Live Readiness claim.
 Protected artifacts may contain operational source but no operational state,
 credentials or target content. Retain or delete them only under a separate owner
 decision; repository notes carry sanitized hashes/counts/references only.
+
+## Subsequent owner decision — 2026-11-05
+
+The owner reviewed and accepted this G5 local release-candidate evidence. G6 is the
+next gate, but it is **staged with separately approved permissions**; accepting G5
+does not authorize any live inspection, ingress change, company GitLab access,
+maintenance or activation. The proposed permission surface and exact first-stage
+read-only checks are recorded in
+[the G6 specification](live-readiness-g6-spec.md). Stage 1 requires its own
+confirmation before any host/tailnet/systemd/company fact is inspected.
