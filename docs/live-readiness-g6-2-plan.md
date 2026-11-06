@@ -1,0 +1,126 @@
+# G6.2 — ingress/configuration change plan
+
+**2026-11-06. Prepared; execution requires the owner's final tradeoff confirmation.**
+
+This is the exact, reversible change set for binding the release identity to the
+approved private origin. The owner executes admin-console/Windows steps; this agent
+prepares configuration, rebuilds artifacts and verifies evidence. No step starts the
+backend or enables automation.
+
+## Decisions
+
+- Service name: `svc:autofix-dashboard` → `https://autofix-dashboard.<tailnet>.ts.net`
+- Host: `Winworks`, converted to tag `tag:autofix-host`
+- Upstream: `127.0.0.1:5173` over HTTPS/443 (L7)
+- Release: bump to **1.0.0-rc.2** because origins/config change
+- Dashboard operators: a group, not `autogroup:member`
+
+## Pre-checks (stop on any failure)
+
+1. Read the current tailnet policy; save a private copy. Confirm there is no
+   `src: ["*"]`, `autogroup:member → *`, or equivalent broad grant that would give
+   the invitee more than the dashboard. If such rules exist, decide explicitly
+   whether to narrow them before inviting.
+2. Confirm Tailnet Lock is disabled (`tailscale lock status`). If enabled, tagging
+   needs a signature; stop.
+3. Capture on Windows: `tailscale version`, `tailscale status --json`,
+   `tailscale serve status --json`, `tailscale funnel status`.
+4. Confirm the dashboard Service definition exists (no host yet) and note its exact
+   name; rename/recreate to `autofix-dashboard` if different.
+
+## Policy change (apply and verify before tagging)
+
+Merge, do not replace unrelated policy:
+
+```json
+{
+  "tagOwners": {
+    "tag:autofix-host": ["autogroup:admin"]
+  },
+  "nodeAttrs": [
+    {
+      "target": ["autogroup:member", "tag:autofix-host"],
+      "attr": ["funnel"]
+    }
+  ],
+  "autoApprovers": {
+    "services": {
+      "svc:autofix-dashboard": ["tag:autofix-host"]
+    }
+  },
+  "groups": {
+    "group:autofix-dashboard-operators": ["OWNER_EMAIL", "INVITEE_EMAIL"]
+  },
+  "grants": [
+    {
+      "src": ["group:autofix-dashboard-operators"],
+      "dst": ["svc:autofix-dashboard"],
+      "ip": ["443"]
+    }
+  ]
+}
+```
+
+`autogroup:member` stays in the Funnel attribute so untagged devices keep working.
+The tag must be added to `nodeAttrs` **before** it is applied to `Winworks`.
+
+## Retag and Funnel preservation
+
+1. Admin console → Machines → `Winworks` → Edit tags → `tag:autofix-host` → Save.
+2. Immediately verify:
+   - `tailscale status` shows the tag and no user owner;
+   - `tailscale funnel status` still shows `https://<node>.<tailnet>.ts.net` → 5000;
+   - public webhook `/healthz` still responds from outside the tailnet.
+3. If Funnel was lost, re-add the same mapping
+   (`tailscale funnel --bg 5000`) and re-verify before continuing. Record the
+   interruption.
+4. Confirm key expiry is disabled/discretionary for the tagged device.
+
+## Service advertisement
+
+On Windows:
+
+```text
+tailscale serve --service=svc:autofix-dashboard --https=443 127.0.0.1:5173
+tailscale serve status --json
+```
+
+Auto-approval should activate the host. If it shows pending, approve it in the
+Services page—do not add `do-not-validate` or broaden access.
+
+At this point the Service is `Connected` but the backend is not listening, so HTTPS
+requests will fail. That is expected; TLS/browser behavior is G6.3.
+
+## Release rebuild (rc.2)
+
+- Backend config: `MONITORING_PRIVATE_ORIGIN=https://autofix-dashboard.<tailnet>.ts.net`
+  (exact, no trailing slash/port), plus the exact local origins.
+- Frontend build: `AUTOFIX_PUBLIC_ORIGIN=https://autofix-dashboard.<tailnet>.ts.net`.
+- Commit/tag rc.2 locally in both repositories; rebuild primary and held-fallback
+  backend wheels/sdists and frontend bundles; regenerate the manifest.
+- No Host/Origin rewrite, cookie-domain widening or broader CORS.
+
+## Verification and evidence
+
+- Service DNS resolves; certificate is issued for the Service name.
+- Console shows the host approved/Connected.
+- Public Funnel/webhook unchanged.
+- Manifest/artifacts bound to rc.2 and the exact origin.
+- No dashboard success claim until G6.3 measures peer/Host/Origin/cookies.
+
+## Rollback
+
+- `tailscale serve --service=svc:autofix-dashboard --https=443 off`, then
+  `tailscale serve clear svc:autofix-dashboard` if needed.
+- Remove the device tag (or re-authenticate) only with the Funnel attribute still
+  covering members; verify public webhook immediately after.
+- Revert policy edits from the saved copy; re-verify Funnel.
+- Revert to rc.1 artifacts; they are local-only and unaffected.
+
+## Stop conditions
+
+- Any wildcard/member-wide grant that cannot be narrowed.
+- Tailnet Lock signature unavailable.
+- Funnel unavailable after retag and not restored by the same mapping.
+- Service quota/creation failure (no plan change).
+- Any need for Host/Origin rewriting or non-loopback peer.

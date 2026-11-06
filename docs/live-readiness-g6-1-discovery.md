@@ -98,3 +98,35 @@ creation, Serve/Funnel edit, rebuild or service start occurred.
 - Installed-unit reconciliation without separate approval (already triggered).
 
 Source research remains conditional feasibility, not deployment evidence.
+
+## G6.1 closure — conditionally complete (2026-11-06)
+
+Owner decisions recorded:
+
+- **Installed unit:** reconcile under G6.6 (release venv + rendered unit). Not a
+  G6.2 change.
+- **Ingress route:** native Windows Tailscale Service, conditional on retagging.
+- **Retag timing:** approved, but only after the tag receives the `funnel`
+  `nodeAttrs` attribute and the policy is saved/verified.
+- **Invitee:** will be invited as `Member`; ACL grants to be added later.
+- **Services quota:** owner accepts the documented 10-Service assumption and
+  confirmed a Service definition without a host is accepted. Not independently
+  console-verified; if Service creation fails later, stop—do not change plans.
+- **Service name:** `autofix-dashboard` (chosen here; appears in certificate
+  transparency logs; non-sensitive).
+
+Accepted residual risks:
+
+1. Tagging `Winworks` converts a user workstation into a non-human node. Outbound
+   tailnet traffic from that machine becomes sourced as the tag; member-only source
+   rules will no longer apply to it. SSH **from** Winworks to user-owned devices is
+   disallowed by Tailscale's tag model.
+2. Funnel authorization depends on the tag being present in `nodeAttrs` before
+   tagging; otherwise the public webhook Funnel goes offline.
+3. Tailnet Lock status and existing wildcard/`autogroup:member` grants are still
+   unknown and must be checked before tagging/inviting.
+4. Windows→WSL peer/Host/Origin behavior remains unmeasured until G6.3.
+
+G6.1 therefore closes as **eligible with owner-accepted assumptions**, not as a
+verified deployment. Exact G6.2 changes and rollback are in
+[the G6.2 change plan](live-readiness-g6-2-plan.md).
