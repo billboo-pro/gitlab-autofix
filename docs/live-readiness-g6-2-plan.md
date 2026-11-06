@@ -310,3 +310,42 @@ Not yet independently evidenced: whether the `deny`/`accept` policy tests were
 retained and actually passed in this save. "No error shown" is consistent with
 both a passing test run and with tests having been removed. The deny result must be
 confirmed explicitly before G6.3 invites the operator to connect.
+
+### 2026-11-06 — Service advertised and connected; DNS resolution fails on owner Mac
+
+`tailscale serve --service=svc:autofix-dashboard --https=443 127.0.0.1:5173`
+reported admin approval required, but the admin console shows the Service
+**Connected (1 host online)**, so auto-approval or manual approval succeeded.
+
+Observed serve configuration (sanitized):
+
+```json
+"Services": {
+  "svc:autofix-dashboard": {
+    "TCP": {"443": {"HTTPS": true}},
+    "Web": {"autofix-dashboard.taila1cbb8.ts.net:443":
+      {"Handlers": {"/": {"Proxy": "http://127.0.0.1:5173"}}}}
+  }
+},
+"Web": {"winworks.taila1cbb8.ts.net:443":
+  {"Handlers": {"/": {"Proxy": "http://127.0.0.1:5000"}}}},
+"AllowFunnel": {"winworks.taila1cbb8.ts.net:443": true}
+```
+
+Node Funnel on 5000 and the Service on 443 coexist in separate endpoint namespaces,
+as the source research predicted.
+
+From the owner's Mac:
+
+```text
+curl -i https://autofix-dashboard.taila1cbb8.ts.net/healthz
+curl: (6) Could not resolve host: autofix-dashboard.taila1cbb8.ts.net
+```
+
+The same Mac earlier resolved `winworks.taila1cbb8.ts.net`, so MagicDNS for node
+names works; only the **Service** name fails. Per Services documentation, clients
+v1.94+ no longer need `--accept-routes` to discover Service routes, while older
+clients do. The Mac's Tailscale version is therefore the first thing to check;
+the Windows host version (1.104.4) says nothing about the Mac.
+
+Invitee reachability remains untested. No dashboard success claim is made.
