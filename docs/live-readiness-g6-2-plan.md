@@ -165,3 +165,40 @@ requests will fail. That is expected; TLS/browser behavior is G6.3.
 - Funnel unavailable after retag and not restored by the same mapping.
 - Service quota/creation failure (no plan change).
 - Any need for Host/Origin rewriting or non-loopback peer.
+
+## Execution log
+
+### 2026-11-06 — Funnel preservation observed, tag identity unconfirmed
+
+Owner-supplied after the tag change:
+
+```text
+100.108.16.80  winworks  winworks.taila1cbb8.ts.net  windows  -
+
+# Funnel on:
+#     - https://winworks.taila1cbb8.ts.net
+
+https://winworks.taila1cbb8.ts.net (Funnel on)
+|-- / proxy http://127.0.0.1:5000
+```
+
+External `/healthz` from a phone returned HTTP 200 (owner-reported, not captured).
+
+Confirmed: existing public Funnel mapping survived the device change and the
+webhook remains reachable from outside the tailnet.
+
+**Not confirmed:** that the device is actually tag-owned. The documented third
+`tailscale status` column is the owner's email address; this row shows the device
+DNS name instead, which is not a definitive tag indicator. `tailscale status`
+does not display tags. Required proof is `tailscale whois 100.108.16.80`
+(tagged devices return a `Tags:` block instead of `User:`) or
+`tailscale status --json` with `.Self.Tags` non-empty and `.Self.UserID` absent
+or zero.
+
+Because Funnel surviving is consistent with either a still-user-owned node or a
+successfully tagged node whose `nodeAttrs` grant worked, this observation does not
+by itself prove the Funnel attribute reached the tag.
+
+Also outstanding: the invitee is already a `Member`. The dashboard-only grant and
+the review of pre-existing broad grants remain undone, so her current reachability
+is governed by the prior policy.
