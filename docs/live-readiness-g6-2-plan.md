@@ -64,6 +64,47 @@ Merge, do not replace unrelated policy:
 `autogroup:member` stays in the Funnel attribute so untagged devices keep working.
 The tag must be added to `nodeAttrs` **before** it is applied to `Winworks`.
 
+## Policy tests — corrected syntax and hard limit
+
+An earlier draft of this guidance was wrong: it used
+`{"src": "tag:autofix-host", "accept": ["autogroup:self"]}`. Per the
+[policy-file reference](https://tailscale.com/docs/reference/syntax/policy-file),
+`src` is a **single string** and `accept`/`deny` take **`host:port` destinations**.
+`autogroup:self` is not a valid destination in a test.
+
+**More important:** `tests` evaluates ACL/grant reachability only. It does **not**
+inspect `nodeAttrs`, so no test can prove the Funnel or Service auto-approval
+attributes. Those are proven only by observing real behaviour after saving.
+
+Temporary check, inserted before saving (replace `OWNER_EMAIL`, then remove after
+the policy is accepted):
+
+```json
+"tests": [
+  {
+    "src": "OWNER_EMAIL",
+    "accept": ["svc:autofix-dashboard:443"],
+    "deny": ["svc:autofix-dashboard:80"]
+  }
+],
+```
+
+Rules for using it:
+
+- Owner/admin emails may be full-access; if so, `deny` cannot be asserted—drop that
+  key rather than weakening a real rule.
+- If the editor rejects `svc:` in `tests`, remove the block and use the visual
+  access tester; do not substitute a different host to force a pass.
+- A failing test rejects the policy save. Treat that as a stop, not something to
+  edit around.
+
+Remaining unprovable-by-test items, verified directly:
+
+- tag receives `funnel` (public webhook still works after retagging);
+- `autoApprovers.services` auto-approves the host;
+- certificate issuance for the Service name;
+- Windows→WSL peer/Host/Origin behaviour (G6.3).
+
 ## Retag and Funnel preservation
 
 1. Admin console → Machines → `Winworks` → Edit tags → `tag:autofix-host` → Save.
