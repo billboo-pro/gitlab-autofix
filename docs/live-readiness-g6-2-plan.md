@@ -202,3 +202,41 @@ by itself prove the Funnel attribute reached the tag.
 Also outstanding: the invitee is already a `Member`. The dashboard-only grant and
 the review of pre-existing broad grants remain undone, so her current reachability
 is governed by the prior policy.
+
+### 2026-11-06 — tag confirmed; webhook health not confirmed; ACL safety unproven
+
+**Tag identity: confirmed.** `tailscale whois 100.108.16.80` returns a `Tags:` block
+for `Winworks`. The node is tag-owned, and its Funnel configuration survived the
+change. This is the first direct evidence that the tag-scoped `funnel` `nodeAttrs`
+grant is in effect.
+
+**Webhook health: not confirmed.** External request from the owner's Mac:
+
+```text
+curl -i https://winworks.taila1cbb8.ts.net/healthz   -> HTTP 502
+```
+
+This is consistent with Funnel still terminating TLS and proxying to
+`127.0.0.1:5000`, while the backend is intentionally stopped/inactive under the
+operational hold. A 502 therefore demonstrates Funnel *routing* survived; it does
+**not** demonstrate a healthy webhook. The earlier owner-reported "phone returned
+200" is contradicted by this result and is not treated as evidence (cached page or
+different network).
+
+No service start is authorized to make `/healthz` return 200. That belongs to G6.6
+held-serving approval.
+
+**Invitee ACL safety: unproven.** The owner's policy test errored rather than
+evaluating:
+
+```text
+Error: test(s) failed
+test(s) failed for user: hrywinda@gmail.com
+[acl test error]: user or host is invalid: unknown user or host: "winworks"
+```
+
+This is a bad reference, not an access result. Policy-file `tests` destinations need
+an IP, FQDN, or tag with a port; a bare short hostname is not resolvable there. No
+conclusion about the invitee's reachability may be drawn from this run.
+
+**Service advertisement: not performed.**
