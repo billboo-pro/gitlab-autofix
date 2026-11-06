@@ -349,3 +349,28 @@ clients do. The Mac's Tailscale version is therefore the first thing to check;
 the Windows host version (1.104.4) says nothing about the Mac.
 
 Invitee reachability remains untested. No dashboard success claim is made.
+
+### 2026-11-06 — DNS root cause: owner Mac had no Tailscale client
+
+The owner installed Tailscale on the Mac; `autofix-dashboard.taila1cbb8.ts.net` now
+resolves and the request reaches the Service.
+
+Root cause: the Mac previously had no Tailscale client. The node name
+`winworks.taila1cbb8.ts.net` resolved anyway because Funnel publishes a **public**
+DNS record for the node, which is unrelated to MagicDNS. The Service name has no
+public record by design, so it resolves only through a tailnet client and the
+Service TailVIP route. No service-side misconfiguration existed.
+
+Consequence for the invitee: she must have Tailscale installed, be signed in as the
+invited `Member`, and have a client version that discovers Service routes
+(v1.94+ automatic; older Linux needs `--accept-routes`). Without a client she will
+see the same NXDOMAIN, not a permission error.
+
+G6.2 exit items still open:
+
+1. Record the exact HTTP status now returned by the owner's Mac for
+   `https://autofix-dashboard.taila1cbb8.ts.net/healthz`. A 502 is the expected
+   proof of DNS + TLS + Service routing with the backend intentionally stopped.
+2. Confirm the invitee deny/accept policy-test result explicitly.
+3. Invitee reachability from her own machine: Service reachable, host ports 22/5000
+   not reachable.
