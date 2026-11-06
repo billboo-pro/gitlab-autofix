@@ -292,3 +292,21 @@ an IP, FQDN, or tag with a port; a bare short hostname is not resolvable there. 
 conclusion about the invitee's reachability may be drawn from this run.
 
 **Service advertisement: not performed.**
+
+### 2026-11-06 — ACL narrowing applied; Service advertisement pending
+
+Owner reports the narrowed policy saved with no editor error:
+
+- Owner principal keeps broad access: `src: OWNER_EMAIL`, `dst: ["*"]`,
+  `ip: ["*"]`. This is owner-only and preserves direct access to the now
+  tag-owned host; it is not a member-wide grant.
+- `group:autofix-dashboard-operators` contains **only the invitee**. The owner does
+  not need group membership because the owner rule above already covers
+  `svc:autofix-dashboard`.
+- The invitee is therefore expected to reach only the dashboard Service on 443,
+  with direct host ports 22/5000/5173 denied by absence of any granting rule.
+
+Not yet independently evidenced: whether the `deny`/`accept` policy tests were
+retained and actually passed in this save. "No error shown" is consistent with
+both a passing test run and with tests having been removed. The deny result must be
+confirmed explicitly before G6.3 invites the operator to connect.
