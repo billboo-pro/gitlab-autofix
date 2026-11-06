@@ -64,6 +64,58 @@ Merge, do not replace unrelated policy:
 `autogroup:member` stays in the Funnel attribute so untagged devices keep working.
 The tag must be added to `nodeAttrs` **before** it is applied to `Winworks`.
 
+## ACL narrowing — corrected draft (2026-11-06)
+
+The failed owner test proved a real over-grant: the invitee can currently reach
+`Winworks:22` and `Winworks:5000` through a pre-existing broad rule. Because
+Tailscale policy is an allow-list (default deny, rules only `accept`), the fix is to
+**remove or narrow the broad rule**, not to add a deny rule.
+
+An earlier draft of this plan used `"src": ["autogroup:self"]`. That is invalid:
+per the [targets/selectors reference](https://tailscale.com/docs/reference/targets-and-selectors),
+`autogroup:self` is **destination-only**, and only when the source is an individual
+user, group, or role-based autogroup such as `autogroup:member`.
+
+Correct shape:
+
+```json
+"grants": [
+  {
+    "src": ["group:autofix-dashboard-operators"],
+    "dst": ["svc:autofix-dashboard"],
+    "ip": ["443"]
+  },
+  {
+    "src": ["autogroup:member"],
+    "dst": ["autogroup:self"],
+    "ip": ["*"]
+  },
+  {
+    "src": ["OWNER_EMAIL"],
+    "dst": ["tag:autofix-host"],
+    "ip": ["22", "5000", "5173"]
+  }
+]
+```
+
+Notes:
+
+- `autogroup:self` (member → own devices) is normal and keeps personal devices
+  working, but it does **not** cover `Winworks`: tag-owned devices have no user
+  owner, so the owner needs the explicit third rule to keep direct access.
+- Keep the owner rule as narrow as the owner's real needs; `22/5000/5173` are shown
+  for direct management and diagnostics, not dashboard operation.
+- Team-wide tailnet access other than `autogroup:self` must be re-added deliberately
+  per device/tag; do not leave `src: ["*"]` or `autogroup:member → *:*`.
+- Test before saving:
+
+```json
+"tests": [
+  { "src": "INVITEE_EMAIL", "deny": ["100.108.16.80:22", "100.108.16.80:5000"] },
+  { "src": "INVITEE_EMAIL", "accept": ["svc:autofix-dashboard:443"] }
+]
+```
+
 ## Policy tests — corrected syntax and hard limit
 
 An earlier draft of this guidance was wrong: it used
