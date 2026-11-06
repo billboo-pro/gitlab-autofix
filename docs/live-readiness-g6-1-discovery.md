@@ -41,6 +41,20 @@ are read-only.
 
 ## Pending Windows/admin-console facts
 
+Owner-supplied on 2026-11-05 (sanitized):
+
+| Fact | Observed |
+| --- | --- |
+| Windows client | Tailscale **1.104.4** (patched baseline; Go 1.27.3) |
+| Windows build | 10.0.26300.9711 |
+| Host identity | `Winworks`, Windows, **user-owned** (`UserID` present, no tags reported) |
+| Existing ingress | Funnel on node hostname → `/` → `http://127.0.0.1:5000` (public webhook unchanged) |
+| WSL networking | `networkingMode=mirrored`, DNS tunneling/auto-proxy on, 10 GB memory cap |
+| Plan/Services | Personal (Free); Services page present; **no Service defined**; no upgrade reported; quota not shown in console |
+| MagicDNS / HTTPS certs | Enabled |
+| Conflicts | None known |
+| Invitee | Not yet invited; will be `Member` (no admin console) |
+
 Still required before G6.1 can conclude:
 
 1. Windows `tailscale version` and Windows build.
@@ -50,6 +64,26 @@ Still required before G6.1 can conclude:
 5. Owner/admin-console confirmation of Services plan/quota eligibility, host
    tag-ownership, effective two-person grants, and any existing Service/name/
    certificate conflict.
+
+### Owner decisions recorded
+
+- Installed unit: fix under **G6.6**, not during discovery.
+- Host ownership: owner selected **retagging to tag-owned** for the Services route.
+
+### Critical retagging consequence (must be handled before retagging)
+
+Funnel authorization is a `nodeAttrs` policy, normally granted to
+`autogroup:member`. Retagging removes the device's user identity, so a member-scoped
+Funnel attribute no longer applies and the **existing public webhook Funnel can stop
+working immediately**. The tag must be granted `funnel` (and, if used, Service
+auto-approval) **before** the tag is applied. A Service is not a shareable node:
+node-sharing strips tags and does not expose `svc:` destinations, so the invitee
+must be a tailnet Member restricted by grants to `svc:<name>` on 443—not a
+shared-node-only user.
+
+Retagging also changes the node identity/key, removes user ownership, and makes the
+device a non-human host; it is a topology/trust change requiring the exact G6.2
+approval before any console change.
 
 No Windows command was run from WSL; no elevation, retagging, upgrade, Service
 creation, Serve/Funnel edit, rebuild or service start occurred.
