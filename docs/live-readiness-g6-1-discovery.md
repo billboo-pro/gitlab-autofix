@@ -130,3 +130,16 @@ Accepted residual risks:
 G6.1 therefore closes as **eligible with owner-accepted assumptions**, not as a
 verified deployment. Exact G6.2 changes and rollback are in
 [the G6.2 change plan](live-readiness-g6-2-plan.md).
+
+## Progress — 2026-11-06
+
+- Owner saved a tailnet policy containing the `tag:autofix-host` Funnel
+  `nodeAttrs` and Service auto-approval entries; the policy editor's test block
+  passed. The test proves ACL/grant syntax only, **not** the `nodeAttrs`
+  attributes; those remain unproven until observed after retagging.
+- Owner invited the second person, who now has the `Member` role (no admin
+  console access). This deliberately happened **before** the dashboard-only
+  operator grants were written; until those grants exist the invitee is governed
+  by pre-existing tailnet ACLs. Narrowing must be checked before she connects.
+- Retagging `Winworks` to `tag:autofix-host` is the next step and has not been
+  performed.
