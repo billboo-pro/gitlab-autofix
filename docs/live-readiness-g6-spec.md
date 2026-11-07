@@ -17,8 +17,8 @@ actions are recorded in [G6.1](live-readiness-g6-1-discovery.md) and
 | Stage | Purpose | Current permission |
 | --- | --- | --- |
 | G6.1 | Read-only discovery and ingress eligibility | Conditionally closed with owner-accepted assumptions; installed-unit work deferred to G6.6 |
-| G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Owner accepts reported Mac/phone 502 + passing policy assertions for ingress/config; local rc.2 operation approved and in preparation; no independent phone/native pass claimed |
-| G6.3 | Disposable-state native/TLS/browser qualification | Blocked on G6.2 evidence/artifacts and exact process/port permission; iPhone selected and mobile P0 source tests passed |
+| G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Owner-accepted ingress/config evidence; local tagged rc.2 primary/fallback built and validated; no independent phone/native pass claimed |
+| G6.3 | Disposable-state native/TLS/browser qualification | G6.2 artifacts ready; exact process/port/account/browser permission still required; iPhone selected and mobile P0 source tests passed |
 | G6.4 | Read-only company GitLab/worker capability checks | Blocked on company-hold lift for that exact scope |
 | G6.5 | Narrow end-to-end general-path qualification | Blocked on designated test resources, limits and cost approval |
 | G6.6 | Maintenance and production validation while held | Blocked on separate stopped-service/migration/unit/ingress approvals |
@@ -113,9 +113,10 @@ Repository notes carry sanitized results and references only.
 ## Current next steps
 
 The owner accepts the reported Mac/phone 502 and evaluated invitee TCP policy tests
-as stage-appropriate G6.2 ingress/configuration evidence. Execute the approved
-local rc.2 version/commit/tag/offline paired-build operation; no more on-device
-Inspector/TCP capture is required before this build.
+as stage-appropriate G6.2 ingress/configuration evidence. The approved local rc.2
+version/commit/tag/offline paired-build operation completed; see
+[the rc.2 ledger](live-readiness-g6-2-evidence.md). No more Inspector/TCP capture
+is required at G6.2. Next authorize the exact disposable-state G6.3 scope.
 The mobile P0 source work is complete; real device/browser qualification and the polling versus
 webhook/manual-refresh decision remain G6.3 work. No service start, company-hold
 lift, maintenance, push or activation follows from this source checkpoint.

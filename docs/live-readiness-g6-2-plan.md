@@ -1,9 +1,10 @@
 # G6.2 — ingress/configuration change plan
 
-**2026-11-07. G6.2 ingress/configuration accepted by the owner; rc.2 in preparation.**
+**2026-11-07. G6.2 ingress/configuration accepted; local rc.2 built and validated.**
 Owner reports the expected Mac/phone 502 and passing invitee policy assertions.
 Admin-console tests are accepted for configured port restrictions at this stage;
 independent native/browser verification remains G6.3. No activation is implied.
+Release identities and artifact checks are in [the rc.2 ledger](live-readiness-g6-2-evidence.md).
 The execution log distinguishes completed owner actions from pending evidence.
 No backend start, installed-unit replacement or activation is authorized here.
 
@@ -653,3 +654,23 @@ and compatible held-fallback artifacts plus their manifest. Fresh protected outp
 `evidence/g6-2-owner-acceptance.json`; no new live probe is performed by the agent.
 rc.1 tags/artifacts remain immutable. No service, unit, operational state/config,
 company GitLab, remote push or activation operation is authorized by this step.
+
+### 2026-11-07 — local rc.2 primary and held fallback built
+
+The approved local operation completed from clean committed/tagged source in both
+repositories. Backend release commit `a78d438d5f9838f20a9f785eca63369235d07c53` and
+frontend release commit `8395a0924f67b4860236cae3c34f88c8d57f33fd` are bound by
+annotated `v1.0.0-rc.2` tags, exact approved origins, primary/fallback artifacts
+and an immutable manifest. No tag was repointed and nothing was pushed.
+
+Fresh checks: 43 guarded backend cases, 98 guarded frontend cases, lint/typecheck,
+offline lock/contract validation and paired artifact checks passed. Extracted
+wheel checks (no installation/listener) prove held startup over owned fake state,
+zero execution adapters and packaged fallback refusal of owner enablement. Full
+identities, hashes and scope limits are in
+[the rc.2 evidence ledger](live-readiness-g6-2-evidence.md).
+
+G6.2 is ready for G6.3 under the owner's accepted configuration-evidence scope.
+No more device evidence is requested here. G6.3 native/browser qualification,
+G6.6 unit/config/state maintenance, company GitLab access and activation remain
+separate gates; no operational service start or deployment occurred.
