@@ -9,6 +9,8 @@ import tarfile
 import zipfile
 from pathlib import Path
 
+from .release_manifest import VERSION, ManifestError, release_configuration
+
 CONTRACT = Path(__file__).resolve().parents[2] / "docs/v2-monitoring-openapi.json"
 POLICY = Path(__file__).resolve().parents[2] / "docs/standing-automation-policy-v1.schema.json"
 PROMPTS = ("issue_fix.md", "mr_fix.md", "pipeline_report.md", "verification.md")
@@ -109,7 +111,10 @@ def _read_tar(path):
         raise ArtifactError("invalid_archive") from error
 
 
-def inspect_backend(directory, *, kind):
+def inspect_backend(directory, *, kind, release_id="1.0.0-rc.1"):
+    if not isinstance(release_id, str) or not VERSION.fullmatch(release_id):
+        raise ArtifactError("invalid_release_version")
+    version = release_id.replace("-rc.", "rc")
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ArtifactError("unsafe_backend_directory")
@@ -128,7 +133,7 @@ def inspect_backend(directory, *, kind):
         identity = json.loads(contents["autofix/release.json"])
     except (KeyError, ValueError, TypeError):
         raise ArtifactError("missing_release_identity") from None
-    if identity != {"version": "1.0.0rc1", "kind": expected_kind}:
+    if identity != {"version": version, "kind": expected_kind}:
         raise ArtifactError("release_kind_mismatch")
     if contents["autofix/monitoring-openapi.json"] != CONTRACT.read_bytes():
         raise ArtifactError("contract_resource_mismatch")
@@ -156,7 +161,7 @@ def inspect_backend(directory, *, kind):
         packaged_identity = json.loads(first[identity_member])
     except (ValueError, TypeError):
         raise ArtifactError("missing_release_identity") from None
-    if packaged_identity != {"version": "1.0.0rc1", "kind": expected_kind}:
+    if packaged_identity != {"version": version, "kind": expected_kind}:
         raise ArtifactError("release_kind_mismatch")
     return {
         "kind": kind,
@@ -168,10 +173,19 @@ def inspect_backend(directory, *, kind):
         "schema": "v3",
         "held_start_default": True,
         "release_kind": expected_kind,
+        "package_version": version,
     }
 
 
-def inspect_frontend(directory, *, kind, backend_contract):
+def inspect_frontend(
+    directory, *, kind, backend_contract, release_id="1.0.0-rc.1", private_origin=None
+):
+    if not isinstance(release_id, str) or not VERSION.fullmatch(release_id):
+        raise ArtifactError("invalid_release_version")
+    try:
+        origins = release_configuration(private_origin)["frontend_allowed_browser_origins"]
+    except ManifestError:
+        raise ArtifactError("invalid_release_origin") from None
     directory = Path(directory)
     if directory.is_symlink() or not directory.is_dir():
         raise ArtifactError("unsafe_frontend_directory")
@@ -192,8 +206,8 @@ def inspect_frontend(directory, *, kind, backend_contract):
         or manifest.get("build_mode")
         != {"primary": "production", "fallback": "held-fallback"}[kind]
         or manifest.get("contract_sha256") != backend_contract
-        or manifest.get("allowed_browser_origins")
-        != ["http://localhost:5173", "http://127.0.0.1:5173"]
+        or manifest.get("package_version") != release_id
+        or manifest.get("allowed_browser_origins") != origins
         or not re.fullmatch(r"sha256-[a-f0-9]{64}", manifest.get("build_id", ""))
     ):
         raise ArtifactError("frontend_identity_mismatch")
@@ -224,23 +238,40 @@ def inspect_frontend(directory, *, kind, backend_contract):
         "source_sha256": manifest["source_sha256"],
         "contract_sha256": manifest["contract_sha256"],
         "package_version": manifest["package_version"],
+        "allowed_browser_origins": manifest["allowed_browser_origins"],
         "bytes": total,
     }
 
 
-def inspect_pair(primary_backend, primary_frontend, fallback_backend, fallback_frontend):
-    backend_primary = inspect_backend(primary_backend, kind="primary")
-    backend_fallback = inspect_backend(fallback_backend, kind="fallback")
+def inspect_pair(
+    primary_backend,
+    primary_frontend,
+    fallback_backend,
+    fallback_frontend,
+    *,
+    release_id="1.0.0-rc.1",
+    private_origin=None,
+):
+    backend_primary = inspect_backend(primary_backend, kind="primary", release_id=release_id)
+    backend_fallback = inspect_backend(fallback_backend, kind="fallback", release_id=release_id)
     if any(
         backend_primary[name] != backend_fallback[name]
         for name in ("contract_sha256", "policy_sha256", "prompt_sha256", "schema")
     ):
         raise ArtifactError("primary_fallback_resource_mismatch")
     frontend_primary = inspect_frontend(
-        primary_frontend, kind="primary", backend_contract=backend_primary["contract_sha256"]
+        primary_frontend,
+        kind="primary",
+        backend_contract=backend_primary["contract_sha256"],
+        release_id=release_id,
+        private_origin=private_origin,
     )
     frontend_fallback = inspect_frontend(
-        fallback_frontend, kind="fallback", backend_contract=backend_fallback["contract_sha256"]
+        fallback_frontend,
+        kind="fallback",
+        backend_contract=backend_fallback["contract_sha256"],
+        release_id=release_id,
+        private_origin=private_origin,
     )
     if frontend_primary["contract_sha256"] != frontend_fallback["contract_sha256"]:
         raise ArtifactError("primary_fallback_contract_mismatch")
@@ -251,7 +282,9 @@ def inspect_pair(primary_backend, primary_frontend, fallback_backend, fallback_f
     }
 
 
-def inspect_packaged_pair(primary_release, fallback_release):
+def inspect_packaged_pair(
+    primary_release, fallback_release, *, release_id="1.0.0-rc.1", private_origin=None
+):
     """Inspect the approved four directories plus their canonical manifests."""
     primary_release, fallback_release = Path(primary_release), Path(fallback_release)
     result = inspect_pair(
@@ -259,6 +292,8 @@ def inspect_packaged_pair(primary_release, fallback_release):
         primary_release / "frontend",
         fallback_release / "backend",
         fallback_release / "frontend",
+        release_id=release_id,
+        private_origin=private_origin,
     )
     manifest = primary_release.parent / "manifest.json"
     if not _owned(manifest):
@@ -269,11 +304,15 @@ def inspect_packaged_pair(primary_release, fallback_release):
         raise ArtifactError("invalid_release_manifest") from None
     if (
         not isinstance(data, dict)
-        or data.get("release_id") != "1.0.0-rc.1"
+        or data.get("release_id") != release_id
         or data.get("activation") is not False
         or data.get("remote_publication") is not False
     ):
         raise ArtifactError("invalid_release_manifest")
+    if (private_origin or "configuration" in data) and data.get(
+        "configuration"
+    ) != release_configuration(private_origin):
+        raise ArtifactError("release_configuration_mismatch")
     for section, release in (("primary", primary_release), ("fallback", fallback_release)):
         inventory = {
             path.relative_to(release).as_posix(): sha256(path.read_bytes())

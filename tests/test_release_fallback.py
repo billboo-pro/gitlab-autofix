@@ -1,6 +1,7 @@
 import pytest
 from automation_helpers import FixtureExecutionFactory, request_fixture_enable
 
+from autofix import __version__
 from autofix.release import ReleaseIdentityError, release_identity
 from autofix.runtime import Runtime
 
@@ -8,6 +9,7 @@ from autofix.runtime import Runtime
 def test_development_identity_is_a_primary_source_build():
     assert release_identity()["source"] == "development"
     assert release_identity()["kind"] == "primary"
+    assert release_identity()["version"] == __version__
 
 
 def test_packaged_held_fallback_refuses_owner_enable_and_creates_no_adapters(

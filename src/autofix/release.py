@@ -5,6 +5,8 @@ import re
 from functools import lru_cache
 from pathlib import Path
 
+from . import __version__
+
 KINDS = {"primary", "held-fallback"}
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:rc[0-9]+|-[0-9A-Za-z.-]+)?$")
 
@@ -20,7 +22,7 @@ class ReleaseIdentityError(RuntimeError):
 def release_identity():
     path = Path(__file__).with_name("release.json")
     if not path.is_file():
-        return {"version": "1.0.0rc1", "kind": "primary", "source": "development"}
+        return {"version": __version__, "kind": "primary", "source": "development"}
     try:
         data = json.loads(path.read_text())
     except (OSError, ValueError, TypeError):

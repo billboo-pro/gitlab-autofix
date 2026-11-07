@@ -1,6 +1,8 @@
 # G6 — invitee client access constraint (Pritunl coexistence)
 
-**2026-11-07. Open owner decision. Blocks G6.3 two-principal browser qualification.**
+**2026-11-07. Option A selected: iPhone 14 Pro. Device evidence remains pending.**
+Mobile P0 source tests passed; this does not yet close G6.2 invitee reachability or
+G6.3 two-principal HTTPS/browser qualification.
 
 The second Dashboard Operator uses Pritunl VPN and reports it **must be on** and
 **cannot run simultaneously with Tailscale**. She has no Pritunl server/dashboard
@@ -119,8 +121,18 @@ D—that would be evidence of readiness without usable operation.
   explicit approval.
 - Any "temporary" second WSL daemon or new ingress host.
 
-## Decision required
+## Decision recorded — option A
 
-Owner chooses: **A** (device), **B** (userspace mode), **C** (Pritunl admin change),
-or **D** (accept limitation and revisit readiness scope). Until then G6.3's
-two-principal browser evidence cannot be produced, and G6 cannot exit.
+The owner selected **A**, using the invitee's **iPhone 14 Pro** with Tailscale as
+its only VPN, while her laptop keeps Pritunl unchanged. No userspace daemon,
+Pritunl-admin change, public dashboard or alternate ingress is selected.
+
+The frontend P0 work and its offline evidence are recorded in
+`../gitlab-autofix-frontend/docs/mobile-dashboard-plan.md` relative to the backend
+repository root. The current source/tests pass, but real phone reachability,
+layout/focus/safe-area behavior and the full session/revocation/recovery cases
+still require fresh G6.2/G6.3 evidence and their applicable permissions.
+
+The owner reports that 2-second polling is not working on the phone. Decide
+webhook-driven updates versus deliberate manual refresh during G6.3; neither is
+silently implemented, and no refresh success is claimed from offline tests.

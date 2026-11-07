@@ -1,6 +1,11 @@
 # G6.2 — ingress/configuration change plan
 
-**2026-11-06. Prepared; execution requires the owner's final tradeoff confirmation.**
+**2026-11-07. G6.2 ingress/configuration accepted by the owner; rc.2 in preparation.**
+Owner reports the expected Mac/phone 502 and passing invitee policy assertions.
+Admin-console tests are accepted for configured port restrictions at this stage;
+independent native/browser verification remains G6.3. No activation is implied.
+The execution log distinguishes completed owner actions from pending evidence.
+No backend start, installed-unit replacement or activation is authorized here.
 
 This is the exact, reversible change set for binding the release identity to the
 approved private origin. The owner executes admin-console/Windows steps; this agent
@@ -374,3 +379,277 @@ G6.2 exit items still open:
 2. Confirm the invitee deny/accept policy-test result explicitly.
 3. Invitee reachability from her own machine: Service reachable, host ports 22/5000
    not reachable.
+
+### 2026-11-07 — phone selected; mobile P0 source verification complete
+
+Owner selects **option A**, an **iPhone 14 Pro** running Tailscale as its only VPN.
+Laptop/Pritunl configuration is not changed. The owner reports 2-second polling
+does not work on the phone; webhook-driven updates versus manual refresh is a
+G6.3 decision, not part of this presentation-only implementation.
+
+Owner-requested mobile P0 is implemented in the frontend through the plan's
+guarded listener-free seams: 16 px mobile form text, dynamic viewport height with
+fallback, one bottom navigation, one job-card/table representation, 44 px coarse
+targets and safe areas. **98 selected frontend tests passed**, with TypeScript,
+ESLint and diff checks. No dependency or monitoring contract change. See
+`../gitlab-autofix-frontend/docs/mobile-dashboard-plan.md` relative to the backend
+repository root for the execution record. Raw evidence is retained under
+`/tmp/opencode/live-readiness-g6-mobile-p0-vw1zcgns/`; repository notes are sanitized.
+
+At this source-work checkpoint, the following remained **open**, not inferred
+from the ingress status or UI tests (see the later Mac result below):
+
+1. Owner Mac's exact HTTP status at the Service `/healthz` URL (502 expected while
+   the upstream is stopped).
+2. Explicit invitee policy-test **deny** on host 22/5000 and **accept** on the
+   dashboard Service 443. A policy save without an evaluated test is insufficient.
+3. Invitee reachability from her iPhone, signed into her own tailnet identity:
+   Service reachable; direct host 22/5000 excluded. Browser errors on port 22 and
+   refused connections to a stopped 5000 upstream are not independently sufficient
+   proof of ACL denial; keep policy and device observations distinct.
+
+The owner subsequently approved the exact read-only owner-Mac/admin-console/
+invitee-iPhone evidence pass and the **local rc.2 release operation conditional on
+closing all three verification gaps first**. The release permission covers new
+`release/1.0.0-rc.2` branches, version/origin-binding updates, local commits and
+annotated `v1.0.0-rc.2` tags in both repositories, frozen/offline primary + held
+fallback builds and the paired manifest in fresh protected output bound to
+`https://autofix-dashboard.taila1cbb8.ts.net`. No dependency updates, remote
+creation/push, unit/state changes, service start or activation are authorized.
+
+Permission is recorded in protected `permissions.json`. The ephemeral
+`g6-2-owner-checks.sh` capture helper in that same evidence directory is for the
+owner's Mac: one verified HTTPS GET, read-only saved-policy/test inspection, and
+invitee phone witness/TCP-only observations. It writes only a fresh protected
+`/tmp/opencode/g6-2-owner-capture.*` directory. It never modifies policy/config,
+installs tools, starts services, logs into SSH, or runs release commands. Its
+prepared instructions do not constitute device evidence. If the phone has no
+suitable existing TCP-only probe, or a result is merely connection-refused, the
+gap stays open; no new app or listener is implied.
+
+At that checkpoint no fresh owner/device results had been supplied; the
+conditional rc.2 operation has **not executed**. No branches/versions/commits/tags/
+release artifacts have been created. rc.1 tags and the 150-file protected
+artifact/evidence inventory remain unchanged.
+
+Installed-unit replacement stays solely in **G6.6**: a dedicated release venv and
+direct-interpreter unit, with separate maintenance/held-serving approval. No unit,
+operational configuration/state, service lifecycle, company GitLab or remote push
+was touched by the mobile source work.
+
+### 2026-11-07 — owner Mac reports expected Service HTTP 502
+
+The owner ran the directly supplied Terminal curl check (OpenCode is not required
+on the Mac) and reports **HTTP 502 as expected** at
+`https://autofix-dashboard.taila1cbb8.ts.net/healthz`. The instructed command uses
+default TLS verification, bypasses curlrc/proxies and does not follow redirects
+or start a service. Windows/WSL remains the server and coding environment; the
+Mac and iPhone are clients. The earlier Bash capture helper is optional and was
+not required or reported as run.
+
+**Owner-Mac HTTP-status gap: closed as owner-reported evidence.** The expected
+response supports DNS/TLS/Service routing with the upstream intentionally stopped;
+it is not evidence of healthy dashboard/webhook serving. No independent command
+transcript, separate curl exit status or TLS trace was supplied, and no forwarded
+peer/Host/Origin, cookie or session behavior is inferred. Those remain G6.3 cases.
+
+The verbatim report, instructed command and qualification limits are retained in
+protected storage:
+`/tmp/opencode/live-readiness-g6-mobile-p0-vw1zcgns/evidence/g6-2-owner-mac-http-502-report.json`
+(0600; owner-private parent directory).
+
+Remaining G6.2 checks, already approved read-only:
+
+1. Evaluated **invitee** policy result: accept dashboard Service 443; deny direct
+   host 22/5000. Do not substitute the broadly permitted owner or an error-free
+   policy save, and do not edit/save policy under this read-only permission.
+2. Invitee iPhone reachability under her own identity: Service reachable; direct
+   host ports excluded with qualified evidence, not Safari's blocked-port error
+   or a stopped listener's refusal.
+
+rc.2 remains authorized **only after both remaining checks close**, and has not
+run. No additional permission is needed for the already-approved read-only checks;
+service start, app installation, policy edits, company GitLab, pushes, G6.6
+maintenance and activation remain excluded.
+
+### 2026-11-07 — policy result clarified: save only, assertions unconfirmed
+
+The owner initially reported success without an error, then explicitly clarified
+that **only the policy save succeeded**. The saved policy's invitee test assertions
+and their results have not been confirmed. The invitee policy-test gap therefore
+remains **open**; neither tests being absent nor any access denial is inferred.
+The report and clarification are retained in protected
+`evidence/g6-2-policy-save-only-report.json` alongside the Mac result.
+
+The current [policy-file reference](https://tailscale.com/docs/reference/syntax/policy-file)
+confirms that `tests` assertions run on policy changes and a failing assertion
+rejects the update. Services are valid test destinations. Thus a successful save
+is relevant only after confirming that the exact invitee accept/deny assertions
+were included in the saved policy—not just syntax-valid grants.
+
+Prefer read-only inspection of existing saved assertions. If the named assertions
+are missing, appending them and saving is a **test-only policy-file change**, not
+covered by the current no-policy-edit permission. Its exact scope must be approved
+separately: preserve all grants/ACLs/tags/attributes/auto-approvers and unrelated
+tests; add only invitee TCP accept Service 443 and deny host 22/5000; stop on any
+failure rather than changing access rules or deleting a failing assertion.
+
+The Mac case remains closed, the policy and phone cases remain open, and rc.2 has
+not run. No policy change, service start, company GitLab access or push was made
+by the agent.
+
+### 2026-11-07 — owner approves conditional test-only policy update
+
+The owner approved inspecting existing saved tests first and, **only if the scoped
+assertions are missing**, adding the invitee's TCP Service-443 accept and host
+22/5000 deny assertions, then saving to evaluate them. This is the sole exception
+to the prior no-policy-edit scope: every access grant/ACL/group/tag/attribute/
+auto-approver and unrelated test stays unchanged. Any failure stops the gate; it
+does not authorize changing access rules or deleting a failing assertion.
+
+Permission is retained in protected
+`evidence/g6-2-policy-test-only-permission.json` and `permissions.json`. No policy
+write/API call was performed by the agent; evaluated results remain pending.
+
+Owner-run steps (no script or OpenCode installation on the Mac):
+
+1. Open **Access controls** in the Tailscale admin console and inspect the current
+   saved `tests` section. Use the invitee's real account privately, not the owner.
+2. If the complete scoped case is already present, leave it unchanged and verify
+   its successful evaluated/saved result. If missing, merge this case into the
+   existing `tests` array; if no array exists, add the top-level section. Do not
+   replace unrelated tests or any access rules. `INVITEE_EMAIL` is a placeholder
+   to replace privately in the console, not a value to send to the agent:
+
+   ```json
+   "tests": [
+     {
+       "src": "INVITEE_EMAIL",
+       "proto": "tcp",
+       "accept": ["svc:autofix-dashboard:443"],
+       "deny": ["100.108.16.80:22", "100.108.16.80:5000"]
+     }
+   ]
+   ```
+
+3. Save only that test addition. Tailscale evaluates the assertions and rejects
+   the update if any fails. Record whether all three named invitee assertions
+   passed; raw output stays protected, and no full policy/email is needed in
+   repository notes. Stop on any failure, including syntax/unknown-principal/
+   unknown-destination errors; do not work around it by relaxing a test or rule.
+
+The policy and iPhone gaps remain open until their actual results are supplied.
+rc.2 stays conditional; no service start, app install, company GitLab access,
+remote push, installed-unit work or activation follows from this permission.
+
+### 2026-11-07 — scoped invitee policy tests pass (owner report)
+
+Following the approved test-only update and the supplied complete invitee TCP
+test case, the owner reports that the policy saved successfully and the tests
+passed. Unlike the earlier save-only response, this result is tied to the named
+assertions: **accept `svc:autofix-dashboard:443`**, **deny `100.108.16.80:22`** and
+**deny `100.108.16.80:5000`**, using the invitee rather than the broadly permitted
+owner as source. Tailscale rejects the update if any included assertion fails.
+
+**Invitee policy-test gap: closed as owner-reported evaluated evidence.** No full
+policy, actual email or independent test transcript was supplied or copied into
+the repository. The verbatim report, assertion binding and qualification limits
+are retained in protected
+`evidence/g6-2-invitee-policy-tests-pass-report.json` (0600) under the existing
+`/tmp/opencode/live-readiness-g6-mobile-p0-vw1zcgns/` directory.
+
+This is policy evaluation, not proof of phone TCP/HTTPS behavior or of
+`nodeAttrs`/Funnel/Service auto-approval. No grant/ACL/tag/group/attribute changes
+were authorized; no policy API call/write was performed by the agent.
+
+**Only the invitee iPhone reachability gap remains before rc.2 can run:**
+
+- Her iPhone 14 Pro must use her own already-connected Tailscale identity, with
+  Tailscale as its only VPN; her laptop's Pritunl remains unchanged.
+- Open a fresh Safari page at
+  `https://autofix-dashboard.taila1cbb8.ts.net/healthz`. A Bad Gateway/502 response
+  is expected while the upstream is stopped. No OpenCode or dashboard sign-in is
+  needed for this ingress check, and no TLS warning may be bypassed.
+- Direct host 22/5000 exclusion requires qualified observations from that phone.
+  Safari's blocked-port error on 22 is not a TCP test, and a refused 5000
+  connection can just reflect the stopped backend. Use only an existing qualified
+  TCP-only method, at most one bounded attempt per named port; do not install apps
+  or start listeners/services under the current permission. Missing/inconclusive
+  observations stay open.
+
+The conditional rc.2 operation has not executed. G6.3 native/browser qualification,
+G6.6 installed-unit replacement, company GitLab access, remote pushes and
+activation remain separately gated and unperformed.
+
+### 2026-11-07 — blank Safari page; status capture permission approved
+
+The owner reports a blank white Safari page after the requested phone check.
+**No HTTP status is known from that observation**, and the actual device/tailnet
+identity was not separately confirmed. Do not infer HTTP 502, HTTPS reachability
+or a mobile-UI bug from a blank page. The upstream is intentionally stopped; no
+code fix, service start or new listener is authorized to make the page appear.
+The verbatim observation is retained in protected
+`evidence/g6-2-safari-blank-page-report.json`.
+
+The owner approved a narrowly scoped **temporary client-side inspection**:
+enable iPhone Safari Web Inspector and Mac Safari developer features as needed;
+use only her existing trusted USB/Mac connection; inspect the phone's Service
+`/healthz` HTTP status, then restore the original settings. Stop if a new pairing
+or Trust This Computer prompt appears. No app install, policy change, server
+start, unrelated page inspection, cookie/credential inspection or full HAR export
+is covered. Permission is retained in protected
+`evidence/g6-2-phone-inspector-permission.json` and `permissions.json`.
+
+Supported steps from the current
+[WebKit enablement](https://webkit.org/web-inspector/enabling-web-inspector) and
+[Network tab](https://webkit.org/web-inspector/network-tab) references:
+
+1. Keep Tailscale connected on her iPhone under her invitee identity. Note the
+   original diagnostic toggle settings so only changes made for this check are
+   reverted afterward. Her Mac can keep Pritunl running; it need not join the
+   tailnet because the inspected request comes from the phone.
+2. In iPhone Settings, find **Safari → Advanced → Web Inspector** and enable it
+   if needed (newer iOS places Safari under **Apps**). Keep the phone unlocked and
+   the named Service page open in Safari.
+3. Connect to her already-trusted Mac by USB. Do not approve a new trust/pairing
+   prompt. On Mac Safari, enable **Settings → Advanced → Show features for web
+   developers** if needed.
+4. On Mac Safari, choose **Develop → her iPhone → the Service page**, not the
+   Mac's own tab. Open the inspector's **Network** tab, then reload the page on
+   the phone so the new request is logged.
+5. Find the exact `/healthz` request. If the HTTP status column is hidden,
+   right-click a Network table column heading and enable **Status**. Record only
+   that response code or the fact that no HTTP response was received. No TLS
+   warning may be bypassed, and no cookies/full headers/HAR need to be shared.
+6. Restore the diagnostic settings to their original values. Store any raw
+   capture only in protected `/tmp/opencode` storage; repository notes carry only
+   sanitized status/identity-confirmation results and references.
+
+This is observation collection, not a reproduced or diagnosed bug. The agent has
+no authorized device connection or runnable on-device feedback loop; no theory
+or code change is justified yet. Even an observed phone HTTP 502 covers only the
+Service reachability portion: qualified host 22/5000 exclusions remain required.
+rc.2 stays blocked until the complete phone case is closed. G6.3/native serving,
+G6.6 maintenance, company GitLab access, pushes and activation remain excluded.
+
+### 2026-11-07 — owner accepts stage-appropriate evidence; proceed with rc.2
+
+The owner explicitly accepts the reported/expected phone HTTP 502 and passing
+admin-console assertions as sufficient **G6.2 ingress/configuration evidence**.
+No further Inspector or on-phone TCP probe is required before the origin-bound
+release build. This supersedes the extra device-capture requirement above; it
+does not assert that those probes happened or waive G6.3 native/browser cases.
+
+The phone result is owner-reported/accepted, not independently captured. Configured
+TCP exclusions are backed by the evaluated invitee deny-22/deny-5000 and accept-
+Service-443 tests. G6.3 still owns actual transport/peer/Host/Origin/cookie/session
+behavior and effective-access/native exclusion qualification. Live Readiness is
+not declared and the company/operational hold remains active.
+
+The existing conditional rc.2 permission can now execute: local new branches,
+version/origin-binding updates, commits and annotated tags, frozen/offline primary
+and compatible held-fallback artifacts plus their manifest. Fresh protected output:
+`/tmp/opencode/live-readiness-g6-2-rc2-67ex6gsu/`. The owner acceptance is retained in
+`evidence/g6-2-owner-acceptance.json`; no new live probe is performed by the agent.
+rc.1 tags/artifacts remain immutable. No service, unit, operational state/config,
+company GitLab, remote push or activation operation is authorized by this step.

@@ -1,4 +1,5 @@
 import hashlib
+import json
 import subprocess
 
 import pytest
@@ -16,11 +17,11 @@ def git(repository, *arguments):
     ).stdout.strip()
 
 
-def owned_source(root):
+def owned_source(root, release_id="1.0.0-rc.1"):
     root.mkdir(mode=0o700)
     (root / "README.md").write_text("owned release fixture\n")
     (root / "pyproject.toml").write_text(
-        '[project]\nname="owned-release-fixture"\nversion="1.0.0rc1"\n'
+        f'[project]\nname="owned-release-fixture"\nversion="{release_id.replace("-rc.", "rc")}"\n'
     )
     git(root, "init", "-q", "-b", "release")
     git(root, "config", "user.name", "Owned Release Fixture")
@@ -70,6 +71,98 @@ def test_manifest_binds_local_tag_primary_fallback_and_exact_build_inputs(tmp_pa
     manifest.write(target)
     assert target.stat().st_mode & 0o777 == 0o600
     assert ReleaseManifest.load(target).sha256 == hashlib.sha256(target.read_bytes()).hexdigest()
+
+
+def test_rc2_manifest_binds_the_approved_backend_and_frontend_origin_inputs(tmp_path):
+    repositories = {
+        name: owned_source(tmp_path / name, "1.0.0-rc.2") for name in ("backend", "frontend")
+    }
+    for repository in repositories.values():
+        git(repository, "tag", "-a", "v1.0.0-rc.2", "-m", "owned rc2 candidate")
+    primary, fallback = tmp_path / "primary", tmp_path / "fallback"
+    for directory in (primary, fallback):
+        directory.mkdir(mode=0o700)
+        (directory / "artifact.whl").write_bytes(b"owned artifact")
+        (directory / "artifact.whl").chmod(0o600)
+    manifest = ReleaseManifest.create(
+        release_id="1.0.0-rc.2",
+        repositories=repositories,
+        tags={name: "v1.0.0-rc.2" for name in repositories},
+        toolchain={"python": "3.12.3"},
+        primary=primary,
+        fallback=fallback,
+        policy={},
+        private_origin="https://dashboard.example.test",
+    )
+    assert manifest.data["release_id"] == "1.0.0-rc.2"
+    assert manifest.data["configuration"] == {
+        "monitoring_origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+        "monitoring_private_origin": "https://dashboard.example.test",
+        "frontend_allowed_browser_origins": [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://dashboard.example.test",
+        ],
+    }
+    path = tmp_path / "manifest.json"
+    manifest.write(path)
+    assert ReleaseManifest.load(path).data["configuration"] == manifest.data["configuration"]
+
+
+@pytest.mark.parametrize("damage", ["different_frontend_origin", "noncanonical_backend_origin"])
+def test_loaded_manifest_refuses_origin_binding_drift(tmp_path, damage):
+    configuration = {
+        "monitoring_origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+        "monitoring_private_origin": "https://dashboard.example.test",
+        "frontend_allowed_browser_origins": [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            "https://dashboard.example.test",
+        ],
+    }
+    if damage == "different_frontend_origin":
+        configuration["frontend_allowed_browser_origins"][-1] = "https://other.example.test"
+    else:
+        configuration["monitoring_private_origin"] = "https://dashboard.example.test:443"
+    path = tmp_path / "manifest.json"
+    path.write_text(
+        json.dumps(
+            {
+                "format_version": 1,
+                "release_id": "1.0.0-rc.2",
+                "activation": False,
+                "remote_publication": False,
+                "configuration": configuration,
+            }
+        )
+    )
+    with pytest.raises(ManifestError) as drift:
+        ReleaseManifest.load(path)
+    assert drift.value.code == "invalid_release_configuration"
+
+
+def test_manifest_refuses_stale_tag_names_even_when_the_commit_matches(tmp_path):
+    repositories = {
+        name: owned_source(tmp_path / name, "1.0.0-rc.2") for name in ("backend", "frontend")
+    }
+    for repository in repositories.values():
+        git(repository, "tag", "-a", "v1.0.0-rc.1", "-m", "owned stale label")
+    primary, fallback = tmp_path / "primary", tmp_path / "fallback"
+    for directory in (primary, fallback):
+        directory.mkdir(mode=0o700)
+        (directory / "artifact.whl").write_bytes(b"owned artifact")
+        (directory / "artifact.whl").chmod(0o600)
+    with pytest.raises(ManifestError) as stale:
+        ReleaseManifest.create(
+            release_id="1.0.0-rc.2",
+            repositories=repositories,
+            tags={name: "v1.0.0-rc.1" for name in repositories},
+            toolchain={"python": "3.12.3"},
+            primary=primary,
+            fallback=fallback,
+            policy={},
+        )
+    assert stale.value.code == "tag_mismatch"
 
 
 def test_dirty_source_or_nonlocal_or_wrong_tag_is_not_a_release(tmp_path):

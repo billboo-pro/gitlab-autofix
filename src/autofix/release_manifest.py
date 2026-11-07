@@ -6,18 +6,63 @@ import os
 import re
 import stat
 import subprocess
+from ipaddress import ip_address
 from pathlib import Path
+from urllib.parse import urlsplit
 
 MAX_FILE = 256 * 1024**2
 MAX_ARTIFACTS = 64
 VERSION = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+-rc\.[1-9][0-9]*$")
 COMMIT = re.compile(r"^[a-f0-9]{40}$")
+LOCAL_ORIGINS = ("http://localhost:5173", "http://127.0.0.1:5173")
 
 
 class ManifestError(RuntimeError):
     def __init__(self, code):
         self.code = code
         super().__init__(f"G5 release refused: {code}; no publication or fallback is implied.")
+
+
+def release_configuration(private_origin=None):
+    """Exact non-secret origin inputs, not an operational configuration write."""
+    origin = "" if private_origin is None else private_origin
+    if not isinstance(origin, str):
+        raise ManifestError("invalid_release_origin")
+    if origin:
+        try:
+            parsed = urlsplit(origin)
+            port = parsed.port
+            host = parsed.hostname or ""
+            try:
+                ip_address(host)
+                is_ip = True
+            except ValueError:
+                is_ip = False
+            canonical = f"https://{host}" + (f":{port}" if port and port != 443 else "")
+        except ValueError:
+            raise ManifestError("invalid_release_origin") from None
+        if (
+            parsed.scheme != "https"
+            or "." not in host
+            or is_ip
+            or any(
+                not re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?", label)
+                for label in host.split(".")
+            )
+            or parsed.username
+            or parsed.password
+            or parsed.path
+            or parsed.query
+            or parsed.fragment
+            or (port is not None and not 1 <= port <= 65535)
+            or origin != canonical
+        ):
+            raise ManifestError("invalid_release_origin")
+    return {
+        "monitoring_origins": list(LOCAL_ORIGINS),
+        "monitoring_private_origin": origin,
+        "frontend_allowed_browser_origins": [*LOCAL_ORIGINS, *([origin] if origin else [])],
+    }
 
 
 def git(repository, *arguments):
@@ -92,15 +137,29 @@ class ReleaseManifest:
         self.sha256 = sha256
 
     @classmethod
-    def create(cls, *, release_id, repositories, tags, toolchain, primary, fallback, policy):
+    def create(
+        cls,
+        *,
+        release_id,
+        repositories,
+        tags,
+        toolchain,
+        primary,
+        fallback,
+        policy,
+        private_origin=None,
+    ):
         if not isinstance(release_id, str) or not VERSION.fullmatch(release_id):
             raise ManifestError("invalid_release_version")
         if not isinstance(repositories, dict) or set(repositories) != {"backend", "frontend"}:
             raise ManifestError("paired_repositories_required")
         if set(tags) != set(repositories) or not isinstance(toolchain, dict) or not toolchain:
             raise ManifestError("incomplete_release_identity")
+        configuration = release_configuration(private_origin)
         sources = {}
         for name, root in repositories.items():
+            if tags[name] != f"v{release_id}":
+                raise ManifestError("tag_mismatch")
             root = Path(root)
             status = git(root, "status", "--porcelain=v1", "--untracked-files=all")
             if status.returncode or status.stdout.strip():
@@ -133,6 +192,7 @@ class ReleaseManifest:
                 "release_id": release_id,
                 "repositories": sources,
                 "toolchain": dict(sorted(toolchain.items())),
+                "configuration": configuration,
                 "policy": accepted_policy,
                 "primary": artifact_inventory(primary),
                 "fallback": {**artifact_inventory(fallback), "compatible_schema": "v3"},
@@ -158,6 +218,14 @@ class ReleaseManifest:
             or data.get("remote_publication") is not False
         ):
             raise ManifestError("invalid_manifest")
+        if "configuration" in data:
+            configuration = data["configuration"]
+            try:
+                expected = release_configuration(configuration["monitoring_private_origin"])
+            except (KeyError, TypeError, ManifestError):
+                raise ManifestError("invalid_release_configuration") from None
+            if configuration != expected:
+                raise ManifestError("invalid_release_configuration")
         return cls(data, hashlib.sha256(path.read_bytes()).hexdigest())
 
     def write(self, path):

@@ -1,21 +1,24 @@
 # Live readiness G6 — staged final live verification
 
-**2026-11-05. G5 accepted; no G6 permission granted yet.**
+**2026-11-07. G0–G5 accepted; G6.1 conditionally closed; G6.2 ingress configured.**
+The stage scopes below remain separate permissions, not a blanket G6 approval.
 
-The owner accepted [G5 evidence](live-readiness-g5-evidence.md) and asked whether G6
-can execute. G6 cannot run as one blanket approval: the
+The owner accepted [G5 evidence](live-readiness-g5-evidence.md). G6 cannot run as
+one blanket approval: the
 [execution plan](live-readiness-execution-plan.md) requires **separately approved
 permissions per sub-gate**, and the company GitLab hold must be lifted separately
 for the read-only capability stage. This document fixes the permission surface and
-the exact stage-1 discovery scope. Nothing here authorizes an operational change.
+the original stage-1 discovery scope. Subsequent discovery and owner ingress
+actions are recorded in [G6.1](live-readiness-g6-1-discovery.md) and
+[G6.2](live-readiness-g6-2-plan.md). Nothing here grants a new operational change.
 
 ## Gate state
 
 | Stage | Purpose | Current permission |
 | --- | --- | --- |
-| G6.1 | Read-only discovery and ingress eligibility | **Not granted — requested below** |
-| G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Blocked on G6.1 facts and owner choices |
-| G6.3 | Disposable-state native/TLS/browser qualification | Blocked on G6.2 artifacts and exact process/port permission |
+| G6.1 | Read-only discovery and ingress eligibility | Conditionally closed with owner-accepted assumptions; installed-unit work deferred to G6.6 |
+| G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Owner accepts reported Mac/phone 502 + passing policy assertions for ingress/config; local rc.2 operation approved and in preparation; no independent phone/native pass claimed |
+| G6.3 | Disposable-state native/TLS/browser qualification | Blocked on G6.2 evidence/artifacts and exact process/port permission; iPhone selected and mobile P0 source tests passed |
 | G6.4 | Read-only company GitLab/worker capability checks | Blocked on company-hold lift for that exact scope |
 | G6.5 | Narrow end-to-end general-path qualification | Blocked on designated test resources, limits and cost approval |
 | G6.6 | Maintenance and production validation while held | Blocked on separate stopped-service/migration/unit/ingress approvals |
@@ -107,8 +110,12 @@ Repository notes carry sanitized results and references only.
 - **G6.7** binds all evidence to the exact release/config/policy/schema and scope;
   only then can the owner decide go/no-go. Activation remains a separate decision.
 
-## Immediate recommendation
+## Current next steps
 
-Authorize **G6.1 only**. It is read-only, should be quick, and will either establish
-a viable native Services route or produce a clear owner decision list before any
-configuration, certificate, rebuild or live process is touched.
+The owner accepts the reported Mac/phone 502 and evaluated invitee TCP policy tests
+as stage-appropriate G6.2 ingress/configuration evidence. Execute the approved
+local rc.2 version/commit/tag/offline paired-build operation; no more on-device
+Inspector/TCP capture is required before this build.
+The mobile P0 source work is complete; real device/browser qualification and the polling versus
+webhook/manual-refresh decision remain G6.3 work. No service start, company-hold
+lift, maintenance, push or activation follows from this source checkpoint.

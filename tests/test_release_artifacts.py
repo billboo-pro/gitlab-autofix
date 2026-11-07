@@ -20,31 +20,34 @@ def owned_directory(path):
     return path
 
 
-def backend_artifacts(directory, contract, policy, prompts, *, kind="primary"):
+def backend_artifacts(
+    directory, contract, policy, prompts, *, kind="primary", release_id="1.0.0-rc.1"
+):
     directory = owned_directory(directory)
-    wheel = directory / "gitlab_autofix-1.0.0rc1-py3-none-any.whl"
+    version = release_id.replace("-rc.", "rc")
+    wheel = directory / f"gitlab_autofix-{version}-py3-none-any.whl"
     with zipfile.ZipFile(wheel, "w") as archive:
         archive.writestr("autofix/monitoring-openapi.json", contract)
         archive.writestr("autofix/standing-automation-policy-v1.schema.json", policy)
         for name, content in prompts.items():
             archive.writestr(f"autofix/prompts/{name}", content)
-        archive.writestr("autofix/__init__.py", "__version__='1.0.0rc1'\n")
+        archive.writestr("autofix/__init__.py", f"__version__='{version}'\n")
         archive.writestr(
             "autofix/release.json",
             json.dumps(
                 {
-                    "version": "1.0.0rc1",
+                    "version": version,
                     "kind": "held-fallback" if kind == "fallback" else "primary",
                 }
             ),
         )
     wheel.chmod(0o600)
-    sdist = directory / "gitlab_autofix-1.0.0rc1.tar.gz"
+    sdist = directory / f"gitlab_autofix-{version}.tar.gz"
     sdist_members = {
-        "gitlab_autofix-1.0.0rc1/docs/v2-monitoring-openapi.json": contract,
-        "gitlab_autofix-1.0.0rc1/release/release.json": json.dumps(
+        f"gitlab_autofix-{version}/docs/v2-monitoring-openapi.json": contract,
+        f"gitlab_autofix-{version}/release/release.json": json.dumps(
             {
-                "version": "1.0.0rc1",
+                "version": version,
                 "kind": "held-fallback" if kind == "fallback" else "primary",
             }
         ).encode(),
@@ -59,7 +62,9 @@ def backend_artifacts(directory, contract, policy, prompts, *, kind="primary"):
     return directory
 
 
-def frontend_artifacts(directory, contract, *, kind="primary"):
+def frontend_artifacts(
+    directory, contract, *, kind="primary", release_id="1.0.0-rc.1", private_origin=None
+):
     directory = owned_directory(directory)
     (directory / "assets").mkdir(mode=0o700)
     assets = {"index.html": b"<script src='/assets/app.js'></script>", "assets/app.js": b"owned()"}
@@ -73,12 +78,16 @@ def frontend_artifacts(directory, contract, *, kind="primary"):
         "format_version": 1,
         "app": "gitlab-autofix-monitoring",
         "adapter": "backend",
-        "package_version": "1.0.0-rc.1",
+        "package_version": release_id,
         "build_mode": "production" if kind == "primary" else "held-fallback",
         "source_sha256": "a" * 64,
         "contract_sha256": contract,
         "node_version": "v24.22.0",
-        "allowed_browser_origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+        "allowed_browser_origins": [
+            "http://localhost:5173",
+            "http://127.0.0.1:5173",
+            *([private_origin] if private_origin else []),
+        ],
         "build_id": "sha256-" + "b" * 64,
         "files": files,
     }
@@ -119,6 +128,26 @@ def test_primary_template_inspection_accepts_exact_resources_and_hashes(tmp_path
         inspect_backend(backend, kind="primary")["contract_sha256"]
         == hashlib.sha256(contract).hexdigest()
     )
+
+
+def test_backend_inspection_binds_both_release_markers_to_rc2(tmp_path, monkeypatch):
+    import autofix.release_artifacts as module
+
+    contract, policy, prompts, _ = fixture_inputs(tmp_path)
+    contract_path = tmp_path / "contract.json"
+    contract_path.write_bytes(contract)
+    policy_path = tmp_path / "policy.json"
+    policy_path.write_bytes(policy)
+    monkeypatch.setattr(module, "CONTRACT", contract_path)
+    monkeypatch.setattr(module, "POLICY", policy_path)
+    directory = backend_artifacts(
+        tmp_path / "backend", contract, policy, prompts, release_id="1.0.0-rc.2"
+    )
+    accepted = inspect_backend(directory, kind="primary", release_id="1.0.0-rc.2")
+    assert accepted["package_version"] == "1.0.0rc2"
+    with pytest.raises(ArtifactError) as stale:
+        inspect_backend(directory, kind="primary")
+    assert stale.value.code == "release_kind_mismatch"
 
 
 @pytest.mark.parametrize("damage", ["missing_policy", "secret", "map", "test_file"])
@@ -189,8 +218,55 @@ def test_frontend_inspection_binds_contract_assets_and_local_origins(tmp_path, m
     assert guessed.value.code == "frontend_identity_mismatch"
 
 
+def test_frontend_inspection_binds_rc2_to_the_explicit_private_origin_and_version(tmp_path):
+    origin = "https://dashboard.example.test"
+    directory, metadata = frontend_artifacts(
+        tmp_path / "frontend", "c" * 64, release_id="1.0.0-rc.2", private_origin=origin
+    )
+    accepted = inspect_frontend(
+        directory,
+        kind="primary",
+        backend_contract="c" * 64,
+        release_id="1.0.0-rc.2",
+        private_origin=origin,
+    )
+    assert accepted["package_version"] == "1.0.0-rc.2"
+    assert accepted["allowed_browser_origins"] == [
+        "http://localhost:5173",
+        "http://127.0.0.1:5173",
+        origin,
+    ]
+    with pytest.raises(ArtifactError) as different_origin:
+        inspect_frontend(
+            directory,
+            kind="primary",
+            backend_contract="c" * 64,
+            release_id="1.0.0-rc.2",
+            private_origin="https://other.example.test",
+        )
+    assert different_origin.value.code == "frontend_identity_mismatch"
+    with pytest.raises(ArtifactError) as unapproved:
+        inspect_frontend(directory, kind="primary", backend_contract="c" * 64)
+    assert unapproved.value.code == "frontend_identity_mismatch"
+    metadata["package_version"] = "1.0.0-rc.1"
+    (directory / "build-info.json").write_text(json.dumps(metadata))
+    with pytest.raises(ArtifactError) as version:
+        inspect_frontend(
+            directory,
+            kind="primary",
+            backend_contract="c" * 64,
+            release_id="1.0.0-rc.2",
+            private_origin=origin,
+        )
+    assert version.value.code == "frontend_identity_mismatch"
+
+
+@pytest.mark.parametrize(
+    ("release_id", "private_origin"),
+    [("1.0.0-rc.1", None), ("1.0.0-rc.2", "https://dashboard.example.test")],
+)
 def test_packaged_pair_compatibility_requires_matching_resources_and_manifests(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, release_id, private_origin
 ):
     import autofix.release_artifacts as module
 
@@ -216,11 +292,14 @@ def test_packaged_pair_compatibility_requires_matching_resources_and_manifests(
             policy,
             prompts,
             kind="primary" if release == primary else "fallback",
+            release_id=release_id,
         )
         frontend_artifacts(
             release / "frontend",
             contract_hash,
             kind="primary" if release == primary else "fallback",
+            release_id=release_id,
+            private_origin=private_origin,
         )
         assert label in {"primary", "fallback"}
     manifest = tmp_path / "manifest.json"
@@ -237,7 +316,16 @@ def test_packaged_pair_compatibility_requires_matching_resources_and_manifests(
     manifest.write_text(
         json.dumps(
             {
-                "release_id": "1.0.0-rc.1",
+                "release_id": release_id,
+                "configuration": {
+                    "monitoring_origins": ["http://localhost:5173", "http://127.0.0.1:5173"],
+                    "monitoring_private_origin": private_origin or "",
+                    "frontend_allowed_browser_origins": [
+                        "http://localhost:5173",
+                        "http://127.0.0.1:5173",
+                        *([private_origin] if private_origin else []),
+                    ],
+                },
                 "activation": False,
                 "remote_publication": False,
                 **sections,
@@ -245,13 +333,21 @@ def test_packaged_pair_compatibility_requires_matching_resources_and_manifests(
         )
     )
     manifest.chmod(0o600)
-    accepted = inspect_packaged_pair(primary, fallback)
+    options = (
+        {}
+        if private_origin is None
+        else {
+            "release_id": release_id,
+            "private_origin": private_origin,
+        }
+    )
+    accepted = inspect_packaged_pair(primary, fallback, **options)
     assert accepted["compatible"] and accepted["backend"]["fallback"]["held_start_default"]
     (fallback / "backend").joinpath(next((fallback / "backend").glob("*.whl")).name).rename(
         fallback / "backend" / "not-a-wheel.txt"
     )
     with pytest.raises(ArtifactError) as blocked:
-        inspect_packaged_pair(primary, fallback)
+        inspect_packaged_pair(primary, fallback, **options)
     assert blocked.value.code == "incomplete_backend_artifacts"
 
 
