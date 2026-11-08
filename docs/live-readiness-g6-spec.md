@@ -18,9 +18,9 @@ actions are recorded in [G6.1](live-readiness-g6-1-discovery.md) and
 | --- | --- | --- |
 | G6.1 | Read-only discovery and ingress eligibility | Conditionally closed with owner-accepted assumptions; installed-unit work deferred to G6.6 |
 | G6.2 | Owner selects ingress/config; bind release identity; rebuild primary + fallback for the real origin | Owner-accepted ingress/config evidence; local tagged rc.2 primary/fallback built and validated; no independent phone/native pass claimed |
-| G6.3 | Disposable-state native/TLS/browser qualification | G6.2 artifacts ready; exact process/port/account/browser permission still required; iPhone selected and mobile P0 source tests passed |
-| G6.4 | Read-only company GitLab/worker capability checks | Blocked on company-hold lift for that exact scope |
-| G6.5 | Narrow end-to-end general-path qualification | Blocked on designated test resources, limits and cost approval |
+| G6.3 | Disposable-state native/TLS/browser qualification | Combined native/Chromium/private-traffic cases passed; owner and invitee Safari confirmed; both private identities audited; fixture stopped/ports released; see G6.3 ledger |
+| G6.4 | Read-only company GitLab/worker capability checks | Scoped app/project GET + actual worker MCP 2.3.7 read capability/tool/memory checks passed; owner-approved non-eligible MR capability probe only; live eligible authority deferred to designated G6.5 targets |
+| G6.5 | Narrow end-to-end general-path qualification | Exact bounded disposable batch approved; dependency/model/transport prerequisites pass; rc.2 MCP blockers stopped jobs before coding; narrow fixes/source checks pass; conditional local rc.3 release and fresh artifact-bound requalification approved, not yet completed |
 | G6.6 | Maintenance and production validation while held | Blocked on separate stopped-service/migration/unit/ingress approvals |
 | G6.7 | Readiness review and go/no-go | Blocked until every preceding requirement passes |
 
@@ -116,7 +116,29 @@ The owner accepts the reported Mac/phone 502 and evaluated invitee TCP policy te
 as stage-appropriate G6.2 ingress/configuration evidence. The approved local rc.2
 version/commit/tag/offline paired-build operation completed; see
 [the rc.2 ledger](live-readiness-g6-2-evidence.md). No more Inspector/TCP capture
-is required at G6.2. Next authorize the exact disposable-state G6.3 scope.
-The mobile P0 source work is complete; real device/browser qualification and the polling versus
-webhook/manual-refresh decision remain G6.3 work. No service start, company-hold
-lift, maintenance, push or activation follows from this source checkpoint.
+is required at G6.2. The exact disposable-state G6.3 scope is now approved, but
+the owner selected actual Safari plus existing Chromium rather than installing
+WebKit's missing WSL host libraries. Combined qualification is closed out in
+[the G6.3 ledger](live-readiness-g6-3-evidence.md); fixtures stopped normally.
+The approved G6.4 read-only checks are complete; see
+[the G6.4 ledger](live-readiness-g6-4-evidence.md). Bounded same-project G6.5 planning
+reads are approved and recorded in [the G6.5 proposal](live-readiness-g6-5-plan.md).
+Bounded same-project CI child reads and exact tag→branch namespace resolution are
+approved/completed; selected-provider metadata reads also passed. See
+[the G6.5 planning ledger](live-readiness-g6-5-planning-evidence.md). The owner has
+superseded the strict USD 10 ceiling with token/estimated-spend reporting and exact
+attempt/step/time/memory/serial bounds; no further key/dollar-guard work is requested.
+The corrected native preflight, dedicated identity/SSH/clone and frozen dependency
+materialization passed. Owned unit fixtures and one repair-seed push are preserved.
+
+rc.2 then failed actual issue-new MCP preflight before coding; a source replay also
+confirmed its rejected managed read-only regex. The owner authorizes narrow backend
+fixes and, after guarded validation, new local coordinated rc.3 branches/commits/tags,
+offline primary/held-fallback builds and fresh artifact-bound requalification. Source
+checks passed; the immutable rc.3 release and live requalification are the next steps.
+Existing jobs/history/effects, rc.1/rc.2 and the G6.3 extraction stay unchanged; no
+automatic failed-job rerun, reset/refund, source remote push or extra resources.
+The unit-backed batch does not waive mandatory PG/browser/other coverage or settled
+current-head CI. Mobile P0 and the accepted combined browser qualification remain
+recorded; frontend rc.3 is metadata-only and polling is unchanged. G6.6 production
+serving/unit/state/account/backlog maintenance and activation remain separate approvals.

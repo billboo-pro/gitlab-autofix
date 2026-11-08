@@ -101,7 +101,9 @@ class Candidate:
     def __init__(self, settings):
         self.settings = settings
 
-    def preflight(self, *_):
+    def preflight(self, *_, **kwargs):
+        if _[1].create_mr:
+            assert kwargs["issue_iid"] == 10
         return {"verified": True, "fixture_only": True}
 
     def prompt_for(self, *args, **kwargs):
@@ -297,7 +299,7 @@ def test_missing_worker_mcp_read_proof_stops_before_capability_or_attempt_charge
     from general_automation_helpers import claim_manual, policy_worker
 
     class NoAccess(Candidate):
-        def preflight(self, *_args):
+        def preflight(self, *_args, **_kwargs):
             return {"verified": False, "fixture_only": True}
 
         def run(self, *_args, **_kwargs):

@@ -10,7 +10,9 @@ import time
 from pathlib import Path
 
 from autofix import __version__
+from autofix.models import Identity
 from autofix.processes import kill_tagged
+from autofix.rules import issue_ready
 from autofix.targets import ExecutionTarget
 from autofix.text import SecretStream
 from autofix.workspaces import safe_environment
@@ -156,7 +158,9 @@ class GitLabMCPProbe:
             raise MCPError("Worker GitLab MCP read returned invalid evidence")
         return data
 
-    def verify(self, target: ExecutionTarget, owner_id: int | None) -> dict:
+    def verify(
+        self, target: ExecutionTarget, owner_id: int | None, *, issue_iid: int | None = None
+    ) -> dict:
         initialized = self.request(
             "initialize",
             {
@@ -167,18 +171,71 @@ class GitLabMCPProbe:
         )
         self.send({"method": "notifications/initialized"})
         tools = {}
+        required = (
+            {"whoami", "get_issue", "get_branch"}
+            if target.create_mr
+            else {"whoami", "get_merge_request"}
+        )
         cursor = None
         for _ in range(8):
             page = self.request("tools/list", {"cursor": cursor} if cursor else {})
             tools.update({item["name"]: item for item in page.get("tools", [])})
-            if {"whoami", "get_merge_request"} <= tools.keys():
+            if required <= tools.keys():
                 break
             cursor = page.get("nextCursor")
             if not cursor:
                 break
-        if not {"whoami", "get_merge_request"} <= tools.keys():
-            raise MCPError("Worker MCP catalog lacks the required identity/MR reads")
+        if not required <= tools.keys():
+            raise MCPError("Worker MCP catalog lacks the required target authority reads")
         identity = self.tool(tools["whoami"], {}, "{id: id}")
+        identity_id = _identifier(identity.get("id"))
+        if identity_id is None or (owner_id is not None and identity_id != owner_id):
+            raise MCPError("Worker MCP identity does not match approved ownership")
+        if target.create_mr:
+            if (
+                _identifier(issue_iid) is None
+                or target.mr_iid is not None
+                or target.source_sha
+                or target.source_branch_exists is not False
+                or not isinstance(target.base_branch_sha, str)
+                or not re.fullmatch(r"[a-f0-9]{40}", target.base_branch_sha)
+            ):
+                raise MCPError(
+                    "New issue MCP authority requires its originating issue and pinned base"
+                )
+            issue = self.tool(
+                tools["get_issue"],
+                {"project_id": str(target.project_id), "issue_iid": str(issue_iid)},
+                "{iid: iid, project_id: project_id, state: state, assignees: assignees, "
+                "assignee_ids: assignee_ids, labels: labels, issue_type: issue_type}",
+            )
+            branch = self.tool(
+                tools["get_branch"],
+                {"project_id": str(target.project_id), "branch_name": target.target_branch},
+                "{name: name, sha: commit.id}",
+            )
+            head = branch.get("sha") or (branch.get("commit") or {}).get("id")
+            if (
+                _identifier(issue.get("iid")) != issue_iid
+                or _identifier(issue.get("project_id")) != target.project_id
+                or not issue_ready(issue, Identity(identity_id, "worker-preflight"))
+                or branch.get("name") != target.target_branch
+                or head != target.base_branch_sha
+            ):
+                raise MCPError(
+                    "Worker MCP issue eligibility/project or pinned target base did not match"
+                )
+            return {
+                "verified": True,
+                "identity_id": identity_id,
+                "project_id": target.project_id,
+                "issue_iid": issue_iid,
+                "mr_iid": None,
+                "base_branch_sha": head,
+                "server_version": initialized.get("serverInfo", {}).get("version"),
+                "branch_absence_owner": "backend target resolver/publisher",
+                "provenance": "private worker GitLab stdio server profile; not interactive MCP",
+            }
         mr = self.tool(
             tools["get_merge_request"],
             {"project_id": str(target.project_id), "merge_request_iid": str(target.mr_iid)},
@@ -186,7 +243,6 @@ class GitLabMCPProbe:
             "source_project_id: source_project_id, source_branch: source_branch, "
             "target_branch: target_branch, sha: sha, head_sha: diff_refs.head_sha}",
         )
-        identity_id = _identifier(identity.get("id"))
         author = _identifier(mr.get("author_id") or (mr.get("author") or {}).get("id"))
         head = mr.get("head_sha") or (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha")
         source_project = mr.get("source_project_id")

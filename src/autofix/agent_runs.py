@@ -237,7 +237,10 @@ class AgentRuns:
                 self.observation.register_private_file(
                     job.id, self.settings.state_dir / "logs" / f"{marker}-mcp-preflight.log"
                 )
-                proof = self.runner.preflight(project, target, workspace, marker, signal)
+                proof = self.runner.preflight(
+                    project, target, workspace, marker, signal,
+                    **({"issue_iid": job.event.iid} if target.create_mr else {}),
+                )
                 if proof.get("verified") is not True:
                     raise RunRejected("Worker MCP access was not verified; no agent launched")
                 details["worker_mcp_access"] = proof

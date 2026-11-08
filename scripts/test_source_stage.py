@@ -28,9 +28,11 @@ APPROVED = {
     "tests/test_general_automation_publication.py",
     "tests/test_general_automation_worker.py",
     "tests/test_general_automation_lifecycle.py",
+    "tests/test_worker_mcp_authority.py",
 }
 G2_FILES = {name for name in APPROVED if "general_automation" in name} | {
-    "tests/test_standing_automation_policies.py"
+    "tests/test_standing_automation_policies.py",
+    "tests/test_worker_mcp_authority.py",
 }
 G3_FILES = {
     "tests/test_security_audit.py",

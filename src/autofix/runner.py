@@ -340,6 +340,10 @@ class Runner:
                 {"action": "tool.use", "resource": f"shell:*{boundary}*", "effect": "deny"}
             )
         if report_only or managed_publication:
+            # The pinned server rejects negative-lookahead filters. Its supported
+            # read-only mode enforces the boundary independently of SDK tool rules.
+            server["environment"]["GITLAB_READ_ONLY_MODE"] = "true"
+            server["environment"].pop("GITLAB_DENIED_TOOLS_REGEX", None)
             for resource in (("shell:*", "edit:*") if report_only else ()) + ("gitlab_*:*",):
                 content["policies"].append(
                     {"action": "tool.use", "resource": resource, "effect": "deny"}
@@ -358,9 +362,6 @@ class Runner:
                     {"action": "tool.use", "resource": action + ":*", "effect": "allow"}
                 )
         if managed_publication:
-            server["environment"]["GITLAB_DENIED_TOOLS_REGEX"] = (
-                "^(?!(get_|list_|search|whoami$|health_check$|help$|discover_tools$|mr_discussions$))"
-            )
             for resource in (
                 "shell:*git *push*",
                 "shell:*git *send-pack*",
@@ -497,7 +498,8 @@ class Runner:
                 config.unlink(missing_ok=True)
 
     def preflight(
-        self, project: Project, target: ExecutionTarget, workspace: Path, marker: str, stop
+        self, project: Project, target: ExecutionTarget, workspace: Path, marker: str, stop,
+        *, issue_iid: int | None = None,
     ) -> dict:
         config = self._config(marker, project, managed_publication=True)
         probe = None
@@ -511,7 +513,10 @@ class Runner:
                 self.settings.state_dir / "logs" / f"{marker}-mcp-preflight.log",
                 self.settings.secrets,
             )
-            return probe.verify(target, self.settings.user_id)
+            return probe.verify(
+                target, self.settings.user_id,
+                **({"issue_iid": issue_iid} if target.create_mr else {}),
+            )
         finally:
             if probe:
                 probe.close()
