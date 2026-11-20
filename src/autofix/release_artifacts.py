@@ -11,8 +11,12 @@ from pathlib import Path
 
 from .release_manifest import VERSION, ManifestError, release_configuration
 
-CONTRACT = Path(__file__).resolve().parents[2] / "docs/v2-monitoring-openapi.json"
-POLICY = Path(__file__).resolve().parents[2] / "docs/standing-automation-policy-v1.schema.json"
+CONTRACT = Path(__file__).with_name("monitoring-openapi.json")
+if not CONTRACT.is_file():
+    CONTRACT = Path(__file__).resolve().parents[2] / "docs/v2-monitoring-openapi.json"
+POLICY = Path(__file__).with_name("standing-automation-policy-v1.schema.json")
+if not POLICY.is_file():
+    POLICY = Path(__file__).resolve().parents[2] / "docs/standing-automation-policy-v1.schema.json"
 PROMPTS = ("issue_fix.md", "mr_fix.md", "pipeline_report.md", "verification.md")
 REQUIRED_BACKEND = {
     "autofix/monitoring-openapi.json",
@@ -327,3 +331,29 @@ def inspect_packaged_pair(
         if any(recorded[name] != digest for name, digest in inventory.items()):
             raise ArtifactError("release_manifest_hash_mismatch")
     return result
+
+
+def verify_installed_backend(package, wheel):
+    """Bind the running package files to the inventoried wheel, not merely its version."""
+    package = Path(package)
+    if package.is_symlink() or not package.is_dir():
+        raise ArtifactError("unsafe_installed_package")
+    contents = {
+        name.removeprefix("autofix/"): content
+        for name, content in _read_zip(wheel).items()
+        if name.startswith("autofix/") and not name.endswith("/")
+    }
+    observed = {}
+    for path in package.rglob("*"):
+        if "__pycache__" in path.parts or path.suffix == ".pyc":
+            continue
+        info = path.lstat()
+        if info.st_uid != os.getuid() or info.st_mode & 0o022 or stat.S_ISLNK(info.st_mode):
+            raise ArtifactError("unsafe_installed_package")
+        if stat.S_ISDIR(info.st_mode):
+            continue
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 16 * 1024**2:
+            raise ArtifactError("unsafe_installed_package")
+        observed[path.relative_to(package).as_posix()] = path.read_bytes()
+    if not contents or observed != contents:
+        raise ArtifactError("installed_package_mismatch")

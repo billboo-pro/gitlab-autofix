@@ -1,7 +1,8 @@
 # GitLab Automation
 
-One-shot automation of eligible GitLab webhook events, producing execution reports
-and publishing code only when a repair or issue implementation is appropriate.
+One-shot automation of eligible GitLab webhook events and approved operator requests,
+producing execution reports and publishing code only when a repair or issue
+implementation is appropriate.
 
 ## Language
 
@@ -22,6 +23,11 @@ _Avoid_: Every issue update
 **Eligible Merge Request**:
 An open MR authored by the Automation Owner within the permitted project scope.
 _Avoid_: Any MR, a pipeline triggered by the owner
+
+**Owned Merge Request**:
+A Merge Request authored by the Automation Owner. Ownership alone does not establish
+eligibility for an Automation Job.
+_Avoid_: Dashboard Operator's MR, a pipeline triggered by the owner
 
 **CI Reviewer**:
 A designated CI principal that publishes code-review findings on an Eligible Merge
@@ -49,6 +55,11 @@ A pipeline event with status `success`, `failed` or `canceled`, subject to check
 that individual jobs are no longer running.
 _Avoid_: Proof that no jobs are running
 
+**Failed MR Pipeline Event**:
+An MR pipeline event whose observed status is `failed`. It does not establish that
+individual jobs have stopped or that the pipeline covers the MR's current revision.
+_Avoid_: Canceled pipeline, any terminal pipeline
+
 **Pipeline Claim**:
 Exclusive acceptance of a pipeline ID for processing, preventing duplicate event
 deliveries or competing executions from starting another automatic agent.
@@ -68,6 +79,12 @@ _Avoid_: Supervised Run, unrestricted automation
 A state blocking new automation admission and the launch of queued work while
 preserving existing work and history. It does not undo effects already admitted or constitute Job Cancellation.
 _Avoid_: Dry run, canceled queue, dashboard-only proof
+
+**Pipeline Automation Switch**:
+A Runtime-scoped control arming future eligible MR pipeline work. Switching Off
+requests cancellation of unfinished MR-autofix work while monitoring remains available;
+switching On neither performs Operational Activation nor resumes old Automation Jobs.
+_Avoid_: Automation Hold, resume agent, restart queue
 
 **Standing Automation Policy**:
 Reusable approved scope and verification/publication conditions governing General
@@ -189,6 +206,12 @@ A deliberate request from a Dashboard Operator to change automation state or
 acknowledge work requiring attention. Re-deliveries of the same request represent
 one Operator Action, not permission for additional effects.
 _Avoid_: Agent Run, webhook event
+
+**Manual Autofix Start**:
+An Operator Action requesting a fresh Automation Job for a selected Eligible Merge
+Request. It neither continues an ended Agent Run nor resets the attempt budget or
+releases Automation Hold.
+_Avoid_: Resume agent, automatic retry, Operational Activation
 
 **Job Cancellation**:
 A request to stop queued or unfinished work in an Automation Job. It does not undo

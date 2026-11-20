@@ -26,11 +26,21 @@ class Intake:
         self.identity = identity
 
     def accept(self, payload: dict, delivery_id: str = "", *, receipt_id=None) -> tuple[bool, str]:
+        switch = self.store.automation.pipeline_snapshot()
+        pipeline_epoch = switch["epoch"] if switch["supported"] else None
         if not self.store.automation.enabled():
             self.store.finish_receipt(
                 receipt_id, "ignored", "automation_held", "Automation Hold refuses new work"
             )
             return False, "automation held"
+        if not self.store.automation.work_enabled():
+            self.store.finish_receipt(
+                receipt_id,
+                "ignored",
+                "pipeline_automation_off",
+                "Pipeline automation is Off; no work was admitted",
+            )
+            return False, "pipeline automation off"
 
         def ignored(reason, code, project_id=None):
             self.store.finish_receipt(receipt_id, "ignored", code, reason, project_id=project_id)
@@ -55,7 +65,9 @@ class Intake:
             }
             return ignored(decision.reason, codes.get(decision.reason, "event_ignored"), project_id)
         if decision.ready is None:
-            queued = self.store.enqueue_pipeline(decision.event, receipt_id=receipt_id)
+            queued = self.store.enqueue_pipeline(
+                decision.event, receipt_id=receipt_id, expected_pipeline_epoch=pipeline_epoch
+            )
             return (
                 queued,
                 "automation held"

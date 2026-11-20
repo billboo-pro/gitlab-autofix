@@ -6,14 +6,16 @@ import uuid
 from dataclasses import dataclass
 
 from autofix.agent_runs import AgentRuns
-from autofix.automation import AutomationError, configuration_digest, qualify_release
+from autofix.automation import AutomationError, configuration_digest
 from autofix.config import Settings
 from autofix.controls import OperatorControls, local_actor
 from autofix.gitlab import GitLab
 from autofix.intake import Intake
 from autofix.models import Event, Identity
+from autofix.owned_merge_requests import OwnedMergeRequests
 from autofix.processes import available_memory_mb
 from autofix.release import release_identity
+from autofix.release_qualification import MRReleaseQualification
 from autofix.store import Store
 from autofix.worker import Worker
 
@@ -45,10 +47,21 @@ class Runtime:
         self.settings = settings
         self.offline = offline
         self.offline_user_id = offline_user_id
-        self.release_id = release_id
-        self.policy_digest = policy_digest
+        bound_qualification = getattr(qualifier, "__self__", None)
+        self._release_qualification = (
+            MRReleaseQualification(settings)
+            if qualifier is None
+            else bound_qualification
+            if isinstance(bound_qualification, MRReleaseQualification)
+            else None
+        )
+        identities = self._release_qualification.identities() if self._release_qualification else {}
+        self.release_id = release_id if release_id is not None else identities.get("release_id")
+        self.policy_digest = (
+            policy_digest if policy_digest is not None else identities.get("policy_digest")
+        )
         self.config_digest = configuration_digest(settings)
-        self._qualifier = qualifier or qualify_release
+        self._qualifier = qualifier or self._release_qualification.qualify
         self.release_kind = release_identity()["kind"]
         if self.release_kind == "held-fallback":
             self._qualifier = self._refuse_held_fallback
@@ -77,6 +90,13 @@ class Runtime:
         self._owner_request_lock = threading.Lock()
         self._shutdown_lock = threading.RLock()
         self._shutdown_held = False
+        self.owned_merge_requests = OwnedMergeRequests(settings, self.inventory_context)
+
+    def inventory_context(self):
+        """Only already admitted execution adapters may supply read-only MR metadata."""
+        if not self.automation.enabled() or self.api is None or self.identity is None:
+            return None
+        return self.api, self.identity, self.automation.runtime_id
 
     def start(self) -> None:
         if self._lockfile is not None or self.stop_event.is_set():
@@ -199,7 +219,7 @@ class Runtime:
         last_warning = 0.0
         while not self._queue_exit.is_set():
             try:
-                if not self.automation.enabled():
+                if not self.automation.work_enabled():
                     self._queue_exit.wait(0.1)
                     continue
                 with self._claim_lock:
@@ -245,8 +265,8 @@ class Runtime:
     def process_owner_requests(self):
         """Only explicit requests for this process can reach qualification.
 
-        General policy/paired-release/readiness qualification is not implemented
-        by G1. Production must refuse instead of constructing execution adapters.
+        Default production qualification binds packaged artifacts, narrow policies
+        and protected owner evidence. Missing preparation refuses before adapters.
         """
         with self._owner_request_lock:
             for request in self.automation.pending_enable_requests():
@@ -273,6 +293,8 @@ class Runtime:
                             "identity_mismatch",
                             "Observed application identity does not match approved ownership",
                         )
+                    if self._release_qualification is not None:
+                        self._release_qualification.assert_current(request, grant)
                     self.automation.commit_enable(request, grant, effect_id)
                 except Exception as exc:
                     if adapters is not None:
@@ -344,7 +366,7 @@ class Runtime:
             )
             slots = (
                 max(0, self.settings.max_agents - len(self._reservations))
-                if self.worker and self.automation.enabled()
+                if self.worker and self.automation.work_enabled()
                 else 0
             )
         return {

@@ -4,6 +4,25 @@
 before coding. Narrow fixes and conditional local rc.3 release/requalification approved.
 Production activation/maintenance and additional resource lanes remain held.**
 
+**Initial-release scope narrowed — 2026-11-20:** auto-issue delivery is postponed.
+The owner-selected minimum is failed-MR-pipeline repair, running-work monitoring,
+an owned-MR list and per-MR Run / Retry plus job cancellation, using the proposed
+`litellm/tencent-kimi-k3.1-pro` worker model (not yet validated). See
+[the MR-only feature plan](live-readiness-g6-5-mr-only-plan.md). The broader cases
+below remain historical/future scope, not prerequisites to silently enable issue
+work or evidence that MR-only readiness/activation already passed.
+
+**Latest availability/recovery checkpoint — 2026-11-20:** the protected G6.5
+state/evidence and rc.3 packages referenced below were lost. Both rc.3 source tags
+survive unchanged. Separately approved read-only recovery/reconciliation now records
+the issue and both fixture MRs closed, retained source heads, **24 successful issue-new
+CI jobs**, and a seed pipeline with 17 successful/one failed/six skipped jobs. The seed
+failure's cause and original head authorization remain unverified. No coding eligibility
+or missing local worker/oracle/policy/artifact evidence is recreated; see
+[the recovery ledger](live-readiness-g6-5-recovery-evidence.md). The checkpoints below
+are historical, not replacement proof or permission to reopen/recreate work. Next is
+separately approved artifact/oracle/attempt recovery and a fresh qualification scope.
+
 The [confirmed execution plan](live-readiness-execution-plan.md) remains governing.
 G6.4 established dedicated-app read capability, not eligible target authority.
 Its closed/non-owned MR is not reused as a coding target. Operational state,
@@ -248,8 +267,9 @@ package upgrades, new infrastructure or required-resource waiver follows.
 - Conditional coordinated local **1.0.0-rc.3** branches/commits/annotated tags and
   offline primary/held-fallback builds are approved, using the unchanged private origin.
   Frontend changes are release metadata only: no UI, contract or polling change.
-  At this source checkpoint those commits/tags/builds are still pending; the new owned
-  release directory is `/tmp/opencode/live-readiness-g6-5-rc3-4ew1hex6/`.
+  Those local commits/tags/builds and artifact-bound held/fallback checks are now complete;
+  see [the rc.3 ledger](live-readiness-g6-5-rc3-evidence.md). The new owned release
+  directory is `/tmp/opencode/live-readiness-g6-5-rc3-4ew1hex6/`.
 - Existing fixture jobs/claims/history/oracles/effects are retained. Live qualification
   must import a **new immutable rc.3 extraction**, never edited source or the G6.3 rc.2
   package. Fresh authority and reviewed new admissions remain mandatory, within the
@@ -257,6 +277,21 @@ package upgrades, new infrastructure or required-resource waiver follows.
 - The bounded seed-CI waiter timed out. A subsequent single diagnostic observed a
   failed pipeline covering the current seed head, but did not prove every individual
   job had settled. That prerequisite still needs a fresh bounded observation.
+
+### Fresh rc.3 checkpoint
+
+The owner separately approved three metadata GETs after the old 40-read CI budget
+was exhausted. Identity and both mutable CI heads still match; the old ledger is
+unchanged. Fresh actual rc.3 MCP issue/base authority passed. The one reviewed
+rc.3 issue-new admission produced job #3 with a real fixed 10-case pass and verified
+non-force worker delivery/MR creation. Jobs #1/#2 remain byte-for-byte unchanged;
+the disposable Runtime is held after normal stop. The bounded current-head CI waiter
+timed out; one subsequent snapshot found 17 successful, six created and one running
+job, no failures, with the delivered head still matching. Further bounded observation
+needs the recorded decision; no retry/cancel/play/runner change or additional coding.
+This is not a CI pass inferred from local checks. One coding application-agent launch consumed
+22 steps; OpenCode's estimate is USD 0.19510272 (conservative full-cache quote
+USD 0.6772224), not an invoice or cap. The other approved cases/resource gaps remain.
 
 Evidence: `evidence/rc3-mcp-fix-release-permission.json`,
 `rc3-g2-final-source-cases/case-ledger.json`, `rc3-g5-final-source-cases/case-ledger.json`,

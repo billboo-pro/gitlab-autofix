@@ -54,6 +54,15 @@
         "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/automation/pipeline-switch": {
+      "post": {
+        "operationId": "set_pipeline_switch", "tags": ["Controls"], "summary": "Arm or stop failed-pipeline automation without global activation",
+        "description": "On requires an owner-activated qualified Runtime and accepts future work only. Off cancels current queued/running MR-autofix work while read-only monitoring continues. No old jobs or agents resume. In-flight publication can finish or require reconciliation. Epoch and Runtime identity fence stale requests; matching retries return historical effects. The webhook address stays available and acknowledges ignored deliveries while Off.",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/PipelineSwitchInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "202": {"$ref": "#/components/responses/ControlAccepted"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/health": {
       "get": {
         "operationId": "get_health", "tags": ["Monitoring"], "summary": "Current local runtime health and capacity",
@@ -66,6 +75,15 @@
         "operationId": "list_projects", "tags": ["Monitoring"], "summary": "Safe configured-project choices",
         "description": "Only configured identifiers, paths and derived web links. No raw settings, tokens, clone credentials, profiles or fixture configuration. This is not a GitLab project catalogue.",
         "responses": {"200": {"description": "Configured projects", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ProjectList"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/projects/{project_id}/merge-requests": {
+      "parameters": [{"$ref": "#/components/parameters/ProjectId"}],
+      "get": {
+        "operationId": "list_owned_merge_requests", "tags": ["Monitoring"], "summary": "Owned open MR snapshots with current Autofix associations",
+        "description": "Shared bounded metadata cache for the configured Automation Owner. Only enabled execution adapters may refresh GitLab metadata; held requests return stale cached or unavailable data without outbound reads. Browser polling does not multiply upstream requests. MR membership, CI state and can_run are observations, not execution authority; controls recheck scope and targets. No GitLab credentials or raw response objects are exposed.",
+        "parameters": [{"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1}}],
+        "responses": {"200": {"description": "Owned MR snapshot", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnedMergeRequestPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
     "/jobs": {
@@ -241,7 +259,7 @@
       "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
       "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
       "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
-      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "hold", "unknown"]},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "hold", "pipeline_switch", "unknown"]},
       "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
       "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes. Operational access uses authentication_required (401) for revoked/disabled/wrong-audience sessions. Principal-owned control conflicts use idempotency_actor_conflict or idempotency_owner_unavailable (409); untrusted private ingress uses ingress_not_allowed (403). These are not an exhaustive enum."},
       "Resource": {
@@ -251,6 +269,10 @@
       "HoldInput": {
         "type": "object", "additionalProperties": false, "required": ["runtime_id"],
         "properties": {"runtime_id": {"$ref": "#/components/schemas/OpaqueId"}}
+      },
+      "PipelineSwitchInput": {
+        "type": "object", "additionalProperties": false, "required": ["runtime_id", "epoch", "enabled"],
+        "properties": {"runtime_id": {"$ref": "#/components/schemas/OpaqueId"}, "epoch": {"type": "integer", "minimum": 0}, "enabled": {"type": "boolean"}}
       },
       "StartInput": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
@@ -279,6 +301,28 @@
       "ProjectList": {
         "type": "object", "additionalProperties": false, "required": ["items", "observed_at"],
         "properties": {"items": {"type": "array", "items": {"$ref": "#/components/schemas/Project"}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "OwnedMergeRequest": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "mr_iid", "title", "source_branch", "target_branch", "source_sha", "pipeline_id", "pipeline_sha", "pipeline_status", "pipeline_current", "updated_at", "web_url", "job", "can_run", "run_block_reason"],
+        "properties": {
+          "project_id": {"$ref": "#/components/schemas/IntegerId"}, "mr_iid": {"$ref": "#/components/schemas/IntegerId"},
+          "title": {"type": "string", "maxLength": 512}, "source_branch": {"type": ["string", "null"], "maxLength": 255}, "target_branch": {"type": ["string", "null"], "maxLength": 255},
+          "source_sha": {"$ref": "#/components/schemas/NullableRevision"}, "pipeline_sha": {"$ref": "#/components/schemas/NullableRevision"}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"},
+          "pipeline_status": {"type": ["string", "null"], "maxLength": 64}, "pipeline_current": {"type": ["boolean", "null"]},
+          "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "web_url": {"type": "string", "format": "uri", "maxLength": 4096},
+          "job": {"anyOf": [{"$ref": "#/components/schemas/JobSummary"}, {"type": "null"}]}, "can_run": {"type": "boolean"}, "run_block_reason": {"$ref": "#/components/schemas/NullableText"}
+        }
+      },
+      "OwnedMergeRequestPage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["items", "page", "page_size", "next_page", "owner_id", "availability", "stale", "reason", "gitlab_observed_at", "observed_at"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/OwnedMergeRequest"}},
+          "page": {"type": "integer", "minimum": 1, "maximum": 100}, "page_size": {"const": 10}, "next_page": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 100}, {"type": "null"}]},
+          "owner_id": {"$ref": "#/components/schemas/NullableId"}, "availability": {"type": "string", "enum": ["available", "cached", "unavailable"]},
+          "stale": {"type": "boolean"}, "reason": {"$ref": "#/components/schemas/NullableText"}, "gitlab_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}
+        }
       },
       "ObservedContext": {
         "type": "object", "additionalProperties": false, "required": ["observed_at", "project_path", "title", "web_url"],
@@ -367,8 +411,13 @@
         }]
       },
       "Health": {
-        "type": "object", "additionalProperties": false, "required": ["automation", "status", "receiver_alive", "worker_threads_alive", "worker_threads_expected", "housekeeping_heartbeat_at", "queued_jobs", "running_jobs", "oldest_queued_at", "available_slots", "available_memory_mb", "capacity_observed_at", "limitations", "observed_at"],
-        "properties": {"automation": {"$ref": "#/components/schemas/AutomationSnapshot"}, "status": {"type": "string", "enum": ["healthy", "degraded", "stopping", "unknown"]}, "receiver_alive": {"type": ["boolean", "null"]}, "worker_threads_alive": {"type": "integer", "minimum": 0}, "worker_threads_expected": {"type": "integer", "minimum": 0}, "housekeeping_heartbeat_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "queued_jobs": {"type": "integer", "minimum": 0}, "running_jobs": {"type": "integer", "minimum": 0}, "oldest_queued_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "available_slots": {"type": ["integer", "null"], "minimum": 0}, "available_memory_mb": {"type": ["integer", "null"], "minimum": 0, "description": "Current admission-capacity estimate, not a resource history or agent memory-peak measurement"}, "capacity_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+        "type": "object", "additionalProperties": false, "required": ["automation", "pipeline_automation", "status", "receiver_alive", "worker_threads_alive", "worker_threads_expected", "housekeeping_heartbeat_at", "queued_jobs", "running_jobs", "oldest_queued_at", "available_slots", "available_memory_mb", "capacity_observed_at", "limitations", "observed_at"],
+        "properties": {"automation": {"$ref": "#/components/schemas/AutomationSnapshot"}, "pipeline_automation": {"$ref": "#/components/schemas/PipelineAutomationSnapshot"}, "status": {"type": "string", "enum": ["healthy", "degraded", "stopping", "unknown"]}, "receiver_alive": {"type": ["boolean", "null"]}, "worker_threads_alive": {"type": "integer", "minimum": 0}, "worker_threads_expected": {"type": "integer", "minimum": 0}, "housekeeping_heartbeat_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "queued_jobs": {"type": "integer", "minimum": 0}, "running_jobs": {"type": "integer", "minimum": 0}, "oldest_queued_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "available_slots": {"type": ["integer", "null"], "minimum": 0}, "available_memory_mb": {"type": ["integer", "null"], "minimum": 0, "description": "Current admission-capacity estimate, not a resource history or agent memory-peak measurement"}, "capacity_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "limitations": {"type": "array", "maxItems": 100, "items": {"type": "string", "maxLength": 8192}}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
+      },
+      "PipelineAutomationSnapshot": {
+        "type": "object", "additionalProperties": false,
+        "required": ["supported", "runtime_id", "epoch", "enabled", "state", "pending_cancellations", "can_turn_on", "can_turn_off", "observed_at"],
+        "properties": {"supported": {"type": "boolean"}, "runtime_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}, "epoch": {"type": "integer", "minimum": 0}, "enabled": {"type": "boolean"}, "state": {"enum": ["on", "off", "stopping", "unknown"]}, "pending_cancellations": {"type": "integer", "minimum": 0}, "can_turn_on": {"type": "boolean"}, "can_turn_off": {"type": "boolean"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}}
       },
       "AutomationSnapshot": {
         "type": "object", "additionalProperties": false,
@@ -423,7 +472,7 @@
       "ActionResult": {
         "type": "object", "additionalProperties": false, "required": ["effect", "job_id", "attempts_before", "attempts_after", "acknowledged_at", "reason_code", "message", "applied_at"],
         "description": "Historical control effect/refusal, not current job state. Cancellation requested is not cancellation completed. A replayed reset reports its original before/after values, not another reset.",
-        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "pipeline_armed", "pipeline_disabled", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
       },
       "ControlReceipt": {
         "type": "object", "additionalProperties": false, "required": ["action_id", "state", "job_id", "replayed", "result", "observed_at"],

@@ -11,7 +11,7 @@ from autofix.models import AgentResult, Identity, Job, Project
 from autofix.publication_guard import assert_publication_hook, publication_hook
 from autofix.repair_checks import CheckedCandidate, RepairError
 from autofix.rules import issue_ready
-from autofix.targets import ExecutionTarget, eligible_mr
+from autofix.targets import ExecutionTarget, TargetResolver, eligible_mr
 from autofix.workspaces import WorkspaceError, git, safe_environment
 
 
@@ -88,6 +88,16 @@ class PublicationVerifier:
                 raise RepairError("Worker publication requires an authorized prepared candidate")
             if target.branch == project.default_branch or target.branch == target.target_branch:
                 raise RepairError("Worker publication cannot deliver to a default/target branch")
+            if self.automation.requires_failed_jobs():
+                current = TargetResolver(self.api, self.owner).resolve(job, project).target
+                if current != target or current.pipeline_status != "failed":
+                    raise RepairError("Failed pipeline authority changed before publication")
+                self.automation.require_failed_jobs(
+                    job,
+                    current,
+                    getattr(checked, "authorization", None),
+                    self.api.failed_jobs(project.id, job.event.pipeline_id),
+                )
             checked.assert_current(job, target, workspace, base)
             if stop.is_set():
                 raise RepairError("Canceled before worker-controlled publication")

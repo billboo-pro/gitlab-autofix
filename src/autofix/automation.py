@@ -73,6 +73,9 @@ def configuration_digest(settings):
         "monitoring_origins": settings.monitoring_origins,
         "private_origin": settings.monitoring_private_origin,
         "audit_retention_days": settings.audit_retention_days,
+        "release_manifest_file": str(settings.release_manifest_file)
+        if settings.release_manifest_file
+        else None,
     }
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
@@ -104,6 +107,9 @@ class ActivationGrant:
     target_classes: tuple[str, ...]
     worker_controlled: bool = False
     coverage: tuple[dict, ...] = ()
+    pipeline_statuses: tuple[str, ...] = ()
+    failure_jobs: tuple[dict, ...] = ()
+    pipeline_switch: bool = False
 
     def validate(self, request):
         if (
@@ -136,6 +142,20 @@ class ActivationGrant:
                     "invalid_authorization",
                     "Qualification has missing or unsupported flow coverage",
                 )
+        if self.pipeline_statuses and (
+            self.pipeline_statuses != ("failed",)
+            or set(self.events) != {"mr_fix"}
+            or set(self.target_classes) != {"pipeline_repair"}
+        ):
+            raise AutomationError(
+                "invalid_authorization", "Failed-only grants require MR repair scope only"
+            )
+        if type(self.pipeline_switch) is not bool or (
+            self.pipeline_switch and self.pipeline_statuses != ("failed",)
+        ):
+            raise AutomationError(
+                "invalid_authorization", "Pipeline switch requires failed-only scope"
+            )
         if self.coverage:
             fields = {
                 "project_id",
@@ -189,6 +209,43 @@ class ActivationGrant:
                     raise AutomationError(
                         "invalid_authorization", "Project/rule coverage exceeds declared flow scope"
                     )
+        if self.failure_jobs:
+            if self.pipeline_statuses != ("failed",) or len(self.failure_jobs) != len(
+                self.coverage
+            ):
+                raise AutomationError(
+                    "invalid_authorization", "Failed-job coverage must match MR-only rules"
+                )
+            for descriptor in self.failure_jobs:
+                if not isinstance(descriptor, dict) or set(descriptor) != {
+                    "project_id",
+                    "policy_id",
+                    "rule_id",
+                    "jobs",
+                }:
+                    raise AutomationError("invalid_authorization", "Invalid failed-job coverage")
+                matches = [
+                    entry
+                    for entry in self.coverage
+                    if entry["project_id"] == descriptor["project_id"]
+                    and entry["policy_id"] == descriptor["policy_id"]
+                    and entry["id"] == descriptor["rule_id"]
+                ]
+                names = descriptor["jobs"]
+                if (
+                    len(matches) != 1
+                    or not isinstance(names, list)
+                    or not 1 <= len(names) <= 32
+                    or any(
+                        not isinstance(name, str)
+                        or not name
+                        or len(name) > 255
+                        or any(ord(char) < 32 for char in name)
+                        for name in names
+                    )
+                    or len(names) != len(set(names))
+                ):
+                    raise AutomationError("invalid_authorization", "Invalid failed-job coverage")
 
 
 class EffectAdmission:
@@ -261,10 +318,15 @@ class Automation:
         )
 
     def admits(self, connection, event, *, source="manual"):
-        if not self.enabled(connection):
+        if not self.work_enabled(connection):
             return False
         state = self._state(connection)
         scope = json.loads(state["scope"] or "{}")
+        if (
+            scope.get("pipeline_statuses")
+            and event.pipeline_status not in scope["pipeline_statuses"]
+        ):
+            return False
         if scope.get("coverage"):
             return any(
                 entry["project_id"] == event.project_id
@@ -278,6 +340,131 @@ class Automation:
             and source in scope.get("intake_sources", [])
         )
 
+    def work_enabled(self, connection=None):
+        if connection is None:
+            with self.store.snapshot() as current:
+                return self.work_enabled(current)
+        if not self.enabled(connection):
+            return False
+        scope = json.loads(self._state(connection)["scope"] or "{}")
+        return not scope.get("pipeline_switch") or scope.get("pipeline_enabled") is True
+
+    def pipeline_snapshot(self, connection=None):
+        if connection is None:
+            with self.store.snapshot() as current:
+                return self.pipeline_snapshot(current)
+        state = self._state(connection)
+        scope = json.loads(state["scope"] or "{}")
+        supported = scope.get("pipeline_switch") is True
+        pending = connection.execute(
+            "SELECT COUNT(*) FROM (SELECT j.id FROM jobs j JOIN automation_jobs a ON a.job_id=j.id "
+            "WHERE a.runtime_id=? AND j.kind='mr_fix' AND j.status='running' "
+            "AND j.cancel_requested=1 "
+            "UNION SELECT job_id AS id FROM automation_effects WHERE runtime_id=? "
+            "AND kind='pipeline_stop' AND state IN ('admitted','unknown'))",
+            (state["runtime_id"], state["runtime_id"]),
+        ).fetchone()[0]
+        enabled = supported and self.enabled(connection) and scope.get("pipeline_enabled") is True
+        return {
+            "supported": supported,
+            "runtime_id": state["runtime_id"],
+            "epoch": scope.get("pipeline_epoch", 0),
+            "enabled": enabled,
+            "state": "stopping"
+            if pending and scope.get("pipeline_enabled") is not True
+            else "on"
+            if enabled
+            else "off",
+            "pending_cancellations": pending,
+            "can_turn_on": supported
+            and self.enabled(connection)
+            and not enabled
+            and not pending
+            and not self.snapshot(connection)["reconciliation_required"],
+            "can_turn_off": supported
+            and self._owner_present()
+            and (enabled or pending > 0 or scope.get("pipeline_enabled") is True),
+            "observed_at": timestamp(now=True),
+        }
+
+    def switch_pipeline(self, runtime_id, epoch, enabled, *, connection):
+        state = self._require_owner(connection)
+        if state["runtime_id"] != runtime_id or not self._owner_present():
+            raise AutomationError("runtime_changed", "Select the current owned Runtime")
+        scope = json.loads(state["scope"] or "{}")
+        if scope.get("pipeline_switch") is not True:
+            raise AutomationError(
+                "pipeline_switch_unavailable", "This Runtime has no qualified pipeline switch"
+            )
+        if epoch != scope.get("pipeline_epoch", 0):
+            raise AutomationError(
+                "pipeline_state_changed", "Refresh the pipeline switch before changing it"
+            )
+        snapshot = self.pipeline_snapshot(connection)
+        if enabled and not self.enabled(connection):
+            raise AutomationError(
+                "automation_held", "The local owner must activate this qualified Runtime first"
+            )
+        if enabled and snapshot["pending_cancellations"]:
+            raise AutomationError(
+                "pipeline_stopping", "MR work is still stopping; no queue or agent may resume"
+            )
+        if enabled and self.snapshot(connection)["reconciliation_required"]:
+            raise AutomationError(
+                "reconciliation_required",
+                "Uncertain work must be reconciled before arming pipelines",
+            )
+        changed = scope.get("pipeline_enabled") is not enabled
+        if changed:
+            scope["pipeline_enabled"] = enabled
+            scope["pipeline_epoch"] = scope.get("pipeline_epoch", 0) + 1
+            connection.execute(
+                "UPDATE automation_state SET scope=?,observed=? WHERE singleton=1",
+                (json.dumps(scope), time.time()),
+            )
+        exports, markers = [], []
+        if not enabled:
+            rows = connection.execute(
+                "SELECT j.* FROM jobs j JOIN automation_jobs a ON a.job_id=j.id "
+                "WHERE a.runtime_id=? AND j.kind='mr_fix' AND j.status IN ('queued','running')",
+                (runtime_id,),
+            ).fetchall()
+            for row in rows:
+                job = Job(row["id"], row["dedupe_key"], Event(**json.loads(row["event"])))
+                connection.execute("UPDATE jobs SET cancel_requested=1 WHERE id=?", (job.id,))
+                if row["status"] == "queued":
+                    report = self.store.finish_in_transaction(
+                        connection,
+                        job,
+                        "canceled",
+                        {
+                            "reason": "Pipeline automation turned Off; no automatic resumption",
+                            "requires_human_review": False,
+                        },
+                    )
+                    if report is not None:
+                        exports.append((job.id, report))
+                elif row["run_marker"] and re.fullmatch(r"autofix-[a-f0-9]{32}", row["run_marker"]):
+                    stopping = connection.execute(
+                        "SELECT id FROM automation_effects WHERE runtime_id=? "
+                        "AND job_id=? AND kind='pipeline_stop' AND state='admitted'",
+                        (runtime_id, job.id),
+                    ).fetchone()
+                    if stopping is None:
+                        effect_id = str(uuid.uuid4())
+                        connection.execute(
+                            "INSERT INTO automation_effects(id,runtime_id,job_id,kind,created) "
+                            "VALUES (?,?,?,'pipeline_stop',?)",
+                            (effect_id, runtime_id, job.id, time.time()),
+                        )
+                        markers.append((job, row["run_marker"], effect_id))
+        return {
+            "snapshot": self.pipeline_snapshot(connection),
+            "exports": exports,
+            "markers": markers,
+            "changed": changed,
+        }
+
     def bind_job(self, connection, job_id, *, source="manual", replace=False):
         state = self._state(connection)
         connection.execute(
@@ -287,7 +474,7 @@ class Automation:
             (
                 job_id,
                 state["runtime_id"],
-                state["authorization_id"],
+                self._execution_binding(state),
                 state["release_id"],
                 state["config_digest"],
                 state["policy_digest"],
@@ -295,10 +482,98 @@ class Automation:
             ),
         )
 
+    def covers_target(self, event, target, *, source="manual"):
+        """Read-only affordance; execution/publication still require their own fresh grants."""
+        from fnmatch import fnmatchcase
+
+        with self.store.snapshot() as connection:
+            if not self.admits(connection, event, source=source):
+                return False
+            scope = json.loads(self._state(connection)["scope"])
+        if target.project_id != event.project_id or target.kind not in scope["target_classes"]:
+            return False
+        if not scope.get("coverage"):
+            return True
+        matches = [
+            entry
+            for entry in scope["coverage"]
+            if entry["project_id"] == event.project_id
+            and source in entry["intake_sources"]
+            and event.kind in entry["event_classes"]
+            and target.kind in entry["target_classes"]
+            and any(fnmatchcase(target.branch, pattern) for pattern in entry["source_branches"])
+            and any(
+                fnmatchcase(target.target_branch, pattern) for pattern in entry["target_branches"]
+            )
+        ]
+        return len(matches) == 1
+
     def claim_identity(self, connection):
-        if self.runtime_id is None or not self.enabled(connection):
+        if self.runtime_id is None or not self.work_enabled(connection):
             return None
-        return self._state(connection)
+        state = dict(self._state(connection))
+        state["authorization_id"] = self._execution_binding(state)
+        return state
+
+    @staticmethod
+    def _execution_binding(state):
+        scope = json.loads(state["scope"] or "{}")
+        if scope.get("pipeline_switch"):
+            return f"{state['authorization_id']}:{scope.get('pipeline_epoch', 0)}"
+        return state["authorization_id"]
+
+    def requires_failed_jobs(self):
+        with self.store.snapshot() as connection:
+            return self.enabled(connection) and bool(
+                json.loads(self._state(connection)["scope"]).get("pipeline_statuses")
+            )
+
+    def require_failed_jobs(self, job, target, authorization, observations):
+        """Missing/unknown CI failure classes never turn into unchecked agent launches."""
+        with self.store.snapshot() as connection:
+            self.require_execution(job, target, authorization=authorization, connection=connection)
+            scope = json.loads(self._state(connection)["scope"])
+        if not scope.get("pipeline_statuses"):
+            return
+        mappings = [
+            entry
+            for entry in scope.get("failure_jobs", [])
+            if (entry["project_id"], entry["policy_id"], entry["rule_id"])
+            == (target.project_id, authorization.policy_id, authorization.rule_id)
+        ]
+        if len(mappings) != 1 or not isinstance(observations, dict):
+            raise AutomationError("unsupported_pipeline_failure", "CI failure coverage is missing")
+        rows, bridges = observations.get("jobs"), observations.get("bridges")
+        if (
+            not isinstance(rows, list)
+            or len(rows) > 100
+            or not isinstance(bridges, list)
+            or bridges
+        ):
+            raise AutomationError(
+                "unsupported_pipeline_failure", "Unsupported or incomplete CI failure metadata"
+            )
+        failures = []
+        for row in rows:
+            if not isinstance(row, dict) or row.get("status") != "failed":
+                raise AutomationError("unsupported_pipeline_failure", "Unknown CI failure metadata")
+            pipeline = row.get("pipeline") or {}
+            if (
+                not isinstance(pipeline, dict)
+                or pipeline.get("id") != job.event.pipeline_id
+                or (job.event.sha and pipeline.get("sha") != job.event.sha)
+                or pipeline.get("project_id", target.project_id) != target.project_id
+            ):
+                raise AutomationError(
+                    "unsupported_pipeline_failure", "CI failure revision mismatch"
+                )
+            if row.get("allow_failure") is not True:
+                failures.append(row.get("name"))
+        if not failures or any(name not in mappings[0]["jobs"] for name in failures):
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job is outside qualified code repair coverage",
+            )
 
     def record_intent(self, connection, kind, identifier):
         state = self._state(connection)
@@ -313,14 +588,14 @@ class Automation:
                 return self.require_execution(
                     job, target, connection=current, authorization=authorization
                 )
-        if not self.enabled(connection):
+        if not self.work_enabled(connection):
             raise AutomationError(
                 "automation_held", "Automation Hold refuses a new execution effect"
             )
         state = self._state(connection)
         row = connection.execute(
             "SELECT j.*,a.runtime_id AS admitted_runtime,a.release_id,a.config_digest,"
-            "a.policy_digest,a.intake_source "
+            "a.policy_digest,a.intake_source,a.authorization_id AS admitted_authorization "
             "FROM jobs j JOIN automation_jobs a ON a.job_id=j.id WHERE j.id=?",
             (job.id,),
         ).fetchone()
@@ -329,6 +604,7 @@ class Automation:
             or row["dedupe_key"] != job.key
             or row["status"] != "running"
             or row["cancel_requested"]
+            or row["admitted_authorization"] != self._execution_binding(state)
             or any(
                 row[column] != state[key]
                 for column, key in (
@@ -344,6 +620,14 @@ class Automation:
                 "execution_not_admitted", "This job has no current execution authority"
             )
         scope = json.loads(state["scope"])
+        if (
+            scope.get("pipeline_statuses")
+            and target is not None
+            and (target.kind != "pipeline_repair" or target.pipeline_status != "failed")
+        ):
+            raise AutomationError(
+                "pipeline_not_failed", "Qualified MR-only execution requires a failed pipeline"
+            )
         if row["intake_source"] not in scope["intake_sources"] or not self.admits(
             connection, job.event, source=row["intake_source"]
         ):
@@ -894,7 +1178,7 @@ class Automation:
 
     def commit_enable(self, request, grant, effect_id):
         with self.store.transaction() as connection:
-            self._check_enable(connection, request)
+            state = self._check_enable(connection, request)
             effect = connection.execute(
                 "SELECT * FROM automation_effects WHERE id=? AND kind='activation' "
                 "AND runtime_id=? AND state='admitted'",
@@ -904,10 +1188,15 @@ class Automation:
                 raise AutomationError(
                     "invalid_authorization", "Activation preparation is not admitted"
                 )
+            scope = asdict(grant)
+            if grant.pipeline_switch:
+                previous = json.loads(state["scope"] or "{}")
+                epoch = previous.get("pipeline_epoch", 0) + 1 if previous else 0
+                scope.update(pipeline_enabled=False, pipeline_epoch=epoch)
             connection.execute(
                 "UPDATE automation_state SET enabled=1,authorization_id=?,scope=?,"
                 "reason_code='owner_enabled',observed=? WHERE singleton=1",
-                (request["id"], json.dumps(asdict(grant)), time.time()),
+                (request["id"], json.dumps(scope), time.time()),
             )
             connection.execute(
                 "UPDATE automation_owner_requests SET state='applied',completed=? WHERE id=?",

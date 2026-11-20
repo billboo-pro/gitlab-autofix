@@ -1,4 +1,6 @@
+import json
 import threading
+import time
 from fnmatch import fnmatchcase
 from urllib.parse import quote, urlsplit
 
@@ -78,6 +80,99 @@ class GitLab:
     def mr(self, project_id: int, iid: int) -> dict:
         return self.get(f"projects/{project_id}/merge_requests/{iid}")
 
+    def owned_merge_requests(self, project_id, owner_id, *, page=1, deadline):
+        """One bounded read-only inventory page, never an execution/CI operation."""
+        if (
+            type(project_id) is not int
+            or project_id < 1
+            or type(owner_id) is not int
+            or owner_id < 1
+            or type(page) is not int
+            or not 1 <= page <= 100
+        ):
+            raise GitLabError("Owned MR inventory requires explicit bounded identifiers")
+        session = requests.Session()
+        session.trust_env = False
+        session.headers.update({"PRIVATE-TOKEN": self.token, "Accept": "application/json"})
+        session.mount("https://", HTTPAdapter(max_retries=0))
+        total = 0
+
+        def metadata(path, **params):
+            nonlocal total
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or total >= 2 * 1024**2:
+                raise GitLabError("Owned MR metadata budget reached")
+            response = None
+            try:
+                response = session.get(
+                    f"{self.url}/api/v4/{path}",
+                    params=params,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(min(3, remaining), min(3, remaining)),
+                    verify=True,
+                )
+                if response.status_code != 200:
+                    raise GitLabError("Owned MR metadata read failed", response.status_code)
+                body = bytearray()
+                while True:
+                    room = min(512 * 1024 - len(body), 2 * 1024**2 - total)
+                    if room <= 0 or time.monotonic() >= deadline:
+                        raise GitLabError("Owned MR metadata budget reached")
+                    chunk = response.raw.read(min(8192, room), decode_content=True)
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                    total += len(chunk)
+                return json.loads(body), response.headers.get("X-Next-Page")
+            except (requests.RequestException, ValueError, UnicodeError, RecursionError, OSError):
+                raise GitLabError("Owned MR metadata is unavailable or invalid") from None
+            finally:
+                if response is not None:
+                    response.close()
+
+        try:
+            rows, next_page = metadata(
+                f"projects/{project_id}/merge_requests",
+                author_id=owner_id,
+                state="opened",
+                scope="all",
+                per_page=10,
+                page=page,
+                order_by="updated_at",
+                sort="desc",
+            )
+            if not isinstance(rows, list) or len(rows) > 10:
+                raise GitLabError("Owned MR inventory returned an invalid page")
+            result = []
+            for row in rows:
+                if (
+                    not isinstance(row, dict)
+                    or row.get("project_id") != project_id
+                    or not isinstance(row.get("author"), dict)
+                    or row["author"].get("id") != owner_id
+                    or row.get("state") != "opened"
+                    or type(row.get("iid")) is not int
+                    or row["iid"] < 1
+                ):
+                    raise GitLabError("Owned MR inventory identity mismatch")
+                if "head_pipeline" not in row:
+                    detail, _ = metadata(f"projects/{project_id}/merge_requests/{row['iid']}")
+                    if not isinstance(detail, dict) or detail.get("iid") != row["iid"]:
+                        raise GitLabError("Owned MR detail identity mismatch")
+                    row = detail
+                result.append(row)
+            continuation = (
+                int(next_page)
+                if next_page and next_page.isdecimal()
+                else (page + 1 if next_page is None and len(rows) == 10 else None)
+            )
+            if continuation is not None and (continuation != page + 1 or continuation > 100):
+                raise GitLabError("Owned MR inventory exceeds its pagination bound")
+            return {"items": result, "next_page": continuation}
+        finally:
+            session.close()
+
     def issue(self, project_id: int, iid: int) -> dict:
         return self.get(f"projects/{project_id}/issues/{iid}")
 
@@ -95,6 +190,20 @@ class GitLab:
         jobs = self.pages(f"projects/{project_id}/pipelines/{pipeline_id}/jobs")
         bridges = self.pages(f"projects/{project_id}/pipelines/{pipeline_id}/bridges")
         return any(job.get("status") == "running" for job in jobs + bridges)
+
+    def failed_jobs(self, project_id, pipeline_id):
+        result = {}
+        for kind in ("jobs", "bridges"):
+            rows = self.get(
+                f"projects/{project_id}/pipelines/{pipeline_id}/{kind}",
+                scope="failed",
+                per_page=100,
+                page=1,
+            )
+            if not isinstance(rows, list) or len(rows) >= 100:
+                raise GitLabError("CI failure metadata exceeds its bounded page")
+            result[kind] = rows
+        return result
 
     def pipeline_covers_head(self, project: Project, pipeline: dict, source_sha: str) -> bool:
         if not source_sha:

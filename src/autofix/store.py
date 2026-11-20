@@ -519,8 +519,28 @@ class Store:
         with self.transaction() as connection:
             return self._enqueue(connection, event, key)
 
-    def enqueue_pipeline(self, event: Event, *, receipt_id: str | None = None) -> bool:
+    def enqueue_pipeline(
+        self,
+        event: Event,
+        *,
+        receipt_id: str | None = None,
+        expected_pipeline_epoch: int | None = None,
+    ) -> bool:
         with self.transaction() as connection:
+            if (
+                expected_pipeline_epoch is not None
+                and self.automation.pipeline_snapshot(connection)["epoch"]
+                != expected_pipeline_epoch
+            ):
+                self._finish_receipt(
+                    connection,
+                    receipt_id,
+                    "ignored",
+                    "pipeline_state_changed",
+                    "Pipeline switch changed before admission; no old delivery was queued",
+                    event=event,
+                )
+                return False
             if not self.automation.admits(connection, event, source="webhook"):
                 self._finish_receipt(
                     connection,
@@ -844,6 +864,7 @@ class Store:
                    WHERE status='queued' AND cancel_requested=0
                    AND admission.runtime_id=? AND admission.release_id=?
                    AND admission.config_digest=? AND admission.policy_digest=?
+                   AND admission.authorization_id=?
                    AND NOT EXISTS (SELECT 1 FROM automation_dispositions d
                                    WHERE d.job_id=j.id AND d.decision='keep_held')
                    AND (? IS NULL OR j.dedupe_key=?)
@@ -856,6 +877,7 @@ class Store:
                     authority["release_id"],
                     authority["config_digest"],
                     authority["policy_digest"],
+                    authority["authorization_id"],
                     key,
                     key,
                 ),

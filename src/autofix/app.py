@@ -47,6 +47,8 @@ def create_app(settings: Settings, intake: Intake, healthy=None) -> Flask:
         # No GitLab requests or agent execution happen inside this request.
         if reason == "automation held":
             return jsonify(status="refused", reason_code="automation_held"), 409
+        if reason == "pipeline automation off":
+            return jsonify(status="ignored", reason_code="pipeline_automation_off"), 200
         log.info("Webhook %s: %s", "queued" if queued else "ignored", reason)
         return jsonify(status="queued" if queued else "ignored"), 200
 

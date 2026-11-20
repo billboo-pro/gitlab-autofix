@@ -19,7 +19,7 @@ from autofix.automation import AutomationError
 from autofix.browser_auth import BrowserAuthentication, BrowserSession
 from autofix.models import Event, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
-from autofix.processes import kill_tagged, stop_scope
+from autofix.processes import kill_tagged, stop_scope, tagged_pids
 from autofix.security_audit import (
     AuditError,
     AuditEvent,
@@ -94,7 +94,7 @@ class OperatorControls:
             principal_kind, principal_id = "local_cli", str(os.getuid())
         resource_kind, resource_id = "control", None
         resource = object_json(row["requested_resource"]) if row else {}
-        if row and row["kind"] == "hold":
+        if row and row["kind"] in {"hold", "pipeline_switch"}:
             resource_kind = "automation"
         elif row and row["job_id"] is not None:
             resource_kind, resource_id = "job", row["job_id"]
@@ -135,6 +135,7 @@ class OperatorControls:
             "cancel": {"job_id"},
             "acknowledge": {"job_id"},
             "hold": {"runtime_id"},
+            "pipeline_switch": {"runtime_id", "enabled", "epoch"},
         }
         if (
             kind not in expected
@@ -149,11 +150,20 @@ class OperatorControls:
             )
             or any(
                 type(data.get(name)) is not int or not 1 <= data[name] < 2**63
-                for name in expected.get(kind, set()) - {"resource_type", "runtime_id"}
+                for name in expected.get(kind, set())
+                - {"resource_type", "runtime_id", "enabled", "epoch"}
             )
         ):
             raise APIError(422, "invalid_fields", "Supply only configured resource identifiers.")
-        if kind == "hold":
+        if kind == "pipeline_switch" and (
+            type(data.get("enabled")) is not bool
+            or type(data.get("epoch")) is not int
+            or not 0 <= data["epoch"] < 2**63
+        ):
+            raise APIError(
+                422, "invalid_fields", "Supply the observed pipeline epoch and an enabled boolean."
+            )
+        if kind in {"hold", "pipeline_switch"}:
             try:
                 if (
                     not isinstance(data["runtime_id"], str)
@@ -184,7 +194,7 @@ class OperatorControls:
                 "resource_type": "merge_request",
                 "resource_iid": data["mr_iid"],
             }
-        elif kind != "hold":
+        elif kind not in {"hold", "pipeline_switch"}:
             job = connection.execute(
                 "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
             ).fetchone()
@@ -369,6 +379,8 @@ class OperatorControls:
         except AuditError:
             if kind == "hold":
                 self._safety_hold(data, key, actor)
+            elif kind == "pipeline_switch" and data.get("enabled") is False:
+                self._safety_pipeline_off(data, key, actor)
             raise
         except APIError as error:
             if not getattr(error, "audit_recorded", False):
@@ -426,6 +438,53 @@ class OperatorControls:
                 data["runtime_id"], reason="audit_unavailable", connection=connection
             )
             self.audit.mark_gap(connection)
+
+    def _safety_pipeline_off(self, data, key, actor):
+        """Audit loss must not silently keep MR agents armed; never fabricate success."""
+        with self.store.transaction() as connection:
+            if isinstance(actor, BrowserSession):
+                current = BrowserAuthentication(self.store).authorize(connection, actor)
+                verified = {
+                    "kind": "dashboard_operator",
+                    "id": current.operator["id"],
+                    "label": current.operator["username"],
+                }
+            else:
+                self.store.automation.owner_epoch(connection)
+                verified = local_actor()
+            self._validate("pipeline_switch", data, key, verified)
+            if connection.execute(
+                "SELECT 1 FROM control_requests WHERE key_hash=?",
+                (hashlib.sha256(key.encode()).hexdigest(),),
+            ).fetchone():
+                return
+            effects = self.store.automation.switch_pipeline(
+                data["runtime_id"], data["epoch"], False, connection=connection
+            )
+            self.audit.mark_gap(connection)
+        self._pipeline_cleanup(effects)
+
+    def _pipeline_cleanup(self, effects):
+        for job_id, report in effects["exports"]:
+            try:
+                self.store._write_report(job_id, report)
+            except OSError:
+                log.warning("Pipeline cancellation report retained in SQLite")
+        for job, run_marker, effect_id in effects["markers"]:
+            try:
+                stop_scope(run_marker)
+                kill_tagged(run_marker)
+                if tagged_pids(run_marker):
+                    raise RuntimeError("Owned MR processes remain after cancellation")
+            except (OSError, RuntimeError):
+                self.store.automation.finish_effect(
+                    effect_id, state="unknown", reason="pipeline_stop_failed"
+                )
+                self.store.automation.record_cleanup_failure(job)
+                raise APIError(
+                    503, "pipeline_stop_failed", "Owned MR cleanup needs reconciliation."
+                ) from None
+            self.store.automation.finish_effect(effect_id, reason="pipeline_agent_closed")
 
     def apply_maintenance(self, kind, data, *, key, approval_ref):
         """Local OS-owner capability for one exact existing control/subject only."""
@@ -497,6 +556,8 @@ class OperatorControls:
             ).encode()
         ).hexdigest()
         replayed, payload = False, None
+        pipeline_effects = None
+        pipeline_epoch = None
         with self.store.transaction() as connection:
             if proof:
                 BrowserAuthentication(self.store).authorize(connection, proof)
@@ -568,7 +629,35 @@ class OperatorControls:
                         actor["id"],
                     ),
                 )
-                if kind == "hold":
+                if kind == "pipeline_switch":
+                    try:
+                        pipeline_effects = self.store.automation.switch_pipeline(
+                            data["runtime_id"],
+                            data["epoch"],
+                            data["enabled"],
+                            connection=connection,
+                        )
+                    except AutomationError as error:
+                        payload = self._reject(
+                            connection, action_id, key_hash, APIError(409, error.code, str(error))
+                        )
+                    else:
+                        result = action_result(
+                            "pipeline_armed" if data["enabled"] else "pipeline_disabled",
+                            "Future failed-pipeline webhooks armed; no prior work was resumed."
+                            if data["enabled"]
+                            else "Pipeline Off: stop requested; monitoring remains read-only.",
+                            applied_at=timestamp(now=True),
+                        )
+                        payload = self._save(
+                            connection,
+                            action_id,
+                            key_hash,
+                            result,
+                            "applied" if pipeline_effects["changed"] else "no_op",
+                            202 if pipeline_effects["snapshot"]["state"] == "stopping" else 200,
+                        )
+                elif kind == "hold":
                     try:
                         snapshot = self.store.automation.hold(
                             data["runtime_id"], connection=connection
@@ -617,7 +706,25 @@ class OperatorControls:
                         key_hash,
                         APIError(409, "automation_held", "Automation Hold refuses this control."),
                     )
+                elif (
+                    kind not in {"cancel", "hold", "pipeline_switch"}
+                    and not self.store.automation.work_enabled(connection)
+                    and not self._maintenance_allowed(connection, maintenance, kind, fingerprint)
+                ):
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(
+                            409,
+                            "pipeline_automation_off",
+                            "Pipeline automation is Off; no selection or work was started.",
+                        ),
+                    )
                 elif kind == "start":
+                    pipeline = self.store.automation.pipeline_snapshot(connection)
+                    if pipeline["supported"]:
+                        pipeline_epoch = pipeline["epoch"]
                     busy = self._busy(connection, data)
                     if busy:
                         payload = self._reject(
@@ -632,6 +739,8 @@ class OperatorControls:
                             ),
                         )
         if payload:
+            if pipeline_effects is not None and not replayed:
+                self._pipeline_cleanup(pipeline_effects)
             return self._reply(payload, replayed)
         error, event, export, marker = None, None, None, None
         try:
@@ -654,6 +763,21 @@ class OperatorControls:
                 payload = json.loads(bound["response"])
             elif authorization_error:
                 payload = self._reject(connection, action_id, key_hash, authorization_error)
+            elif (
+                kind == "start"
+                and pipeline_epoch is not None
+                and (self.store.automation.pipeline_snapshot(connection)["epoch"] != pipeline_epoch)
+            ):
+                payload = self._reject(
+                    connection,
+                    action_id,
+                    key_hash,
+                    APIError(
+                        409,
+                        "pipeline_state_changed",
+                        "Pipeline switch changed during selection; use a new deliberate intent.",
+                    ),
+                )
             elif maintenance is not None and not self._maintenance_allowed(
                 connection, maintenance, kind, fingerprint
             ):
@@ -675,6 +799,21 @@ class OperatorControls:
                     action_id,
                     key_hash,
                     APIError(409, "automation_held", "Automation Hold refuses this control."),
+                )
+            elif (
+                kind != "cancel"
+                and not self.store.automation.work_enabled(connection)
+                and not self._maintenance_allowed(connection, maintenance, kind, fingerprint)
+            ):
+                payload = self._reject(
+                    connection,
+                    action_id,
+                    key_hash,
+                    APIError(
+                        409,
+                        "pipeline_automation_off",
+                        "Pipeline automation is Off; only monitoring remains available.",
+                    ),
                 )
             elif kind == "acknowledge":
                 row = connection.execute(

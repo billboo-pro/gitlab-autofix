@@ -141,14 +141,14 @@ class Settings:
     webhook_secret: str = field(default="", repr=False)
     user_id: int | None = None
     dry_run: bool = True
-    model: str = "litellm/claude-kimi-k3"
+    model: str = "litellm/tencent-kimi-k3.1-pro"
     opencode_bin: str = "opencode"
     opencode_config: Path | None = None
-    max_agents: int = 2
+    max_agents: int = 1
     min_available_mb: int = 2560
     agent_memory_mb: int = 4096
     max_mr_attempts: int = 3
-    vitest_workers: int = 2
+    vitest_workers: int = 1
     systemd_scope: str = "auto"
     host: str = "127.0.0.1"
     port: int = 5000
@@ -166,6 +166,7 @@ class Settings:
     action_retention_days: int = 0
     report_retention_days: int = 0
     audit_retention_days: int = 30
+    release_manifest_file: Path | None = None
 
     @property
     def db_path(self) -> Path:
@@ -204,8 +205,8 @@ class Settings:
         user_id = get("GITLAB_USER_ID")
         state_default = str(Path.home() / ".local/state/gitlab-autofix")
         projects = load_projects(absolute_path(get("PROJECTS_FILE", "config/projects.toml"), root))
-        max_agents = integer("MAX_AGENTS", 2)
-        vitest_workers = integer("VITEST_WORKERS", 2)
+        max_agents = integer("MAX_AGENTS", 1)
+        vitest_workers = integer("VITEST_WORKERS", 1)
         postgres = PostgresConfig.load(env, projects, max_agents)
         if postgres and postgres.projects and vitest_workers > 2:
             raise ConfigError("The PostgreSQL test pilot requires VITEST_WORKERS at most 2")
@@ -223,7 +224,7 @@ class Settings:
             webhook_secret=get("WEBHOOK_SECRET"),
             user_id=positive_int(user_id, "GITLAB_USER_ID") if user_id else None,
             dry_run=boolean(get("DRY_RUN", "true"), "DRY_RUN"),
-            model=get("OPENCODE_MODEL", "litellm/claude-kimi-k3"),
+            model=get("OPENCODE_MODEL", "litellm/tencent-kimi-k3.1-pro"),
             opencode_bin=get("OPENCODE_BIN", "opencode"),
             opencode_config=absolute_path(
                 get("OPENCODE_CONFIG_FILE", "config/opencode.json"), root
@@ -255,6 +256,9 @@ class Settings:
             action_retention_days=integer("ACTION_RETENTION_DAYS", 0, 0),
             report_retention_days=integer("REPORT_RETENTION_DAYS", 0, 0),
             audit_retention_days=audit_retention,
+            release_manifest_file=(root / Path(get("RELEASE_MANIFEST_FILE")).expanduser())
+            if get("RELEASE_MANIFEST_FILE")
+            else None,
         )
 
     def validate_monitoring(self):

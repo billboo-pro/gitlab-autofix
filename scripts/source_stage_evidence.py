@@ -95,7 +95,7 @@ class SourceStageEvidence:
                 "docs/live-readiness-execution-plan.md",
             )
         )
-        if stage in {"G3", "G4", "G5"}:
+        if stage in {"G3", "G4", "G5", "G6MR"}:
             paths.update(
                 root / name
                 for name in (
@@ -115,6 +115,20 @@ class SourceStageEvidence:
                     "src/autofix/release_artifacts.py",
                     "src/autofix/release.py",
                     "release/release.json",
+                )
+            )
+        if stage == "G6MR":
+            paths.update(
+                root / name
+                for name in (
+                    "docs/live-readiness-g6-5-mr-only-plan.md",
+                    "docs/mr-only-activation-evidence.md",
+                    "tests/test_release_artifacts.py",
+                    "tests/test_mr_only_admission.py",
+                    "tests/test_mr_release_qualification.py",
+                    "tests/test_owned_merge_requests.py",
+                    "tests/test_pipeline_switch.py",
+                    "docs/live-readiness-g6-5-pipeline-switch-evidence.md",
                 )
             )
         paths.update(
@@ -326,7 +340,7 @@ class SourceStageEvidence:
                 "source_digest": self.source_digest,
                 "resources": (
                     "owned temporary SQLite/content and fake transport; no native capability"
-                    if self.stage == "G3"
+                    if self.stage in {"G3", "G6MR"}
                     else "owned temporary state/Git, fake dependencies; no live capability"
                 ),
                 "phases": {},

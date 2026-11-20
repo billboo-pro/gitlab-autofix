@@ -4,6 +4,14 @@
 bounded execution and rc.3 remediation checkpoint below. Not a G6.5 gate pass or
 Live Readiness.**
 
+**Latest — 2026-11-20:** protected qualification state/evidence and rc.3 artifacts
+were lost. Source tags survive. Separately approved read-only reconciliation now
+records the issue and both fixture MRs closed, retained source heads, 24 successful
+issue-new CI jobs and a seed pipeline with 17 successful/one failed/six skipped jobs.
+Its failure cause and original seed authorization are unverified. See
+[the recovery ledger](live-readiness-g6-5-recovery-evidence.md). Historical results
+below do not replace missing detailed evidence or establish fresh coding eligibility.
+
 The exact proposal/history is in [the G6.5 plan](live-readiness-g6-5-plan.md).
 All effects/credentials/company content remain protected; the original operational
 state/config/accounts/queue/claims/budgets/unit and production holds are unchanged.
@@ -27,7 +35,12 @@ exposed actual rc.2 MCP defects before a coding-model launch. The issue-new prob
 for nonexistent MR IID `"None"`; the pinned server rejects the managed deny regex.
 The owner approved narrow caller/authority/read-only fixes, guarded regressions and,
 conditionally, a coordinated local rc.3 release plus fresh artifact-bound requalification.
-Source validation has passed; local commits/tags/artifact builds are pending here.
+Source validation and local rc.3 commits/tags/offline artifacts/held-fallback checks
+have passed; see [the rc.3 ledger](live-readiness-g6-5-rc3-evidence.md). Three separately
+approved fresh CI-ref metadata reads passed without changing the old 40-read ledger.
+Fresh rc.3 worker authority and one reviewed issue-new admission then passed: actual
+fixed 10-case checks and verified worker delivery/MR creation; jobs #1/#2 preserved.
+Current-head CI and the other approved cases/resource gaps remain unqualified.
 
 The [current plan](live-readiness-g6-5-plan.md#rc2-blockers-and-approved-rc3-remediation)
 records these source results, preserved failed/closed-loop evidence and exact permission.

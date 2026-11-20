@@ -99,6 +99,15 @@ class Worker:
                     self._finish(job, "canceled", report, "Canceled while resolving the target")
                 return
             self.store.automation.require_execution(job, target, authorization=authorization)
+            if self.store.automation.requires_failed_jobs():
+                if self.offline:
+                    raise AgentRunError("MR-only execution needs observed CI failure metadata", {})
+                self.store.automation.require_failed_jobs(
+                    job,
+                    target,
+                    authorization,
+                    self.api.failed_jobs(project.id, job.event.pipeline_id),
+                )
             report.update(
                 {"report_only": target.report_only, "pipeline_current": target.pipeline_current}
             )

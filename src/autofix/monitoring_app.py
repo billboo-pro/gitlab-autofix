@@ -30,6 +30,7 @@ READ_RESOURCES = {
     "get_overview": "overview",
     "get_health": "health",
     "list_projects": "projects",
+    "list_owned_merge_requests": "projects",
     "get_attempt_budget": "budget",
     "list_actions": "actions",
     "get_action": "action",
@@ -269,6 +270,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     def list_projects():
         return jsonify(queries.projects())
 
+    @app.get(PREFIX + "/projects/<int:project_id>/merge-requests")
+    def list_owned_merge_requests(project_id):
+        return jsonify(queries.owned_merge_requests(project_id, parameters()))
+
     @app.get(PREFIX + "/projects/<int:project_id>/merge-requests/<int:mr_iid>/attempt-budget")
     def get_attempt_budget(project_id, mr_iid):
         return jsonify(queries.budget(project_id, mr_iid))
@@ -298,6 +303,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     @app.post(PREFIX + "/automation/hold")
     def hold_automation():
         return control("hold", json_body())
+
+    @app.post(PREFIX + "/automation/pipeline-switch")
+    def set_pipeline_switch():
+        return control("pipeline_switch", json_body())
 
     @app.post(PREFIX + "/jobs/<int:job_id>/cancel")
     def cancel_job(job_id):
@@ -347,6 +356,7 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
             in {
                 "start_job",
                 "hold_automation",
+                "set_pipeline_switch",
                 "cancel_job",
                 "acknowledge_job",
                 "reset_attempt_budget",
@@ -355,6 +365,8 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
         )
         values = request.view_args or {}
         resource_id = None
+        if request.endpoint == "set_pipeline_switch":
+            kind = "automation"
         if kind == "artifact":
             value = values.get("artifact_id")
             resource_id = value if canonical_uuid(value) else None
@@ -367,6 +379,9 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
                 for key in ("project_id", "mr_iid")
             ):
                 resource_id = f"{values['project_id']}:{values['mr_iid']}"
+        elif request.endpoint == "list_owned_merge_requests":
+            value = values.get("project_id")
+            resource_id = value if type(value) is int and 0 < value < 2**63 else None
         elif "job_id" in values:
             value = values["job_id"]
             resource_id = value if type(value) is int and 0 < value < 2**63 else None

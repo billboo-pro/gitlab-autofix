@@ -13,4 +13,4 @@ def test_checked_in_monitoring_contract_schemas_and_examples_are_valid():
         timeout=30,
     )
     assert result.returncode == 0, result.stdout + result.stderr
-    assert "20 operations" in result.stdout
+    assert "22 operations" in result.stdout

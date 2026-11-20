@@ -10,7 +10,9 @@ from datetime import datetime
 from urllib.parse import urlsplit
 
 from autofix.evidence import EXTENSIONS, MAX_ARTIFACT_BYTES, ArtifactContent, open_owned
+from autofix.models import Event
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
+from autofix.targets import ExecutionTarget
 
 JOB_SELECT = """
 SELECT j.*, o.origin AS observed_origin, o.context AS observed_context, o.execution_mode,
@@ -294,6 +296,91 @@ class MonitoringQueries:
             "observed_at": timestamp(now=True),
         }
 
+    def owned_merge_requests(self, project_id, values=None):
+        if project_id not in self.settings.projects or not integer_id(project_id):
+            raise APIError(404, "project_not_found", "Choose a configured project.")
+        values = dict(values or {})
+        if set(values) - {"page"}:
+            raise APIError(422, "invalid_fields", "Owned MR lists accept only a page number.")
+        page = values.get("page", "1")
+        if not re.fullmatch(r"[0-9]+", str(page)) or not 1 <= int(page) <= 100:
+            raise APIError(422, "invalid_fields", "Choose an owned MR page from 1 to 100.")
+        empty = {
+            "items": [],
+            "page": int(page),
+            "page_size": 10,
+            "next_page": None,
+            "owner_id": self.settings.user_id,
+            "availability": "unavailable",
+            "stale": True,
+            "reason": "Automation is held; no GitLab inventory has been observed.",
+            "gitlab_observed_at": None,
+            "observed_at": timestamp(now=True),
+        }
+        inventory = getattr(self.runtime, "owned_merge_requests", None)
+        result = inventory.snapshot(project_id, int(page)) if inventory else empty
+        for item in result["items"]:
+            jobs = self.jobs(
+                {
+                    "project_id": project_id,
+                    "resource_type": "merge_request",
+                    "resource_iid": item["mr_iid"],
+                    "limit": 1,
+                }
+            )["items"]
+            item["job"] = jobs[0] if jobs else None
+            budget = self.budget(project_id, item["mr_iid"])
+            held = not self.runtime or not self.runtime.automation.enabled()
+            reason = (
+                "Automation is held."
+                if held
+                else "Pipeline automation is Off."
+                if not self.runtime.automation.work_enabled()
+                else "MR metadata is stale."
+                if result["stale"]
+                else "Latest observed CI is not a current failed pipeline."
+                if item["pipeline_status"] != "failed"
+                or item["pipeline_current"] is not True
+                or item["pipeline_id"] is None
+                else "Fork or default/target branch delivery is not permitted."
+                if not item["same_project"]
+                or not item["source_branch"]
+                or not item["target_branch"]
+                or item["source_branch"]
+                in {self.settings.projects[project_id].default_branch, item["target_branch"]}
+                else "This MR already has active work."
+                if budget["blocking_job_ids"]
+                else "The attempt budget is exhausted."
+                if budget["remaining_attempts"] == 0
+                else None
+            )
+            if reason is None:
+                event = Event(
+                    "mr_fix",
+                    project_id,
+                    item["mr_iid"],
+                    item["pipeline_id"],
+                    item["pipeline_sha"] or "",
+                    item["source_branch"],
+                    "failed",
+                )
+                target = ExecutionTarget(
+                    project_id,
+                    item["source_branch"],
+                    item["target_branch"],
+                    "pipeline_repair",
+                    item["source_sha"] or "",
+                    item["mr_iid"],
+                    "failed",
+                    True,
+                )
+                if not self.runtime.automation.covers_target(event, target):
+                    reason = "No qualified standing rule covers this MR."
+            item["can_run"] = reason is None
+            item["run_block_reason"] = reason
+            item.pop("same_project")
+        return result
+
     def _health(self, connection):
         counts = dict(
             connection.execute(
@@ -306,10 +393,12 @@ class MonitoringQueries:
         ).fetchone()[0]
         observed = self.runtime.health_snapshot() if self.runtime else {}
         automation = self.store.automation.snapshot(connection)
+        pipeline = self.store.automation.pipeline_snapshot(connection)
         if not self.runtime or not getattr(
             getattr(self.runtime, "automation", None), "runtime_id", None
         ):
             automation["state"] = "unknown"
+            pipeline.update(state="unknown", enabled=False, can_turn_on=False, can_turn_off=False)
         return {
             "status": observed.get("status", "unknown"),
             "receiver_alive": observed.get("receiver_alive"),
@@ -325,6 +414,7 @@ class MonitoringQueries:
             "available_memory_mb": observed.get("available_memory_mb"),
             "capacity_observed_at": timestamp(observed.get("capacity_observed")),
             "automation": automation,
+            "pipeline_automation": pipeline,
             "limitations": [
                 "Liveness and last output do not certify useful agent progress, "
                 "dependency connectivity or repair correctness."
@@ -410,7 +500,15 @@ class MonitoringQueries:
             values,
             {"project_id", "kind", "state", "requested_from", "requested_before"},
             enums={
-                "kind": {"start", "cancel", "reset_budget", "acknowledge", "hold", "unknown"},
+                "kind": {
+                    "start",
+                    "cancel",
+                    "reset_budget",
+                    "acknowledge",
+                    "hold",
+                    "pipeline_switch",
+                    "unknown",
+                },
                 "state": {"pending", "applied", "no_op", "rejected", "interrupted", "unknown"},
             },
             date_prefix="requested",

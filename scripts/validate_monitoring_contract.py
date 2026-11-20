@@ -83,6 +83,7 @@ def validate(path=CONTRACT):
                 raise ValueError(f"Incorrect path parameters: {method} {path_name}")
             if operation["operationId"] in {
                 "start_job",
+                "set_pipeline_switch",
                 "cancel_job",
                 "reset_attempt_budget",
                 "acknowledge_job",
@@ -92,8 +93,8 @@ def validate(path=CONTRACT):
                     raise ValueError("Control operations require an idempotency key")
                 if operation["security"] != [{"browser_session": [], "csrf_header": []}]:
                     raise ValueError("Controls require session AND CSRF credentials")
-    if len(set(operations)) != len(operations) or len(operations) != 20:
-        raise ValueError("Expected 20 uniquely identified monitoring operations")
+    if len(set(operations)) != len(operations) or len(operations) != 22:
+        raise ValueError("Expected 22 uniquely identified monitoring operations")
     examples = 0
     for schema in document["components"]["schemas"].values():
         Draft202012Validator.check_schema(schema)

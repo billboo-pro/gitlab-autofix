@@ -47,6 +47,12 @@ G5_FILES = {
     "tests/test_release_artifacts.py",
     "tests/test_release_fallback.py",
 }
+G6_MR_FILES = {
+    "tests/test_pipeline_switch.py",
+    "tests/test_mr_only_admission.py",
+    "tests/test_mr_release_qualification.py",
+    "tests/test_owned_merge_requests.py",
+}
 ACCOUNT_CASES = {
     "test_two_dashboard_accounts_have_distinct_identity_and_independent_sessions",
     "test_monitoring_validation_refuses_an_invalid_second_enabled_account",
@@ -65,6 +71,8 @@ def approved(selection, stage="G1"):
         files = G4_FILES | G3_FILES | {"tests/test_automation_hold.py"}
     if stage == "G5":
         files = G5_FILES | G4_FILES | G3_FILES | {"tests/test_automation_hold.py"}
+    if stage == "G6MR":
+        files = G6_MR_FILES | APPROVED | G5_FILES | {"tests/test_monitoring_controls_http.py"}
     return path in files or (path == "tests/test_monitoring_accounts.py" and case in ACCOUNT_CASES)
 
 
@@ -72,8 +80,8 @@ def main():
     selections = sys.argv[1:]
     stage = "G1"
     if selections[:1] == ["--stage"]:
-        if len(selections) < 3 or selections[1] not in {"G1", "G2", "G3", "G4", "G5"}:
-            raise SystemExit("Select the explicit G1–G5 source-stage lane.")
+        if len(selections) < 3 or selections[1] not in {"G1", "G2", "G3", "G4", "G5", "G6MR"}:
+            raise SystemExit("Select the explicit G1–G6MR source-stage lane.")
         stage = selections[1]
         selections = selections[2:]
     git_mode = stage in {"G2", "G5"}
@@ -85,14 +93,20 @@ def main():
         if (
             evidence_directory.is_symlink()
             or not evidence_directory.is_dir()
-            or not evidence_directory.resolve().is_relative_to(Path("/tmp/opencode"))
+            or not (
+                evidence_directory.resolve().is_relative_to(Path("/tmp/opencode"))
+                or (
+                    stage == "G6MR"
+                    and evidence_directory.resolve().is_relative_to(
+                        Path.home() / ".local/state/gitlab-autofix-qualification"
+                    )
+                )
+            )
             or evidence_directory.stat().st_uid != os.getuid()
             or evidence_directory.stat().st_mode & 0o077
             or (evidence_directory / "case-ledger.json").exists()
         ):
-            raise SystemExit(
-                "Evidence must use a fresh private runner-owned /tmp/opencode directory"
-            )
+            raise SystemExit("Evidence must use a fresh private runner-owned approved directory")
         selections = selections[2:]
     if not selections or any(not approved(selection, stage) for selection in selections):
         raise SystemExit(
