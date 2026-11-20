@@ -5,13 +5,13 @@
   "package_version": "0.0.0",
   "build_mode": "production",
   "source_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-  "contract_sha256": "234e497f61080dbaf64722956003128e883443695cf0e0862df8ef7c45f30720",
+  "contract_sha256": "42db6fdd77cd3cb170c473d4dc9765474d03f0e2520002d22620e1052910b305",
   "node_version": "v24.22.0",
   "allowed_browser_origins": [
     "http://localhost:5173",
     "http://127.0.0.1:5173"
   ],
-  "build_id": "sha256-3232c343c0d6710ed41e73f9a5dde394f4193560f2dfbca74ea20c0d74b79f06",
+  "build_id": "sha256-f5815db93f04319b04bf8772ea2082d62ddf98e000ddf6adc2a2c2dbd9d32317",
   "files": {
     "assets/app.js": "be5c721ee5819e512596dc262ec26463dc4dfd81dc00f0a89d554ed0c2c29362",
     "assets/app.css": "494f4abfd7ce18ad9e8dd56cf78eb438cb5806119c8d52e2da7bc00d8b456562",

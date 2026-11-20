@@ -112,15 +112,17 @@ def test_dashboard_dispatches_api_unchanged_to_the_existing_authenticated_applic
     direct.set_cookie("autofix_session", cookie.value, domain="localhost", path="/api/v1")
     shared = direct.get("/api/v1/projects", base_url=LOCAL)
     assert shared.status_code == 200 and shared.json["items"] == projects.json["items"]
-    accepted = client.post(
+    refused = client.post(
         "/api/v1/jobs",
         base_url=LOCAL,
         json={"project_id": 123, "resource_type": "issue", "resource_iid": 10},
         headers={"Origin": LOCAL, "X-CSRF-Token": csrf, "Idempotency-Key": "dashboard-intent"},
     )
-    assert accepted.status_code == 202
-    assert_contract("ControlReceipt", accepted.json)
-    assert len(store.status()["jobs"]) == 1
+    # Hosting delegates the current Hold refusal; it cannot enable automation.
+    assert refused.status_code == 409
+    assert_contract("ErrorResponse", refused.json)
+    assert refused.json["error"]["code"] == "automation_held"
+    assert store.status()["jobs"] == []
     missing = client.get("/api/v1/missing", base_url=LOCAL)
     assert missing.status_code == 404
     assert_contract("ErrorResponse", missing.json)
@@ -340,6 +342,9 @@ def test_dashboard_page_csp_permits_the_compiled_app_without_weakening_api_csp(
 @pytest.mark.parametrize(
     "path",
     [
+        "/merge-requests",
+        "/merge-requests/",
+        "/merge-requests?project_id=123&page=1",
         "/jobs",
         "/jobs/42",
         "/jobs/42/",
@@ -383,6 +388,7 @@ def test_dashboard_static_routes_accept_only_get_and_head(configuration, monitor
         "/%2e%2e/.env",
         "/assets%2f..%2f.env",
         "/gitlab-webhook",
+        "/merge-requests/1372",
         "/jobs/0",
         "/jobs/../state",
         "/actions/not-a-uuid",
@@ -406,7 +412,7 @@ def test_dashboard_exposes_only_validated_public_build_identity_and_serves_froze
     client = create_dashboard_app(configuration, monitoring).test_client()
     metadata = client.get("/build-info.json", base_url=LOCAL)
     assert metadata.status_code == 200 and metadata.is_json
-    expected = "sha256-3232c343c0d6710ed41e73f9a5dde394f4193560f2dfbca74ea20c0d74b79f06"
+    expected = "sha256-f5815db93f04319b04bf8772ea2082d62ddf98e000ddf6adc2a2c2dbd9d32317"
     assert metadata.json["build_id"] == expected
     assert metadata.json["adapter"] == "backend"
     assert client.get("/", base_url=LOCAL).headers["X-Autofix-Build-ID"] == expected

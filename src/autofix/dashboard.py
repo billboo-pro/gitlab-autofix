@@ -250,7 +250,7 @@ def _load_bundle(settings):
 
 def _spa_route(filename):
     route = filename[:-1] if filename.endswith("/") else filename
-    if route in {"jobs", "budgets", "receipts", "actions"}:
+    if route in {"merge-requests", "jobs", "budgets", "receipts", "actions"}:
         return True
     job = re.fullmatch(r"jobs/([1-9][0-9]{0,18})", route)
     if job:
