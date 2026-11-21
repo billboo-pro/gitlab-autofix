@@ -214,11 +214,12 @@ Real private project configuration is gitignored; public examples use placeholde
 | `GITLAB_USER_ID` | Optional token-owner pin |
 | `WEBHOOK_SECRET` | Required random value, at least 32 characters |
 | `PROJECTS_FILE`, `DRY_RUN` | `config/projects.toml`, `true` |
-| `OPENCODE_MODEL` | `litellm/claude-kimi-k3` |
+| `OPENCODE_MODEL` | `litellm/tencent-kimi-k3.1-pro` |
 | `OPENCODE_BIN`, `OPENCODE_CONFIG_FILE` | `opencode`, `config/opencode.json` |
-| `MAX_AGENTS`, `MAX_MR_ATTEMPTS` | `2`, `3` |
+| `EXECUTION_RUNTIME_FILE` | Unset; optional private [prepared execution runtime](docs/prepared-execution-runtime.md) |
+| `MAX_AGENTS`, `MAX_MR_ATTEMPTS` | `1`, `3` |
 | `MIN_AVAILABLE_MB`, `AGENT_MEMORY_MB` | `2560` admission floor, `4096` scope cap (0 disables cap) |
-| `SYSTEMD_SCOPE`, `VITEST_WORKERS` | `auto` (`on`/`off` available), `2` |
+| `SYSTEMD_SCOPE`, `VITEST_WORKERS` | `auto` (`on`/`off` available), `1` |
 | `WORKSPACE_DIR`, `STATE_DIR` | `~/agent-workspaces`, `~/.local/state/gitlab-autofix` |
 | `HOST`, `PORT`, `MAX_BODY_BYTES` | `127.0.0.1`, `5000`, `1048576` |
 | `LOG_MAX_BYTES`, `LOG_RETENTION_DAYS` | `20971520`, `14` |

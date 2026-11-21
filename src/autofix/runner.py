@@ -97,9 +97,10 @@ class RunResult:
 
 
 class Runner:
-    def __init__(self, settings: Settings, *, automation=None):
+    def __init__(self, settings: Settings, *, automation=None, mcp_probe_factory=None):
         self.settings = settings
         self.automation = automation
+        self.mcp_probe_factory = mcp_probe_factory or GitLabMCPProbe
 
     def _prompt_source(self, name: str) -> str:
         source = self.settings.root / "prompts" / name
@@ -227,6 +228,7 @@ class Runner:
         managed_publication: bool = False,
         repair_context: str = "",
         current_review: ReviewBriefing | None = None,
+        execution_runtime=None,
     ) -> str:
         # Adapt prompt context without rewriting the stored webhook origin.
         prompt_job = replace(
@@ -268,6 +270,9 @@ class Runner:
                 )
             ).text
         context = summary_text(repair_context, 12000, self.settings.secrets)
+        if execution_runtime is not None:
+            execution_runtime.verify()
+            context = execution_runtime.instructions + "\n\n" + context
         return "\n\n".join(part for part in (context, briefing, review, prompt) if part)
 
     def _repair_briefing(self, history: list[dict]) -> str:
@@ -312,6 +317,7 @@ class Runner:
         *,
         report_only: bool = False,
         managed_publication: bool = False,
+        execution_runtime=None,
     ) -> Path:
         source = self.settings.opencode_config or self.settings.root / "config/opencode.json"
         try:
@@ -319,6 +325,10 @@ class Runner:
         except (OSError, ValueError) as exc:
             raise AgentError(f"Cannot load the app's OpenCode config: {source}") from exc
         server = content["mcp"]["servers"]["gitlab"]
+        if execution_runtime is not None:
+            prepared = execution_runtime.mcp_server()
+            server["command"] = prepared["command"]
+            server.setdefault("environment", {}).update(prepared["environment"])
         server.setdefault("environment", {}).update(
             {
                 "GITLAB_PERSONAL_ACCESS_TOKEN": self.settings.gitlab_token,
@@ -392,6 +402,7 @@ class Runner:
         test_capability=None,
         managed_publication: bool = False,
         observation=None,
+        execution_runtime=None,
     ) -> RunResult:
         if self.automation is None:
             raise AgentError("Automation Hold: agent launch has no current execution authority")
@@ -399,7 +410,11 @@ class Runner:
         if not report_only and not managed_publication:
             raise AgentError("Automatic coding requires qualified worker-controlled publication")
         config = self._config(
-            marker, project, report_only=report_only, managed_publication=managed_publication
+            marker,
+            project,
+            report_only=report_only,
+            managed_publication=managed_publication,
+            execution_runtime=execution_runtime,
         )
         log_path = self.settings.state_dir / "logs" / f"job-{job.id}-{uuid.uuid4().hex[:8]}.log"
         env = safe_environment()
@@ -422,6 +437,8 @@ class Runner:
             }
         )
         secrets = self.settings.secrets
+        if execution_runtime is not None:
+            env.update(execution_runtime.model_environment())
         if test_capability:
             env.update(test_capability.environment)
             secrets += test_capability.secrets
@@ -498,14 +515,23 @@ class Runner:
                 config.unlink(missing_ok=True)
 
     def preflight(
-        self, project: Project, target: ExecutionTarget, workspace: Path, marker: str, stop,
-        *, issue_iid: int | None = None,
+        self,
+        project: Project,
+        target: ExecutionTarget,
+        workspace: Path,
+        marker: str,
+        stop,
+        *,
+        issue_iid: int | None = None,
+        execution_runtime=None,
     ) -> dict:
-        config = self._config(marker, project, managed_publication=True)
+        config = self._config(
+            marker, project, managed_publication=True, execution_runtime=execution_runtime
+        )
         probe = None
         try:
             server = json.loads(config.read_text())["mcp"]["servers"]["gitlab"]
-            probe = GitLabMCPProbe(
+            probe = self.mcp_probe_factory(
                 server,
                 workspace,
                 marker,
@@ -514,7 +540,8 @@ class Runner:
                 self.settings.secrets,
             )
             return probe.verify(
-                target, self.settings.user_id,
+                target,
+                self.settings.user_id,
                 **({"issue_iid": issue_iid} if target.create_mr else {}),
             )
         finally:

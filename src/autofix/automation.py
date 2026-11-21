@@ -77,6 +77,13 @@ def configuration_digest(settings):
         if settings.release_manifest_file
         else None,
     }
+    if settings.execution_runtime_file is not None:
+        from autofix.verification_runtimes import runtime_identity
+
+        values["execution_runtime"] = {
+            "path": str(settings.execution_runtime_file),
+            "sha256": runtime_identity(settings.execution_runtime_file),
+        }
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 

@@ -15,6 +15,7 @@ from autofix.models import Identity
 from autofix.release_artifacts import ArtifactError, inspect_packaged_pair, verify_installed_backend
 from autofix.release_manifest import ManifestError, ReleaseManifest, release_configuration
 from autofix.repair_checks import RepairError
+from autofix.verification_runtimes import VerificationRuntimeError, VerificationRuntimes
 
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SHA = re.compile(r"[a-f0-9]{40}$")
@@ -123,8 +124,9 @@ class MRReleaseQualification:
         try:
             manifest = self._manifest()
             policies = self._policies()
+            VerificationRuntimes(self.settings).validate()
             return {"release_id": manifest.sha256, "policy_digest": policies.digest}
-        except (AutomationError, ValueError, OSError):
+        except (AutomationError, ValueError, OSError, VerificationRuntimeError):
             return {"release_id": None, "policy_digest": None}
 
     def assert_current(self, request, grant):
@@ -172,6 +174,10 @@ class MRReleaseQualification:
             raise refused("evidence_identity_mismatch")
 
     def qualify(self, request):
+        try:
+            VerificationRuntimes(self.settings).validate()
+        except VerificationRuntimeError:
+            raise refused("execution_runtime_required") from None
         manifest = self._manifest()
         policies = self._policies()
         binding = {

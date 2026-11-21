@@ -705,6 +705,7 @@ class RepairChecks:
         database=None,
         on_start=None,
         authorization=None,
+        execution_runtime=None,
     ) -> CheckedCandidate:
         parent = self.settings.state_dir / "check-evidence"
         if parent.is_symlink():
@@ -739,6 +740,8 @@ class RepairChecks:
         )
         if database:
             env = checked_environment({**env, **database.environment})
+        if execution_runtime is not None:
+            env.update(execution_runtime.check_environment())
 
         def run_command(argv, record, *, capture=False):
             nonlocal command_count
@@ -782,6 +785,8 @@ class RepairChecks:
                         "canceled": result.cancelled,
                     }
                 )
+                if execution_runtime is not None:
+                    execution_runtime.verify()
                 if signal.expired.is_set() or result.cancelled:
                     raise RepairError("Required worker check timed out or was canceled")
                 return result if capture else result.returncode
@@ -996,7 +1001,11 @@ class RepairChecks:
                         }
                     )
                     continue
-                prefix = ["pnpm", "exec", "vitest", "run", "./" + check.path]
+                prefix = (
+                    [*execution_runtime.unit_command(check), "run", "./" + check.path]
+                    if execution_runtime is not None
+                    else ["pnpm", "exec", "vitest", "run", "./" + check.path]
+                )
                 if check.kind == "web-unit":
                     local = path.relative_to(workspace.resolve() / "apps/web")
                     prefix = [
@@ -1027,6 +1036,11 @@ class RepairChecks:
                 code = run_command(
                     [
                         *prefix,
+                        *(
+                            ["--poolOptions.forks.singleFork"]
+                            if execution_runtime is not None
+                            else []
+                        ),
                         "--pool=forks",
                         "--no-file-parallelism",
                         "--maxWorkers=1",

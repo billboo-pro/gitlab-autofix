@@ -32,6 +32,7 @@ def policy_worker(
     test_databases=None,
     api_factory=FixtureGitLab,
     grant_transform=None,
+    seed_files=None,
 ):
     settings = replace(settings, dry_run=False)
     data = policy_data()
@@ -50,6 +51,10 @@ def policy_worker(
         path = seed / check["path"]
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text("owned fixture selectors\n")
+    for name, content in (seed_files or {}).items():
+        path = seed / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content)
     git(seed, "add", ".", env=env)
     git(seed, "commit", "-m", "test: fixture base", env=env)
     if kind != "issue_new":

@@ -167,6 +167,7 @@ class Settings:
     report_retention_days: int = 0
     audit_retention_days: int = 30
     release_manifest_file: Path | None = None
+    execution_runtime_file: Path | None = None
 
     @property
     def db_path(self) -> Path:
@@ -258,6 +259,9 @@ class Settings:
             audit_retention_days=audit_retention,
             release_manifest_file=(root / Path(get("RELEASE_MANIFEST_FILE")).expanduser())
             if get("RELEASE_MANIFEST_FILE")
+            else None,
+            execution_runtime_file=(root / Path(get("EXECUTION_RUNTIME_FILE")).expanduser())
+            if get("EXECUTION_RUNTIME_FILE")
             else None,
         )
 

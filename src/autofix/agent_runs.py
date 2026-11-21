@@ -19,6 +19,7 @@ from autofix.runner import AgentError, Runner, RunResult
 from autofix.store import Store
 from autofix.targets import ExecutionTarget
 from autofix.test_databases import TestDatabases
+from autofix.verification_runtimes import VerificationRuntimes
 from autofix.workspaces import Workspaces
 
 log = logging.getLogger(__name__)
@@ -53,6 +54,7 @@ class _Resources:
         self.supervisor = supervisor
         self.process = None
         self.database = None
+        self.execution_runtime = None
         self.closed = False
         self.cleanup_failed = False
         self.lock = threading.RLock()
@@ -73,7 +75,11 @@ class _Resources:
                 try:
                     self.stop_processes(process)
                 finally:
-                    self.close_database()
+                    try:
+                        self.close_database()
+                    finally:
+                        if self.execution_runtime is not None:
+                            self.execution_runtime.close()
             except Exception:
                 self.cleanup_failed = True
                 raise
@@ -100,6 +106,12 @@ class _Resources:
     def attach_database(self, lease) -> None:
         with self.lock:
             self.database = lease
+            if self.closed:
+                lease.close()
+
+    def attach_runtime(self, lease) -> None:
+        with self.lock:
+            self.execution_runtime = lease
             if self.closed:
                 lease.close()
 
@@ -136,6 +148,7 @@ class AgentRuns:
         self.test_databases = test_databases or TestDatabases(settings)
         self.policies = policies
         self.check_supervisor = check_supervisor
+        self.verification_runtimes = VerificationRuntimes(settings)
         self._active: dict[int, _Resources] = {}
         self._lock = threading.RLock()
         self._closed = False
@@ -163,6 +176,7 @@ class AgentRuns:
         marker = f"autofix-{uuid.uuid4().hex}"
         resources = _Resources(marker, self.supervisor)
         details: dict = {}
+        execution_runtime = None
         if current_review is not None:
             details["current_review"] = current_review.evidence
         signal = _StopSignal(self, job.id)
@@ -210,6 +224,8 @@ class AgentRuns:
                     job.id, publication_method="worker_managed" if profile else "agent_legacy"
                 )
             if target.report_only:
+                if self.settings.execution_runtime_file is not None:
+                    raise RunRejected("Prepared execution runtime requires approved coding checks")
                 workspace = self.settings.state_dir / "runtime" / f"{marker}-workspace"
                 workspace.mkdir(mode=0o700)
                 base = ""
@@ -231,6 +247,12 @@ class AgentRuns:
                     if handoff:
                         details["repair_handoff"] = handoff
                     profile.preflight_files(workspace)
+                execution_runtime = self.verification_runtimes.prepare(
+                    project, profile, workspace, marker
+                )
+                if execution_runtime is not None:
+                    resources.attach_runtime(execution_runtime)
+                    details["execution_runtime"] = execution_runtime.evidence
             if signal.is_set():
                 raise RunStopped("Canceled during execution preparation")
             if profile:
@@ -238,8 +260,13 @@ class AgentRuns:
                     job.id, self.settings.state_dir / "logs" / f"{marker}-mcp-preflight.log"
                 )
                 proof = self.runner.preflight(
-                    project, target, workspace, marker, signal,
+                    project,
+                    target,
+                    workspace,
+                    marker,
+                    signal,
                     **({"issue_iid": job.event.iid} if target.create_mr else {}),
+                    **({"execution_runtime": execution_runtime} if execution_runtime else {}),
                 )
                 if proof.get("verified") is not True:
                     raise RunRejected("Worker MCP access was not verified; no agent launched")
@@ -280,6 +307,7 @@ class AgentRuns:
                 base=base,
                 previous_repairs=details.get("previous_repairs", []),
                 **({"current_review": current_review} if current_review is not None else {}),
+                **({"execution_runtime": execution_runtime} if execution_runtime else {}),
                 **(
                     {"managed_publication": True, "repair_context": profile.briefing}
                     if profile
@@ -302,6 +330,7 @@ class AgentRuns:
                 observation=self.observation,
                 **({"test_capability": lease} if lease else {}),
                 **({"managed_publication": True} if profile else {}),
+                **({"execution_runtime": execution_runtime} if execution_runtime else {}),
             )
             details.update(
                 {
@@ -358,7 +387,10 @@ class AgentRuns:
                     database=verification_lease,
                     on_start=resources.attach,
                     authorization=authorization,
+                    **({"execution_runtime": execution_runtime} if execution_runtime else {}),
                 )
+                if execution_runtime is not None:
+                    details["execution_runtime"] = execution_runtime.evidence
                 details["worker_verification"] = checked.evidence
                 conclusion = publish(
                     job, target, project, workspace, base, output.summary, checked, signal, marker
