@@ -1,7 +1,16 @@
+import pytest
+from automation_helpers import active_store
+
 from autofix.app import create_app
 from autofix.intake import Intake
 from autofix.models import Event
 from autofix.monitoring import MonitoringQueries
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_authenticated_duplicate_receipts_keep_the_observed_job_link_after_manual_claim(

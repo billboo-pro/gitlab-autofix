@@ -41,7 +41,7 @@ def monitoring_v1_database(path):
 def test_additive_monitoring_migration_takes_private_backup_and_preserves_v1(tmp_path):
     path = tmp_path / "autofix.sqlite3"
     legacy_database(path)
-    upgraded = Store(path)
+    upgraded = Store.upgrade(path)
     assert upgraded.migration_backup is not None
     assert upgraded.migration_backup.stat().st_mode & 0o777 == 0o600
     assert upgraded.report(1)["root_cause"] == "original evidence"
@@ -59,7 +59,7 @@ def test_monitoring_migration_refuses_an_active_runtime_owner(tmp_path):
     with (tmp_path / "service.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         with pytest.raises(RuntimeError, match="stopped"):
-            Store(path)
+            Store.upgrade(path)
 
 
 def test_future_monitoring_schema_is_refused_without_attempting_downgrade(store):
@@ -133,7 +133,7 @@ def test_monitoring_v2_upgrade_preserves_all_existing_operational_bindings(setti
         sessions = connection.execute("SELECT * FROM browser_sessions").fetchall()
         requests = connection.execute("SELECT * FROM control_requests").fetchall()
 
-    upgraded = Store(settings.db_path)
+    upgraded = Store.upgrade(settings.db_path)
     with sqlite3.connect(settings.db_path) as connection:
         after = {
             table: connection.execute(f"SELECT * FROM {table} ORDER BY rowid").fetchall()
@@ -164,12 +164,12 @@ def test_monitoring_upgrade_write_failure_rolls_back_schema_and_retains_private_
         connection.executescript("""
         INSERT INTO dashboard_account VALUES (1,'legacy-id','owner','legacy-fixture-hash',7);
         CREATE TRIGGER reject_monitoring_upgrade BEFORE INSERT ON meta
-        WHEN NEW.key='schema:monitoring:2'
+        WHEN NEW.key='schema:monitoring:3'
         BEGIN SELECT RAISE(ABORT,'fixture migration failure'); END;
         """)
         before = list(connection.iterdump())
     with pytest.raises(sqlite3.IntegrityError, match="fixture migration failure"):
-        Store(settings.db_path)
+        Store.upgrade(settings.db_path)
     with sqlite3.connect(settings.db_path) as connection:
         assert list(connection.iterdump()) == before
     backups = list((settings.state_dir / "backups").glob("*.sqlite3"))
@@ -194,7 +194,7 @@ def test_legacy_unknowns_never_invent_progress_context_success_or_worker_proof(s
                 ),
             ),
         )
-    upgraded = Store(settings.db_path)
+    upgraded = Store.upgrade(settings.db_path)
     detail = MonitoringQueries(settings, upgraded).job(1)
     assert_contract("JobDetail", detail)
     assert detail["job"]["lifecycle"] == "finished" and detail["job"]["outcome"] == "unknown"

@@ -28,7 +28,7 @@ def test_coding_prompts_require_real_verification_before_publication(settings, k
     assert "operator-provisioned" in prompt
     assert "one heavyweight check at a time" in prompt
     assert "wrapper scripts" in prompt
-    assert "--maxWorkers=2 --minWorkers=1" in prompt
+    assert "--maxWorkers=1 --minWorkers=1" in prompt
     assert prompt.count("<autofix_result>") == 1
     assert prompt.count("</autofix_result>") == 1
 
@@ -36,8 +36,9 @@ def test_coding_prompts_require_real_verification_before_publication(settings, k
 def test_issue_prompt_cannot_claim_unapproved_partial_delivery_closes_issue(settings):
     prompt = render(settings, "issue_fix")
     assert "must-have acceptance criteria" in prompt
-    assert "Closes #10" in prompt
-    assert "only if" in prompt
+    assert "Closes #10" not in prompt
+    assert "closure" in prompt
+    assert "Preserve incomplete mandatory work" in prompt
     assert "approved scope" in prompt
 
 

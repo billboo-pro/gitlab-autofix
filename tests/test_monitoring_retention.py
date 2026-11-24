@@ -2,6 +2,7 @@ import os
 from dataclasses import replace
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import assert_contract
 from test_operator_controls import ACTOR, ISSUE
 
@@ -12,6 +13,12 @@ from autofix.monitoring_types import APIError
 from autofix.observation import ExecutionObservation
 from autofix.retention import MonitoringRetention
 from autofix.store import Store
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def finished_content(configuration, store, content_kind):

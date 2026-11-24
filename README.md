@@ -215,10 +215,14 @@ Real private project configuration is gitignored; public examples use placeholde
 | `WEBHOOK_SECRET` | Required random value, at least 32 characters |
 | `PROJECTS_FILE`, `DRY_RUN` | `config/projects.toml`, `true` |
 | `OPENCODE_MODEL` | `litellm/tencent-kimi-k3.1-pro` |
+| `MODEL_PROVIDER_SECRET` | Unset; selected provider credential declared only for log/report redaction (provider config is inherited) |
+| `MANUAL_BANTER_V1` | `false`; manual-only Banter admission (issues + failed MRs; webhook deliveries ignored) |
 | `OPENCODE_BIN`, `OPENCODE_CONFIG_FILE` | `opencode`, `config/opencode.json` |
 | `EXECUTION_RUNTIME_FILE` | Unset; optional private [prepared execution runtime](docs/prepared-execution-runtime.md) |
 | `MAX_AGENTS`, `MAX_MR_ATTEMPTS` | `1`, `3` |
-| `MIN_AVAILABLE_MB`, `AGENT_MEMORY_MB` | `2560` admission floor, `4096` scope cap (0 disables cap) |
+| `MIN_AVAILABLE_MB`, `AGENT_MEMORY_MB` | `4096` admission floor, `4096` agent scope cap (0 disables cap) |
+| `CHECK_MEMORY_MB` | `4096` independent check-worker scope cap (0 disables); also raises the check Node heap |
+| `AGENT_RUNTIME_SECONDS` | `5400` (90 min) wall-clock cap on the model/agent run; a timeout stops the owned process, reports needs_human and never auto-retries |
 | `SYSTEMD_SCOPE`, `VITEST_WORKERS` | `auto` (`on`/`off` available), `1` |
 | `WORKSPACE_DIR`, `STATE_DIR` | `~/agent-workspaces`, `~/.local/state/gitlab-autofix` |
 | `HOST`, `PORT`, `MAX_BODY_BYTES` | `127.0.0.1`, `5000`, `1048576` |

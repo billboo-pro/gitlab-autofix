@@ -1,9 +1,47 @@
 """Owned source-stage data/effect adapters, never operational configuration."""
 
+import fcntl
 import json
 import threading
+from contextlib import contextmanager
 
 from autofix.models import Event, Identity
+
+
+@contextmanager
+def active_store(store, *, project=123):
+    """Test-only: hold state ownership and admit a permissive fixture scope.
+
+    Store-mechanics tests exercise enqueue/claim directly, so they need the runtime
+    owner present and an enabled, permissive scope. Production admission semantics
+    (grant coverage, webhooks, holds) are still proven by the Runtime-based suites.
+    """
+    lock = (store.path.parent / "service.lock").open("a")
+    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        store.automation.begin_runtime(
+            release_id="a" * 64, config_digest="b" * 64, policy_digest="c" * 64
+        )
+        scope = {
+            "projects": [project],
+            "events": ["mr_fix", "mr_success", "issue_fix"],
+            "intake_sources": ["manual", "webhook"],
+            "target_classes": [
+                "pipeline_repair",
+                "pipeline_report",
+                "issue_new",
+                "issue_existing",
+            ],
+        }
+        with store.transaction() as connection:
+            connection.execute(
+                "UPDATE automation_state SET enabled=1,authorization_id='fixture-enable',"
+                "reason_code='fixture_active',scope=? WHERE singleton=1",
+                (json.dumps(scope),),
+            )
+        yield store
+    finally:
+        lock.close()
 
 RELEASE = "a" * 64
 POLICY = "b" * 64
@@ -28,7 +66,24 @@ def fixture_qualification(request):
 
 class FixtureAPI:
     def mr(self, project, iid):
-        return {"iid": iid, "source_branch": "fix/example"}
+        return {
+            "iid": iid,
+            "project_id": project,
+            "state": "opened",
+            "author": {"id": 7},
+            "source_project_id": project,
+            "source_branch": "fix/example",
+        }
+
+    def issue(self, project, iid):
+        return {
+            "iid": iid,
+            "project_id": project,
+            "state": "opened",
+            "assignees": [{"id": 7}],
+            "labels": ["ready-for-agent"],
+            "issue_type": "issue",
+        }
 
     def mr_pipelines(self, project, iid):
         return [{"id": 900, "status": "failed", "sha": "c" * 40}]

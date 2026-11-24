@@ -139,14 +139,19 @@ class Settings:
     gitlab_url: str = "https://gitlab.example.com"
     gitlab_token: str = field(default="", repr=False)
     webhook_secret: str = field(default="", repr=False)
+    # Selected model-provider credential, declared only for log/report redaction.
+    # The provider itself is supplied through the inherited OpenCode configuration.
+    provider_secret: str = field(default="", repr=False)
     user_id: int | None = None
     dry_run: bool = True
     model: str = "litellm/tencent-kimi-k3.1-pro"
     opencode_bin: str = "opencode"
     opencode_config: Path | None = None
     max_agents: int = 1
-    min_available_mb: int = 2560
+    min_available_mb: int = 4096
     agent_memory_mb: int = 4096
+    check_memory_mb: int = 4096
+    agent_runtime_seconds: int = 5400
     max_mr_attempts: int = 3
     vitest_workers: int = 1
     systemd_scope: str = "auto"
@@ -168,6 +173,7 @@ class Settings:
     audit_retention_days: int = 30
     release_manifest_file: Path | None = None
     execution_runtime_file: Path | None = None
+    manual_banter: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -178,6 +184,7 @@ class Settings:
         values = (
             self.gitlab_token,
             self.webhook_secret,
+            self.provider_secret,
             self.test_postgres.password if self.test_postgres else "",
         )
         return tuple(value for value in values if value)
@@ -223,6 +230,7 @@ class Settings:
             gitlab_url=gitlab_url,
             gitlab_token=get("GITLAB_TOKEN"),
             webhook_secret=get("WEBHOOK_SECRET"),
+            provider_secret=get("MODEL_PROVIDER_SECRET"),
             user_id=positive_int(user_id, "GITLAB_USER_ID") if user_id else None,
             dry_run=boolean(get("DRY_RUN", "true"), "DRY_RUN"),
             model=get("OPENCODE_MODEL", "litellm/tencent-kimi-k3.1-pro"),
@@ -231,8 +239,10 @@ class Settings:
                 get("OPENCODE_CONFIG_FILE", "config/opencode.json"), root
             ),
             max_agents=max_agents,
-            min_available_mb=integer("MIN_AVAILABLE_MB", 2560),
+            min_available_mb=integer("MIN_AVAILABLE_MB", 4096),
             agent_memory_mb=integer("AGENT_MEMORY_MB", 4096, 0),
+            check_memory_mb=integer("CHECK_MEMORY_MB", 4096, 0),
+            agent_runtime_seconds=integer("AGENT_RUNTIME_SECONDS", 5400),
             max_mr_attempts=integer("MAX_MR_ATTEMPTS", 3),
             vitest_workers=vitest_workers,
             systemd_scope=scope,
@@ -263,6 +273,7 @@ class Settings:
             execution_runtime_file=(root / Path(get("EXECUTION_RUNTIME_FILE")).expanduser())
             if get("EXECUTION_RUNTIME_FILE")
             else None,
+            manual_banter=boolean(get("MANUAL_BANTER_V1", "false"), "MANUAL_BANTER_V1"),
         )
 
     def validate_monitoring(self):

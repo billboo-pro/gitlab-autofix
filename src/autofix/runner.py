@@ -419,9 +419,9 @@ class Runner:
         log_path = self.settings.state_dir / "logs" / f"job-{job.id}-{uuid.uuid4().hex[:8]}.log"
         env = safe_environment()
         heap_mb = (
-            max(256, min(2048, self.settings.agent_memory_mb - 512))
+            max(256, min(3072, self.settings.agent_memory_mb - 1024))
             if self.settings.agent_memory_mb
-            else 2048
+            else 3072
         )
         env.update(
             {
@@ -486,6 +486,7 @@ class Runner:
                 on_exit=on_exit,
                 on_output=capture.feed if capture else None,
                 launch_admission=lambda: self.automation.effect(job, "agent_launch"),
+                max_seconds=self.settings.agent_runtime_seconds,
             )
             log.info(
                 "Job %s exited=%s peak_memory_mb=%s log=%s",
@@ -494,6 +495,12 @@ class Runner:
                 result.peak_mb,
                 log_path,
             )
+            if getattr(result, "timed_out", False):
+                raise AgentError(
+                    f"Agent exceeded the {self.settings.agent_runtime_seconds}s runtime limit "
+                    "and was stopped; candidate work and the report are preserved for review",
+                    {"runtime_limit_seconds": self.settings.agent_runtime_seconds},
+                )
             if result.cancelled:
                 raise AgentError("Agent stopped because the service is shutting down")
             if result.returncode:

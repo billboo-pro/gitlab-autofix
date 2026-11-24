@@ -33,6 +33,7 @@ def policy_worker(
     api_factory=FixtureGitLab,
     grant_transform=None,
     seed_files=None,
+    intake_sources=("manual", "webhook"),
 ):
     settings = replace(settings, dry_run=False)
     data = policy_data()
@@ -65,7 +66,7 @@ def policy_worker(
     event_kind = "issue_fix" if kind.startswith("issue_") else "mr_fix"
     data["rules"][0].update(
         {
-            "intake_sources": ["manual", "webhook"],
+            "intake_sources": list(intake_sources),
             "event_classes": [event_kind],
             "target_classes": [kind],
         }
@@ -110,7 +111,7 @@ def policy_worker(
             7,
             (123,),
             (event_kind,),
-            ("manual", "webhook"),
+            tuple(intake_sources),
             (kind,),
             True,
             policies.coverage(),

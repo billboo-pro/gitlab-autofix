@@ -82,14 +82,17 @@ def test_audit_expiry_preserves_sessions_account_identity_history_budgets_claims
     with store.transaction() as connection:
         connection.execute("INSERT INTO attempts VALUES ('mr:123:45',2)")
         connection.execute("INSERT INTO pipeline_claims VALUES (123,900,?,1)", (job_id,))
-    controls = OperatorControls(settings, store)
+    base_time = 1793836800.0
+    controls = OperatorControls(
+        settings, store, audit=SecurityAudit(store, clock=lambda: base_time)
+    )
     data = {"project_id": 123, "resource_type": "issue", "resource_iid": 10}
     with pytest.raises(APIError) as original:
         controls.apply("start", data, key="preserved-retention-intent", actor=session)
     before = store.status()
     actions = MonitoringQueries(settings, store).actions()["items"]
     ownership = store.control_request_ownership()
-    audit = SecurityAudit(store, clock=lambda: 1793836800.0 + 40 * 86400)
+    audit = SecurityAudit(store, clock=lambda: base_time + 40 * 86400)
     assert audit.prune() > 0
     assert authentication.require(session.cookie).operator == account
     assert store.status() == before and store.control_request_ownership() == ownership

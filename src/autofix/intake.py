@@ -41,6 +41,16 @@ class Intake:
                 "Pipeline automation is Off; no work was admitted",
             )
             return False, "pipeline automation off"
+        if "webhook" not in self.store.automation.admitted_sources():
+            # Manual-only V1: authenticate and acknowledge, then ignore. No job,
+            # claim or launch may result from a webhook delivery in this mode.
+            self.store.finish_receipt(
+                receipt_id,
+                "ignored",
+                "manual_only_admission",
+                "Manual-only admission: webhook deliveries never enqueue work",
+            )
+            return False, "manual-only admission"
 
         def ignored(reason, code, project_id=None):
             self.store.finish_receipt(receipt_id, "ignored", code, reason, project_id=project_id)

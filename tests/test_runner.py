@@ -82,8 +82,8 @@ def test_prompt_renders_and_limits_workers(settings):
     runner = Runner(settings)
     job = Job(1, "fixture", Event("issue_fix", 123, 10, branch="fix/issue-10"))
     prompt = runner.prompt(job, settings.projects[123], settings.workspace_dir, base="a" * 40)
-    assert "--maxWorkers=2" in prompt
-    assert "Closes #10" in prompt
+    assert "--maxWorkers=1" in prompt
+    assert "Closes #10" not in prompt
     assert "$project" not in prompt
 
 

@@ -419,10 +419,10 @@ class VerificationLease:
             if (self.root / "network-denials.jsonl").stat().st_size:
                 raise VerificationRuntimeError("Required check attempted unapproved network access")
 
-    def check_environment(self):
+    def check_environment(self, *, heap_mb: int = 3072):
         self.verify()
         return {
-            "NODE_OPTIONS": "--max-old-space-size=1024 --import="
+            "NODE_OPTIONS": f"--max-old-space-size={heap_mb} --import="
             + str(Path(__file__).with_name("verification_network_guard.mjs")),
             "AUTOFIX_RUNTIME_NETWORK_LOG": str(self.root / "network-denials.jsonl"),
             "TMPDIR": str(self.root / "tmp"),

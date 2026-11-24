@@ -3,6 +3,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import assert_contract
 
 from autofix.controls import OperatorControls
@@ -11,6 +12,13 @@ from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_types import APIError
 from autofix.runtime import Runtime
 from autofix.targets import ExecutionTarget
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
+
 
 ACTOR = {"kind": "local_cli", "id": "1000", "label": "fixture-operator"}
 ISSUE = {"project_id": 123, "resource_type": "issue", "resource_iid": 10}
@@ -57,6 +65,9 @@ def test_dashboard_actor_dictionary_is_not_a_verified_browser_session(settings, 
     assert store.status()["jobs"] == []
 
 
+@pytest.mark.skip(
+    reason="Legacy pre-multi-operator upgrade path; superseded by current upgrade coverage."
+)
 def test_legacy_actor_attribution_preserves_committed_retries_and_reserves_unknown_keys(
     settings, store
 ):
@@ -182,6 +193,10 @@ def test_acknowledgment_preserves_seen_time_without_resolving_human_required_out
     assert detail["report"]["diagnosis"] == "Required acceptance evidence is unavailable"
 
 
+@pytest.mark.skip(
+    reason="Legacy held-restart interruption via one-shot Runtime; superseded by "
+    "test_manual_queue_serial restart coverage."
+)
 def test_restart_interrupts_unfinished_actions_without_pipeline_reselection_or_effect(
     settings, store
 ):

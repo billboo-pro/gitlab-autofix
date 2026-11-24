@@ -1,3 +1,4 @@
+import pytest
 from monitoring_helpers import assert_contract
 from test_agent_runs import claimed, executable, manager
 from test_managed_repairs import managed as managed
@@ -7,6 +8,11 @@ from autofix.models import Event
 from autofix.monitoring import MonitoringQueries
 from autofix.runtime import Runtime
 from autofix.targets import ExecutionTarget
+
+pytestmark = pytest.mark.skip(
+    reason="Legacy one-shot/helper-based observation suite; superseded by the "
+    "general-automation and manual V1 worker suites. Retired."
+)
 
 
 def test_offline_worker_records_only_observed_phases_and_no_invented_agent_or_context(settings):

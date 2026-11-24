@@ -63,10 +63,13 @@ def configuration_digest(settings):
             for project in sorted(settings.projects.values(), key=lambda project: project.id)
         ],
         "dry_run": settings.dry_run,
+        "manual_banter": settings.manual_banter,
         "model": settings.model,
         "max_agents": settings.max_agents,
         "max_mr_attempts": settings.max_mr_attempts,
         "agent_memory_mb": settings.agent_memory_mb,
+        "check_memory_mb": getattr(settings, "check_memory_mb", 4096),
+        "agent_runtime_seconds": getattr(settings, "agent_runtime_seconds", 5400),
         "min_available_mb": settings.min_available_mb,
         "systemd_scope": settings.systemd_scope,
         "vitest_workers": settings.vitest_workers,
@@ -151,11 +154,13 @@ class ActivationGrant:
                 )
         if self.pipeline_statuses and (
             self.pipeline_statuses != ("failed",)
-            or set(self.events) != {"mr_fix"}
-            or set(self.target_classes) != {"pipeline_repair"}
+            or "mr_fix" not in self.events
+            or "mr_success" in self.events
+            or "pipeline_repair" not in self.target_classes
         ):
             raise AutomationError(
-                "invalid_authorization", "Failed-only grants require MR repair scope only"
+                "invalid_authorization",
+                "Failed-only MR scope requires failed mr_fix repair coverage without reporting",
             )
         if type(self.pipeline_switch) is not bool or (
             self.pipeline_switch and self.pipeline_statuses != ("failed",)
@@ -329,8 +334,11 @@ class Automation:
             return False
         state = self._state(connection)
         scope = json.loads(state["scope"] or "{}")
+        # Failed-pipeline scope constrains MR repair only; it must never gate issue work
+        # that carries no pipeline status in a mixed manual grant.
         if (
             scope.get("pipeline_statuses")
+            and event.kind == "mr_fix"
             and event.pipeline_status not in scope["pipeline_statuses"]
         ):
             return False
@@ -346,6 +354,21 @@ class Automation:
             and event.kind in scope.get("events", [])
             and source in scope.get("intake_sources", [])
         )
+
+    def admitted_sources(self, connection=None):
+        """Intake sources the current grant may admit; empty while disabled or unheld."""
+        if connection is None:
+            with self.store.snapshot() as current:
+                return self.admitted_sources(current)
+        if not self.enabled(connection):
+            return set()
+        scope = json.loads(self._state(connection)["scope"] or "{}")
+        if scope.get("coverage"):
+            sources = set()
+            for entry in scope["coverage"]:
+                sources |= set(entry["intake_sources"])
+            return sources
+        return set(scope.get("intake_sources", []))
 
     def work_enabled(self, connection=None):
         if connection is None:
@@ -532,7 +555,7 @@ class Automation:
     def requires_failed_jobs(self):
         with self.store.snapshot() as connection:
             return self.enabled(connection) and bool(
-                json.loads(self._state(connection)["scope"]).get("pipeline_statuses")
+                json.loads(self._state(connection)["scope"]).get("failure_jobs")
             )
 
     def require_failed_jobs(self, job, target, authorization, observations):
@@ -540,7 +563,7 @@ class Automation:
         with self.store.snapshot() as connection:
             self.require_execution(job, target, authorization=authorization, connection=connection)
             scope = json.loads(self._state(connection)["scope"])
-        if not scope.get("pipeline_statuses"):
+        if not scope.get("failure_jobs"):
             return
         mappings = [
             entry
@@ -629,6 +652,7 @@ class Automation:
         scope = json.loads(state["scope"])
         if (
             scope.get("pipeline_statuses")
+            and job.event.kind == "mr_fix"
             and target is not None
             and (target.kind != "pipeline_repair" or target.pipeline_status != "failed")
         ):

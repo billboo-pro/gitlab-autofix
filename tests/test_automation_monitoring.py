@@ -60,7 +60,7 @@ def test_two_operators_have_symmetric_authenticated_hold_without_http_enable(set
 def test_source_monitoring_contract_and_policy_schema_are_locally_valid():
     root = Path(__file__).resolve().parents[1]
     validate = runpy.run_path(str(root / "scripts/validate_monitoring_contract.py"))["validate"]
-    assert validate()[0] == 22
+    assert validate()[0] == 23
     backend = (root / "docs/v2-monitoring-openapi.json").read_bytes()
     frontend = (
         root.parent / "gitlab-autofix-frontend/docs/v2-monitoring-openapi.json"

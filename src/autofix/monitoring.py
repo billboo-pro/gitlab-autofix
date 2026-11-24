@@ -381,6 +381,68 @@ class MonitoringQueries:
             item.pop("same_project")
         return result
 
+    def ready_issues(self, project_id, values=None):
+        if project_id not in self.settings.projects or not integer_id(project_id):
+            raise APIError(404, "project_not_found", "Choose a configured project.")
+        values = dict(values or {})
+        if set(values) - {"page"}:
+            raise APIError(422, "invalid_fields", "Ready-issue lists accept only a page number.")
+        page = values.get("page", "1")
+        if not re.fullmatch(r"[0-9]+", str(page)) or not 1 <= int(page) <= 100:
+            raise APIError(422, "invalid_fields", "Choose a ready-issue page from 1 to 100.")
+        empty = {
+            "items": [],
+            "page": int(page),
+            "page_size": 10,
+            "next_page": None,
+            "owner_id": self.settings.user_id,
+            "availability": "unavailable",
+            "stale": True,
+            "reason": "Automation is held; no GitLab inventory has been observed.",
+            "gitlab_observed_at": None,
+            "observed_at": timestamp(now=True),
+        }
+        inventory = getattr(self.runtime, "ready_issues", None)
+        result = inventory.snapshot(project_id, int(page)) if inventory else empty
+        for item in result["items"]:
+            jobs = self.jobs(
+                {
+                    "project_id": project_id,
+                    "resource_type": "issue",
+                    "resource_iid": item["issue_iid"],
+                    "limit": 1,
+                }
+            )["items"]
+            item["job"] = jobs[0] if jobs else None
+            held = not self.runtime or not self.runtime.automation.enabled()
+            reason = (
+                "Automation is held."
+                if held
+                else "Pipeline automation is Off."
+                if not self.runtime.automation.work_enabled()
+                else "Issue metadata is stale."
+                if result["stale"]
+                else None
+            )
+            if reason is None:
+                event = Event(
+                    "issue_fix",
+                    project_id,
+                    item["issue_iid"],
+                    branch=f"fix/issue-{item['issue_iid']}",
+                )
+                target = ExecutionTarget(
+                    project_id,
+                    f"fix/issue-{item['issue_iid']}",
+                    self.settings.projects[project_id].default_branch,
+                    "issue_new",
+                )
+                if not self.runtime.automation.covers_target(event, target):
+                    reason = "No qualified manual rule covers this issue."
+            item["can_run"] = reason is None
+            item["run_block_reason"] = reason
+        return result
+
     def _health(self, connection):
         counts = dict(
             connection.execute(

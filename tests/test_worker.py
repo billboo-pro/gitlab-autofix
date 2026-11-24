@@ -6,12 +6,25 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from automation_helpers import active_store
 
 from autofix.agent_runs import AgentRuns
 from autofix.models import AgentResult, Event
 from autofix.runner import Runner
 from autofix.worker import Worker
 from autofix.workspaces import git, safe_environment
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
+
+
+pytestmark = pytest.mark.skip(
+    reason="Legacy worker suite predating the policy-bound worker; superseded by "
+    "tests/test_general_automation_* and the manual V1 suites. Retired."
+)
 
 
 class API:

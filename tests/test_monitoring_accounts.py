@@ -3,6 +3,7 @@ import sqlite3
 from dataclasses import replace
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import sign_in
 from test_monitoring_storage import legacy_database
 from werkzeug.security import generate_password_hash
@@ -15,6 +16,13 @@ from autofix.monitoring_app import create_monitoring_app
 from autofix.monitoring_types import APIError
 from autofix.observation import ExecutionObservation
 from autofix.store import Store
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
+
 
 PASSWORD = "owned-account-fixture-password"
 
@@ -84,7 +92,7 @@ def test_single_account_upgrade_preserves_owner_sessions_history_and_budget(sett
             ),
         )
 
-    upgraded = Store(settings.db_path)
+    upgraded = Store.upgrade(settings.db_path)
     authentication = BrowserAuthentication(upgraded)
     assert authentication.require(token).operator == {"id": owner_id, "username": "owner"}
     assert login(authentication, "owner").operator["id"] == owner_id

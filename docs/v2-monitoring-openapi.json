@@ -86,6 +86,15 @@
         "responses": {"200": {"description": "Owned MR snapshot", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/OwnedMergeRequestPage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/projects/{project_id}/ready-issues": {
+      "parameters": [{"$ref": "#/components/parameters/ProjectId"}],
+      "get": {
+        "operationId": "list_ready_issues", "tags": ["Monitoring"], "summary": "Ready open issue snapshots for the configured owner",
+        "description": "Shared bounded metadata cache for open issues assigned to the configured Automation Owner and labelled ready-for-agent. Only enabled execution adapters may refresh GitLab metadata; held requests return stale cached or unavailable data without outbound reads. Browser polling does not multiply upstream requests. Issue membership, readiness and can_run are observations, not execution authority; controls recheck scope and targets. No GitLab credentials or raw response objects are exposed.",
+        "parameters": [{"name": "page", "in": "query", "schema": {"type": "integer", "minimum": 1, "maximum": 100, "default": 1}}],
+        "responses": {"200": {"description": "Ready issue snapshot", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ReadyIssuePage"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/jobs": {
       "get": {
         "operationId": "list_jobs", "tags": ["Jobs"], "summary": "Filtered history, queued/running jobs or attention items",
@@ -319,6 +328,27 @@
         "required": ["items", "page", "page_size", "next_page", "owner_id", "availability", "stale", "reason", "gitlab_observed_at", "observed_at"],
         "properties": {
           "items": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/OwnedMergeRequest"}},
+          "page": {"type": "integer", "minimum": 1, "maximum": 100}, "page_size": {"const": 10}, "next_page": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 100}, {"type": "null"}]},
+          "owner_id": {"$ref": "#/components/schemas/NullableId"}, "availability": {"type": "string", "enum": ["available", "cached", "unavailable"]},
+          "stale": {"type": "boolean"}, "reason": {"$ref": "#/components/schemas/NullableText"}, "gitlab_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}
+        }
+      },
+      "ReadyIssue": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "issue_iid", "title", "assigned_owner_id", "readiness", "updated_at", "web_url", "job", "can_run", "run_block_reason"],
+        "properties": {
+          "project_id": {"$ref": "#/components/schemas/IntegerId"}, "issue_iid": {"$ref": "#/components/schemas/IntegerId"},
+          "title": {"type": "string", "maxLength": 512}, "assigned_owner_id": {"$ref": "#/components/schemas/NullableId"},
+          "readiness": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
+          "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "web_url": {"type": "string", "format": "uri", "maxLength": 4096},
+          "job": {"anyOf": [{"$ref": "#/components/schemas/JobSummary"}, {"type": "null"}]}, "can_run": {"type": "boolean"}, "run_block_reason": {"$ref": "#/components/schemas/NullableText"}
+        }
+      },
+      "ReadyIssuePage": {
+        "type": "object", "additionalProperties": false,
+        "required": ["items", "page", "page_size", "next_page", "owner_id", "availability", "stale", "reason", "gitlab_observed_at", "observed_at"],
+        "properties": {
+          "items": {"type": "array", "maxItems": 10, "items": {"$ref": "#/components/schemas/ReadyIssue"}},
           "page": {"type": "integer", "minimum": 1, "maximum": 100}, "page_size": {"const": 10}, "next_page": {"anyOf": [{"type": "integer", "minimum": 1, "maximum": 100}, {"type": "null"}]},
           "owner_id": {"$ref": "#/components/schemas/NullableId"}, "availability": {"type": "string", "enum": ["available", "cached", "unavailable"]},
           "stale": {"type": "boolean"}, "reason": {"$ref": "#/components/schemas/NullableText"}, "gitlab_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}

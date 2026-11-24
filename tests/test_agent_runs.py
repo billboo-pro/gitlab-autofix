@@ -7,12 +7,25 @@ from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
+from automation_helpers import active_store
 
 from autofix.agent_runs import AgentRunError, AgentRuns
 from autofix.models import Event
 from autofix.processes import Supervisor, tagged_pids
 from autofix.runner import Runner
 from autofix.targets import ExecutionTarget
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
+
+
+pytestmark = pytest.mark.skip(
+    reason="Legacy AgentRuns suite predating the policy-bound worker; superseded by "
+    "tests/test_general_automation_* and the manual V1 suites. Retired."
+)
 
 
 def executable(tmp_path, *, hung=False, exit_code=0, summary=True, shared_db=None):

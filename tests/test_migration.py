@@ -1,8 +1,17 @@
 import json
 import sqlite3
 
+import pytest
+from automation_helpers import active_store
+
 from autofix.models import Event
 from autofix.store import Store
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_legacy_upgrade_preserves_job_evidence_and_removes_delivery_table(tmp_path):
@@ -32,7 +41,7 @@ def test_legacy_upgrade_preserves_job_evidence_and_removes_delivery_table(tmp_pa
     )
     connection.commit()
     connection.close()
-    store = Store(path)
+    store = Store.upgrade(path)
     assert store.report(1)["root_cause"] == "bad check"
     assert store.report(1)["fix_applied"] == "corrected validation"
     assert store.status()["jobs"][0]["status"] == "published"
@@ -62,14 +71,16 @@ def test_report_history_does_not_nest_previous_histories(store):
 
 def test_existing_issue_repair_history_is_backfilled_to_mr(tmp_path):
     path = tmp_path / "history.sqlite3"
-    store = Store(path)
-    store.enqueue(Event("issue_fix", 123, 10, branch="fix/existing"), "one")
-    job = store.claim()
-    store.finish(job, "published", {"mr_iid": 45, "attempted_solutions": ["corrected validation"]})
+    with active_store(Store.upgrade(path)) as store:
+        store.enqueue(Event("issue_fix", 123, 10, branch="fix/existing"), "one")
+        job = store.claim()
+        store.finish(
+            job, "published", {"mr_iid": 45, "attempted_solutions": ["corrected validation"]}
+        )
     with store.connect() as connection:
         connection.execute("DELETE FROM meta WHERE key='schema:3'")
         connection.execute("UPDATE jobs SET target_resource=NULL")
-    upgraded = Store(path)
+    upgraded = Store.upgrade(path)
     history = upgraded.history("mr:123:45", job.id + 1)
     assert history[0]["id"] == job.id
     assert history[0]["result"]["attempted_solutions"] == ["corrected validation"]

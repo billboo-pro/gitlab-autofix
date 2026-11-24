@@ -9,6 +9,7 @@ from requests.adapters import HTTPAdapter
 from urllib3.util.retry import Retry
 
 from autofix.models import Identity, Project
+from autofix.rules import label_names
 
 
 class GitLabError(RuntimeError):
@@ -169,6 +170,99 @@ class GitLab:
             )
             if continuation is not None and (continuation != page + 1 or continuation > 100):
                 raise GitLabError("Owned MR inventory exceeds its pagination bound")
+            return {"items": result, "next_page": continuation}
+        finally:
+            session.close()
+
+    def ready_issues(self, project_id, owner_id, *, page=1, deadline):
+        """One bounded read-only ready-issue inventory page, never an execution effect."""
+        if (
+            type(project_id) is not int
+            or project_id < 1
+            or type(owner_id) is not int
+            or owner_id < 1
+            or type(page) is not int
+            or not 1 <= page <= 100
+        ):
+            raise GitLabError("Ready issue inventory requires explicit bounded identifiers")
+        session = requests.Session()
+        session.trust_env = False
+        session.headers.update({"PRIVATE-TOKEN": self.token, "Accept": "application/json"})
+        session.mount("https://", HTTPAdapter(max_retries=0))
+        total = 0
+
+        def metadata(path, **params):
+            nonlocal total
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or total >= 2 * 1024**2:
+                raise GitLabError("Ready issue metadata budget reached")
+            response = None
+            try:
+                response = session.get(
+                    f"{self.url}/api/v4/{path}",
+                    params=params,
+                    stream=True,
+                    allow_redirects=False,
+                    timeout=(min(3, remaining), min(3, remaining)),
+                    verify=True,
+                )
+                if response.status_code != 200:
+                    raise GitLabError("Ready issue metadata read failed", response.status_code)
+                body = bytearray()
+                while True:
+                    room = min(512 * 1024 - len(body), 2 * 1024**2 - total)
+                    if room <= 0 or time.monotonic() >= deadline:
+                        raise GitLabError("Ready issue metadata budget reached")
+                    chunk = response.raw.read(min(8192, room), decode_content=True)
+                    if not chunk:
+                        break
+                    body.extend(chunk)
+                    total += len(chunk)
+                return json.loads(body), response.headers.get("X-Next-Page")
+            except (requests.RequestException, ValueError, UnicodeError, RecursionError, OSError):
+                raise GitLabError("Ready issue metadata is unavailable or invalid") from None
+            finally:
+                if response is not None:
+                    response.close()
+
+        try:
+            rows, next_page = metadata(
+                f"projects/{project_id}/issues",
+                assignee_id=owner_id,
+                labels="ready-for-agent",
+                state="opened",
+                scope="all",
+                per_page=10,
+                page=page,
+                order_by="updated_at",
+                sort="desc",
+            )
+            if not isinstance(rows, list) or len(rows) > 10:
+                raise GitLabError("Ready issue inventory returned an invalid page")
+            result = []
+            for row in rows:
+                if (
+                    not isinstance(row, dict)
+                    or row.get("project_id") != project_id
+                    or row.get("state") not in {"opened", "open"}
+                    or type(row.get("iid")) is not int
+                    or row["iid"] < 1
+                    or not isinstance(row.get("assignees"), list)
+                    or not any(
+                        isinstance(item, dict) and item.get("id") == owner_id
+                        for item in row["assignees"]
+                    )
+                    or "ready-for-agent" not in label_names(row.get("labels", []))
+                ):
+                    raise GitLabError("Ready issue inventory identity mismatch")
+                result.append(row)
+            continuation = (
+                int(next_page)
+                if next_page and next_page.isdecimal()
+                else (page + 1 if next_page is None and len(rows) == 10 else None)
+            )
+            if continuation is not None and (continuation != page + 1 or continuation > 100):
+                raise GitLabError("Ready issue inventory exceeds its pagination bound")
             return {"items": result, "next_page": continuation}
         finally:
             session.close()

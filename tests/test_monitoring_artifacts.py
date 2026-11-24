@@ -2,12 +2,19 @@ import struct
 import zlib
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import assert_contract
 
 from autofix.models import Event
 from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_types import APIError
 from autofix.observation import ExecutionObservation
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_only_registered_job_owned_display_safe_evidence_is_available(settings, store):

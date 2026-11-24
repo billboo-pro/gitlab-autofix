@@ -14,8 +14,9 @@ from autofix.intake import Intake
 from autofix.models import Event, Identity
 from autofix.owned_merge_requests import OwnedMergeRequests
 from autofix.processes import available_memory_mb
+from autofix.ready_issues import ReadyIssues
 from autofix.release import release_identity
-from autofix.release_qualification import MRReleaseQualification
+from autofix.release_qualification import ManualBanterQualification, MRReleaseQualification
 from autofix.store import Store
 from autofix.worker import Worker
 
@@ -49,7 +50,9 @@ class Runtime:
         self.offline_user_id = offline_user_id
         bound_qualification = getattr(qualifier, "__self__", None)
         self._release_qualification = (
-            MRReleaseQualification(settings)
+            (ManualBanterQualification if settings.manual_banter else MRReleaseQualification)(
+                settings
+            )
             if qualifier is None
             else bound_qualification
             if isinstance(bound_qualification, MRReleaseQualification)
@@ -91,6 +94,7 @@ class Runtime:
         self._shutdown_lock = threading.RLock()
         self._shutdown_held = False
         self.owned_merge_requests = OwnedMergeRequests(settings, self.inventory_context)
+        self.ready_issues = ReadyIssues(settings, self.inventory_context)
 
     def inventory_context(self):
         """Only already admitted execution adapters may supply read-only MR metadata."""

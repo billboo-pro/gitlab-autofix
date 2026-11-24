@@ -173,25 +173,7 @@ class MRReleaseQualification:
         ):
             raise refused("evidence_identity_mismatch")
 
-    def qualify(self, request):
-        try:
-            VerificationRuntimes(self.settings).validate()
-        except VerificationRuntimeError:
-            raise refused("execution_runtime_required") from None
-        manifest = self._manifest()
-        policies = self._policies()
-        binding = {
-            "release_id": manifest.sha256,
-            "config_digest": configuration_digest(self.settings),
-            "policy_digest": policies.digest,
-            "automation_owner_id": self.settings.user_id,
-            "model": self.settings.model,
-        }
-        if any(
-            request.get(key) != binding[key]
-            for key in ("release_id", "config_digest", "policy_digest")
-        ):
-            raise refused("identity_mismatch")
+    def _assert_supported_runtime(self):
         if (
             self.settings.max_agents != 1
             or self.settings.dry_run
@@ -200,6 +182,8 @@ class MRReleaseQualification:
             or self.settings.vitest_workers != 1
         ):
             raise refused("unsupported_activation_mode")
+
+    def _assert_packaged_pair(self, manifest):
         root = Path(self.settings.release_manifest_file).parent
         configuration = release_configuration(self.settings.monitoring_private_origin)
         if (
@@ -223,6 +207,28 @@ class MRReleaseQualification:
             verify_installed_backend(self.package_dir, wheel)
         except (ArtifactError, ManifestError, KeyError, StopIteration, OSError):
             raise refused("release_artifact_mismatch") from None
+
+    def qualify(self, request):
+        try:
+            VerificationRuntimes(self.settings).validate()
+        except VerificationRuntimeError:
+            raise refused("execution_runtime_required") from None
+        manifest = self._manifest()
+        policies = self._policies()
+        binding = {
+            "release_id": manifest.sha256,
+            "config_digest": configuration_digest(self.settings),
+            "policy_digest": policies.digest,
+            "automation_owner_id": self.settings.user_id,
+            "model": self.settings.model,
+        }
+        if any(
+            request.get(key) != binding[key]
+            for key in ("release_id", "config_digest", "policy_digest")
+        ):
+            raise refused("identity_mismatch")
+        self._assert_supported_runtime()
+        self._assert_packaged_pair(manifest)
         ready = self._record(request.get("readiness_ref"))
         reconciled = self._record(request.get("reconciliation_ref"))
         self._binding(ready, binding, "mr-only-readiness")
@@ -404,6 +410,94 @@ class MRReleaseQualification:
             pipeline_statuses=("failed",),
             failure_jobs=tuple(jobs),
             pipeline_switch=True,
+        )
+        grant.validate(request)
+        return grant
+
+
+class ManualBanterQualification(MRReleaseQualification):
+    """Manual-only Banter V1 grant: operator-confirmed issues and failed MRs.
+
+    Reuses the packaged-pair/artifact/policy binding of the MR-only reader, but
+    requires manual-only intake, issue delivery coverage and failed-only MR
+    repair. The human gate is the authenticated Queue-fix admission action, not
+    a policy acceptance gate (a non-empty ``human_gates`` list blocks publication,
+    and V1 delivers after Required Checks pass). Webhook delivery is never admitted.
+    """
+
+    MANUAL_EVENTS = frozenset({"mr_fix", "issue_fix"})
+    MANUAL_TARGETS = frozenset({"pipeline_repair", "issue_new", "issue_existing"})
+
+    def qualify(self, request):
+        try:
+            VerificationRuntimes(self.settings).validate()
+        except VerificationRuntimeError:
+            raise refused("execution_runtime_required") from None
+        manifest = self._manifest()
+        policies = self._policies()
+        binding = {
+            "release_id": manifest.sha256,
+            "config_digest": configuration_digest(self.settings),
+            "policy_digest": policies.digest,
+            "automation_owner_id": self.settings.user_id,
+            "model": self.settings.model,
+        }
+        if any(
+            request.get(key) != binding[key]
+            for key in ("release_id", "config_digest", "policy_digest")
+        ):
+            raise refused("identity_mismatch")
+        self._assert_supported_runtime()
+        self._assert_packaged_pair(manifest)
+        ready = self._record(request.get("readiness_ref"))
+        reconciled = self._record(request.get("reconciliation_ref"))
+        self._binding(ready, binding, "manual-banter-readiness")
+        self._binding(reconciled, binding, "manual-banter-reconciliation")
+        for record in (ready, reconciled):
+            if (
+                record.get("approved") is not True
+                or type(record.get("approved_by_uid")) is not int
+                or record["approved_by_uid"] != os.getuid()
+            ):
+                raise refused("owner_review_required")
+        if (
+            reconciled.get("unresolved_effects") is not False
+            or reconciled.get("historical_work_kept_held") is not True
+        ):
+            raise refused("reconciliation_required")
+        coverage = policies.coverage()
+        events, targets = set(), set()
+        if not coverage:
+            raise refused("manual_banter_policy_required")
+        for entry in coverage:
+            events |= set(entry["event_classes"])
+            targets |= set(entry["target_classes"])
+            if (
+                list(entry["intake_sources"]) != ["manual"]
+                or not entry["event_classes"]
+                or set(entry["event_classes"]) - self.MANUAL_EVENTS
+                or set(entry["target_classes"]) - self.MANUAL_TARGETS
+                or "pipeline_report" in entry["target_classes"]
+            ):
+                raise refused("manual_banter_policy_required")
+        if events != self.MANUAL_EVENTS or targets - self.MANUAL_TARGETS:
+            # V1 must cover both ready issues and failed-MR repair; reporting stays out.
+            raise refused("manual_banter_coverage_required")
+        grant = ActivationGrant(
+            request["runtime_id"],
+            binding["release_id"],
+            binding["config_digest"],
+            binding["policy_digest"],
+            self.settings.user_id,
+            tuple(sorted({entry["project_id"] for entry in coverage})),
+            ("mr_fix", "issue_fix"),
+            ("manual",),
+            ("pipeline_repair", "issue_new", "issue_existing"),
+            worker_controlled=True,
+            coverage=coverage,
+            pipeline_statuses=("failed",),
+            failure_jobs=(),
+            pipeline_switch=False,
         )
         grant.validate(request)
         return grant

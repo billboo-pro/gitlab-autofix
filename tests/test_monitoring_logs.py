@@ -2,12 +2,19 @@ import json
 from dataclasses import replace
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import assert_contract
 
 from autofix.models import Event
 from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_types import APIError
 from autofix.observation import ExecutionObservation
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_incremental_logs_are_redacted_byte_bounded_and_generation_scoped(settings, store):

@@ -274,6 +274,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     def list_owned_merge_requests(project_id):
         return jsonify(queries.owned_merge_requests(project_id, parameters()))
 
+    @app.get(PREFIX + "/projects/<int:project_id>/ready-issues")
+    def list_ready_issues(project_id):
+        return jsonify(queries.ready_issues(project_id, parameters()))
+
     @app.get(PREFIX + "/projects/<int:project_id>/merge-requests/<int:mr_iid>/attempt-budget")
     def get_attempt_budget(project_id, mr_iid):
         return jsonify(queries.budget(project_id, mr_iid))

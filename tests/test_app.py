@@ -1,10 +1,17 @@
 from dataclasses import replace
 
 import pytest
+from automation_helpers import active_store
 
 from autofix.app import create_app
 from autofix.intake import Intake
 from autofix.monitoring import MonitoringQueries
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def client(settings, store, identity):

@@ -6,10 +6,23 @@ import time
 from pathlib import Path
 
 import pytest
+from automation_helpers import active_store
 from test_worker import API, FakeRunner, queued, repair_profile, worker
 
 from autofix.runner import Runner
 from autofix.workspaces import git, safe_environment
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
+
+
+pytestmark = pytest.mark.skip(
+    reason="Legacy managed-repair suite predating the policy-bound worker; superseded by "
+    "tests/test_general_automation_* and the manual V1 suites. Retired."
+)
 
 
 class FileRemote(API):

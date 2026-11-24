@@ -1,6 +1,7 @@
 from dataclasses import replace
 
 import pytest
+from automation_helpers import active_store
 from monitoring_helpers import assert_contract, sign_in
 from test_monitoring_auth import ORIGIN, PASSWORD
 
@@ -8,6 +9,12 @@ from autofix.browser_auth import BrowserAuthentication
 from autofix.controls import OperatorControls
 from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_app import create_monitoring_app
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 @pytest.mark.parametrize("resource_type", [None, True, 0, "", "unknown", [], {}, ["issue"]])

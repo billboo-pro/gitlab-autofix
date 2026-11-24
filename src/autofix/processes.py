@@ -134,6 +134,7 @@ class ProcessResult:
     output: str
     peak_mb: int
     cancelled: bool = False
+    timed_out: bool = False
 
 
 class Supervisor:
@@ -173,6 +174,7 @@ class Supervisor:
         on_exit=None,
         on_output=None,
         launch_admission=None,
+        max_seconds: float | None = None,
     ) -> ProcessResult:
         admission = launch_admission() if launch_admission else nullcontext()
         with admission as permit:
@@ -188,6 +190,7 @@ class Supervisor:
                 on_start=on_start,
                 on_exit=on_exit,
                 on_output=on_output,
+                max_seconds=max_seconds,
             )
             if permit is not None:
                 permit.complete()
@@ -207,6 +210,7 @@ class Supervisor:
         on_start=None,
         on_exit=None,
         on_output=None,
+        max_seconds: float | None = None,
     ) -> ProcessResult:
         if self.scoped:
             properties = ["--property=MemoryAccounting=yes"]
@@ -242,7 +246,9 @@ class Supervisor:
         peak_mb = 0
         peak_file = None
         cancelled = False
+        timed_out = False
         sample_at = 0.0
+        deadline = time.monotonic() + max_seconds if max_seconds is not None else None
         selector = selectors.DefaultSelector()
         selector.register(process.stdout, selectors.EVENT_READ)
         written = 0
@@ -301,6 +307,12 @@ class Supervisor:
                     if stop.is_set():
                         cancelled = True
                         break
+                    if deadline is not None and now >= deadline:
+                        # A wall-clock cap cannot distinguish productive work from a hang;
+                        # it is a queue-blocking safety net, reported for human review.
+                        timed_out = True
+                        cancelled = True
+                        break
                 # Cleanup runs on normal completion too, before waiting for inherited pipes.
                 finalize()
                 process.wait(timeout=5)
@@ -324,7 +336,11 @@ class Supervisor:
                 process.kill()
                 process.wait(timeout=5)
         return ProcessResult(
-            process.returncode, output.decode(errors="replace"), peak_mb, cancelled
+            process.returncode,
+            output.decode(errors="replace"),
+            peak_mb,
+            cancelled,
+            timed_out,
         )
 
     def cleanup(self, marker: str, process=None) -> None:

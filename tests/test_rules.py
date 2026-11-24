@@ -1,7 +1,14 @@
 import pytest
+from automation_helpers import active_store
 
 from autofix.intake import Intake
 from autofix.rules import InvalidEvent, decide, identifier, issue_ready
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 @pytest.mark.parametrize(

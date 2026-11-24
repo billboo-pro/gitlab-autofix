@@ -687,8 +687,10 @@ class RepairChecks:
     def __init__(self, settings: Settings, *, observation=None, supervisor=None):
         self.settings = settings
         self.observation = observation
+        check_mb = getattr(settings, "check_memory_mb", 4096)
+        ceiling = settings.agent_memory_mb or check_mb
         self.supervisor = supervisor or Supervisor(
-            settings.systemd_scope, min(settings.agent_memory_mb or 2048, 2048)
+            settings.systemd_scope, min(ceiling, check_mb) if check_mb else 0
         )
 
     def run(
@@ -727,11 +729,12 @@ class RepairChecks:
         command_count = 0
         runner_versions = {}
         env = safe_environment()
+        check_heap = max(1024, (getattr(self.settings, "check_memory_mb", 4096) or 4096) - 1024)
         env.update(
             {
                 "CI": "1",
                 "NODE_ENV": "test",
-                "NODE_OPTIONS": "--max-old-space-size=1024",
+                "NODE_OPTIONS": f"--max-old-space-size={check_heap}",
                 "VITEST_MAX_FORKS": "1",
                 "VITEST_MIN_FORKS": "1",
                 "VITEST_MAX_THREADS": "1",
@@ -741,7 +744,7 @@ class RepairChecks:
         if database:
             env = checked_environment({**env, **database.environment})
         if execution_runtime is not None:
-            env.update(execution_runtime.check_environment())
+            env.update(execution_runtime.check_environment(heap_mb=check_heap))
 
         def run_command(argv, record, *, capture=False):
             nonlocal command_count
@@ -784,6 +787,13 @@ class RepairChecks:
                         "peak_memory_mb": result.peak_mb,
                         "canceled": result.cancelled,
                     }
+                )
+                log.info(
+                    "Worker check job=%s exit=%s peak_memory_mb=%s canceled=%s",
+                    job.id,
+                    result.returncode,
+                    result.peak_mb,
+                    result.cancelled,
                 )
                 if execution_runtime is not None:
                     execution_runtime.verify()

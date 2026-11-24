@@ -17,9 +17,10 @@ from dataclasses import dataclass
 
 from autofix.automation import AutomationError
 from autofix.browser_auth import BrowserAuthentication, BrowserSession
-from autofix.models import Event, Job
+from autofix.models import Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope, tagged_pids
+from autofix.rules import issue_ready
 from autofix.security_audit import (
     AuditError,
     AuditEvent,
@@ -28,6 +29,7 @@ from autofix.security_audit import (
     canonical_uuid,
     safe_reason,
 )
+from autofix.targets import eligible_mr
 
 log = logging.getLogger(__name__)
 
@@ -336,7 +338,32 @@ class OperatorControls:
 
     def _select_event(self, data):
         project_id, iid = data["project_id"], data["resource_iid"]
+        owner = (
+            Identity(self.settings.user_id, "configured-owner")
+            if type(self.settings.user_id) is int and self.settings.user_id > 0
+            else None
+        )
         if data["resource_type"] == "issue":
+            # Recheck readiness at admission, not only at execution. Owner/readiness
+            # filtering stays server-side; the browser supplies identifiers only.
+            if self.api is not None and owner is not None:
+                try:
+                    issue = self.api.issue(project_id, iid)
+                except APIError:
+                    raise
+                except Exception:
+                    raise APIError(
+                        503,
+                        "dependency_unavailable",
+                        "Issue readiness is temporarily unavailable.",
+                    ) from None
+                if not issue_ready(issue, owner):
+                    raise APIError(
+                        409,
+                        "issue_not_ready",
+                        "The issue is not open, assigned to the Automation Owner "
+                        "and labelled ready-for-agent.",
+                    )
             return Event("issue_fix", project_id, iid, branch=f"fix/issue-{iid}")
         if self.api is None:
             raise APIError(
@@ -344,6 +371,12 @@ class OperatorControls:
             )
         try:
             mr = self.api.mr(project_id, iid)
+            if owner is not None and not eligible_mr(mr, project_id, owner.id):
+                raise APIError(
+                    409,
+                    "mr_not_eligible",
+                    "The MR is closed, forked or not authored by the Automation Owner.",
+                )
             pipelines = self.api.mr_pipelines(project_id, iid)
             selected = max(pipelines, key=lambda item: int(item["id"])) if pipelines else None
             if selected is None:

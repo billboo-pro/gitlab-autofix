@@ -1,9 +1,18 @@
 import json
 from concurrent.futures import ThreadPoolExecutor
 
-from autofix.models import Event, Job
+import pytest
+from automation_helpers import active_store
+
+from autofix.models import Event
 from autofix.store import Store
 from autofix.targets import ExecutionTarget
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_pending_pipeline_coalesces_and_claim_survives_restart(store):
@@ -16,9 +25,11 @@ def test_pending_pipeline_coalesces_and_claim_survives_restart(store):
 
 
 def test_pipeline_claim_is_atomic_even_for_different_statuses(store):
-    jobs = [Job(i, str(i), Event("mr_fix", 123, 45, 900)) for i in range(1, 9)]
+    event = Event("mr_fix", 123, 45, 900)
+    assert store.enqueue_pipeline(event)
+    job = store.claim()
     with ThreadPoolExecutor(max_workers=8) as pool:
-        claims = list(pool.map(store.claim_pipeline, jobs))
+        claims = list(pool.map(store.claim_pipeline, [job] * 8))
     assert sum(claims) == 1
     assert not store.enqueue_pipeline(Event("mr_success", 123, 45, 900))
 

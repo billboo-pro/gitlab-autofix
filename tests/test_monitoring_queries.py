@@ -1,8 +1,16 @@
+import pytest
+from automation_helpers import active_store
 from monitoring_helpers import CONTRACT, assert_contract, sign_in
 from test_monitoring_auth import ORIGIN, authenticated_app
 
 from autofix.models import Event
 from autofix.targets import ExecutionTarget
+
+
+@pytest.fixture
+def store(store):
+    with active_store(store) as active:
+        yield active
 
 
 def test_job_polling_pages_are_newest_first_date_bounded_and_filter_bound(
