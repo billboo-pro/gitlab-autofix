@@ -9,7 +9,7 @@ import os
 import re
 from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
 from autofix.models import Identity, Job
 from autofix.repair_checks import RepairError, RepairProfile, RequiredCheck, relative_path
@@ -104,7 +104,25 @@ class PolicyRule:
             raise RepairError("Standing checks must be a bounded explicit list")
         checks = []
         for item in data["checks"]:
-            _object(item, {"kind", "path", "minimum_cases", "create"})
+            allowed = {"kind", "path", "minimum_cases", "create", "required_if_changed"}
+            if (
+                not isinstance(item, dict)
+                or set(item) - allowed
+                or not {"kind", "path", "minimum_cases", "create"} <= set(item)
+            ):
+                raise RepairError("Standing check has missing or unsupported fields")
+            required_if_changed = ()
+            if "required_if_changed" in item:
+                required_if_changed = _list(item["required_if_changed"], 32, empty=True)
+                if any(
+                    len(pattern) > 255
+                    or pattern.startswith(("/", "-"))
+                    or "\\" in pattern
+                    or any(ord(char) < 32 for char in pattern)
+                    or ".." in PurePosixPath(pattern).parts
+                    for pattern in required_if_changed
+                ):
+                    raise RepairError("Required check change selector is unsafe")
             path = relative_path(item["path"])
             if (
                 len(path) > 512
@@ -133,7 +151,15 @@ class PolicyRule:
                 raise RepairError("Web-unit check requires the supported apps/web runner layout")
             if item["create"] and not any(fnmatchcase(path, value) for value in changes):
                 raise RepairError("Required check creation exceeds standing changed-file scope")
-            checks.append(RequiredCheck(item["kind"], path, item["minimum_cases"], item["create"]))
+            checks.append(
+                RequiredCheck(
+                    item["kind"],
+                    path,
+                    item["minimum_cases"],
+                    item["create"],
+                    required_if_changed,
+                )
+            )
         if len({(check.kind, check.path) for check in checks}) != len(checks):
             raise RepairError("Standing check selectors are ambiguous")
         reporting = targets == ("pipeline_report",)

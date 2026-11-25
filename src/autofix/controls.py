@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from autofix.automation import AutomationError
 from autofix.browser_auth import BrowserAuthentication, BrowserSession
+from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
 from autofix.models import Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope, tagged_pids
@@ -390,6 +391,33 @@ class OperatorControls:
             if not isinstance(mr.get("source_branch"), str) or not mr["source_branch"]:
                 raise ValueError("Missing observed branch")
             status = selected["status"]
+            # Reclassify the exact selected pipeline at admission. A review-gate failure is
+            # only admissible in explicit review-remediation mode; infrastructure/unknown
+            # failures are never auto-fix targets.
+            if status == "failed" and callable(getattr(self.api, "failed_jobs", None)):
+                assessment = classify_pipeline(self.api, project_id, int(selected["id"]))
+                if assessment.classification == REVIEW_FAILURE:
+                    if not self.settings.review_remediation:
+                        raise APIError(
+                            409,
+                            "review_remediation_required",
+                            "The latest pipeline failed the review gate; review remediation "
+                            "is not enabled.",
+                        )
+                    project = self.settings.projects.get(project_id)
+                    if project is None or not project.reviewer_user_ids:
+                        raise APIError(
+                            409,
+                            "reviewer_required",
+                            "Review remediation requires configured reviewer user IDs.",
+                        )
+                elif assessment.classification != CODE_FAILURE:
+                    raise APIError(
+                        409,
+                        "pipeline_failure_not_repairable",
+                        "The latest pipeline failure is infrastructure or unrecognized; "
+                        "review is required.",
+                    )
             return Event(
                 "mr_success" if status == "success" else "mr_fix",
                 project_id,

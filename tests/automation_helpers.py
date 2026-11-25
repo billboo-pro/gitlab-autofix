@@ -88,6 +88,19 @@ class FixtureAPI:
     def mr_pipelines(self, project, iid):
         return [{"id": 900, "status": "failed", "sha": "c" * 40}]
 
+    def failed_jobs(self, project, pipeline_id):
+        return {
+            "jobs": [
+                {
+                    "name": "banter:verify",
+                    "status": "failed",
+                    "allow_failure": False,
+                    "failure_reason": None,
+                }
+            ],
+            "bridges": [],
+        }
+
 
 class FixtureRuns:
     def close(self):

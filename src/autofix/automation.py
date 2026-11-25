@@ -64,6 +64,7 @@ def configuration_digest(settings):
         ],
         "dry_run": settings.dry_run,
         "manual_banter": settings.manual_banter,
+        "review_remediation": getattr(settings, "review_remediation", False),
         "model": settings.model,
         "max_agents": settings.max_agents,
         "max_mr_attempts": settings.max_mr_attempts,

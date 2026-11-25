@@ -59,7 +59,15 @@
           "description": "One exact relative owned check file, never a glob, command or URL. Runner-specific extension and meaningful-file checks are semantic requirements."
         },
         "minimum_cases": {"type": "integer", "minimum": 1, "maximum": 1000000},
-        "create": {"type": "boolean"}
+        "create": {"type": "boolean"},
+        "required_if_changed": {
+          "type": "array", "maxItems": 32, "uniqueItems": true,
+          "items": {
+            "type": "string", "minLength": 1, "maxLength": 255,
+            "pattern": "^(?![/-])(?!.*(?:^|/)\\.\\.?(?:/|$))[^\\\\\\u0000-\\u001f\\u007f]+$"
+          },
+          "description": "Optional glob selectors. When present, this required check runs only if the candidate changes match at least one selector."
+        }
       }
     },
     "rule": {

@@ -12,6 +12,7 @@ from dataclasses import asdict, dataclass
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
+from autofix.candidate_guard import prohibited_candidate_path
 from autofix.config import Settings
 from autofix.models import Job
 from autofix.processes import Supervisor
@@ -49,6 +50,18 @@ class RequiredCheck:
     path: str
     minimum_cases: int = 1
     create: bool = False
+    required_if_changed: tuple[str, ...] = ()
+
+
+def check_required(check: RequiredCheck, changed_names) -> bool:
+    """A conditionally-required check runs only when the candidate changes match."""
+    if not check.required_if_changed:
+        return True
+    return any(
+        fnmatchcase(name, pattern)
+        for name in changed_names
+        for pattern in check.required_if_changed
+    )
 
 
 @dataclass(frozen=True)
@@ -160,8 +173,10 @@ class RepairProfile:
                     raise RepairError("Handoff integration flag must be boolean")
                 if not isinstance(summary, str) or len(summary) > 4000:
                     raise RepairError("Invalid preserved repair handoff summary")
-                if any(PurePosixPath(name).name.startswith(".env") for name in names):
-                    raise RepairError("Preserved handoff cannot contain environment files")
+                if any(prohibited_candidate_path(name) for name in names):
+                    raise RepairError(
+                        "Preserved handoff cannot contain Docker/CI/environment files"
+                    )
                 if integration:
                     merge_sha = str(item.get("merge_sha", ""))
                     expected = str(item.get("expected_tree", ""))
@@ -890,11 +905,9 @@ class RepairChecks:
                         )
                     ):
                         raise RepairError("Candidate history exceeds supplemental approved scope")
-                    if PurePosixPath(name).name.startswith(".env") and not name.endswith(
-                        ".example"
-                    ):
+                    if prohibited_candidate_path(name):
                         raise RepairError(
-                            "Candidate history contains a prohibited environment file"
+                            "Candidate history contains a prohibited Docker/CI/environment file"
                         )
             if scope_from != base:
                 evidence["integration_commit"] = scope_from
@@ -922,8 +935,10 @@ class RepairChecks:
                     )
                 ):
                     raise RepairError("Candidate changes exceed supplemental approved scope")
-                if PurePosixPath(name).name.startswith(".env") and not name.endswith(".example"):
-                    raise RepairError("Credential/environment files cannot be repair publication")
+                if prohibited_candidate_path(name):
+                    raise RepairError(
+                        "Docker/CI/environment files cannot be repair publication"
+                    )
             if profile.needs_postgres and database is None:
                 raise RepairError("Required PostgreSQL test capability is unavailable")
             if database:
@@ -932,7 +947,18 @@ class RepairChecks:
                 if run_command(["pnpm", "migrate"], record):
                     raise RepairError("Required migration failed; no tests certified")
                 record["passed"] = True
+            not_required = []
+            changed_names = {name for name in changed if name}
             for index, check in enumerate(profile.checks, 1):
+                if not check_required(check, changed_names):
+                    not_required.append(
+                        {
+                            "kind": check.kind,
+                            "path": check.path,
+                            "reason": "not required by changed files",
+                        }
+                    )
+                    continue
                 path = (workspace / check.path).resolve()
                 if not path.is_relative_to(workspace.resolve()) or not path.is_file():
                     raise RepairError(
@@ -1076,6 +1102,8 @@ class RepairChecks:
                     )
                 count = require_pass(data, expected_path=path, minimum_cases=check.minimum_cases)
                 record.update({"passed": True, "executed_cases": count})
+            if not_required:
+                evidence["not_required_checks"] = not_required
             if database:
                 database.close()
                 evidence["fixture_teardown"] = "verified"

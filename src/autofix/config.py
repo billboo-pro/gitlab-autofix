@@ -174,6 +174,7 @@ class Settings:
     release_manifest_file: Path | None = None
     execution_runtime_file: Path | None = None
     manual_banter: bool = False
+    review_remediation: bool = False
 
     @property
     def db_path(self) -> Path:
@@ -274,6 +275,7 @@ class Settings:
             if get("EXECUTION_RUNTIME_FILE")
             else None,
             manual_banter=boolean(get("MANUAL_BANTER_V1", "false"), "MANUAL_BANTER_V1"),
+            review_remediation=boolean(get("REVIEW_REMEDIATION", "false"), "REVIEW_REMEDIATION"),
         )
 
     def validate_monitoring(self):
