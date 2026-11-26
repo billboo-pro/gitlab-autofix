@@ -319,6 +319,7 @@
           "title": {"type": "string", "maxLength": 512}, "source_branch": {"type": ["string", "null"], "maxLength": 255}, "target_branch": {"type": ["string", "null"], "maxLength": 255},
           "source_sha": {"$ref": "#/components/schemas/NullableRevision"}, "pipeline_sha": {"$ref": "#/components/schemas/NullableRevision"}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"},
           "pipeline_status": {"type": ["string", "null"], "maxLength": 64}, "pipeline_current": {"type": ["boolean", "null"]},
+          "failure_classification": {"type": ["string", "null"], "enum": ["code_failure", "review_failure", "infra_failure", "unknown", null], "description": "Bounded failure class when observed; null when not failed or not inspected."},
           "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "web_url": {"type": "string", "format": "uri", "maxLength": 4096},
           "job": {"anyOf": [{"$ref": "#/components/schemas/JobSummary"}, {"type": "null"}]}, "can_run": {"type": "boolean"}, "run_block_reason": {"$ref": "#/components/schemas/NullableText"}
         }
@@ -389,7 +390,8 @@
           "execution_mode": {"type": "string", "enum": ["live", "dry_run", "unknown"], "description": "Observed mode, not a caller override or guarantee about a not-yet-admitted queued job"},
           "created_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "started_at": {"$ref": "#/components/schemas/NullableTimestamp", "description": "Worker claim/preparation start, not necessarily agent-process launch"}, "finished_at": {"$ref": "#/components/schemas/NullableTimestamp"},
           "context": {"anyOf": [{"$ref": "#/components/schemas/ObservedContext"}, {"type": "null"}]}, "progress": {"$ref": "#/components/schemas/Progress"}, "attention": {"$ref": "#/components/schemas/Attention"},
-          "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"}
+          "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"},
+          "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation and external re-review is still required."}
         }
       },
       "JobPage": {
@@ -419,7 +421,7 @@
       "Publication": {
         "type": "object", "additionalProperties": false, "required": ["availability", "status", "push_verified", "merge_request_verified", "commit_sha", "branch", "merge_request", "web_url", "observed_at"],
         "description": "Independent delivery observations, never inferred from agent claims or CI success. Verified delivery requires all applicable commit/branch/MR checks. Partial push evidence remains visible on unverified/canceled work.",
-        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "status": {"type": "string", "enum": ["not_attempted", "pending", "verified", "unverified", "unknown"]}, "method": {"type": "string", "enum": ["worker_managed", "agent_legacy", "unknown"], "description": "Directly observed selected publication path. Unknown for older or never-observed jobs; not inferred from agent claims or current configuration."}, "push_verified": {"type": ["boolean", "null"]}, "merge_request_verified": {"type": ["boolean", "null"]}, "commit_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "merge_request": {"anyOf": [{"allOf": [{"$ref": "#/components/schemas/Resource"}, {"properties": {"resource_type": {"const": "merge_request"}}}]}, {"type": "null"}]}, "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+        "properties": {"availability": {"$ref": "#/components/schemas/Availability"}, "status": {"type": "string", "enum": ["not_attempted", "pending", "verified", "unverified", "unknown"]}, "method": {"type": "string", "enum": ["worker_managed", "agent_legacy", "unknown"], "description": "Directly observed selected publication path. Unknown for older or never-observed jobs; not inferred from agent claims or current configuration."}, "push_verified": {"type": ["boolean", "null"]}, "merge_request_verified": {"type": ["boolean", "null"]}, "commit_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "merge_request": {"anyOf": [{"allOf": [{"$ref": "#/components/schemas/Resource"}, {"properties": {"resource_type": {"const": "merge_request"}}}]}, {"type": "null"}]}, "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation; external re-review remains required before mergeability."}}
       },
       "JobDetail": {
         "type": "object", "additionalProperties": false, "required": ["job", "execution_target", "report", "verification", "publication", "related_job_ids", "related_jobs_truncated", "observed_at"],

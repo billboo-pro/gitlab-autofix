@@ -136,7 +136,7 @@ class RepairProfile:
             for check in data["checks"]:
                 kind, name = check["kind"], relative_path(check["path"])
                 minimum = check.get("minimum_cases", 1)
-                if kind not in {"pg", "unit", "web-unit", "browser"} or (
+                if kind not in {"pg", "unit", "web-unit", "browser", "e2e"} or (
                     type(minimum) is not int or minimum < 1
                 ):
                     raise RepairError("Invalid required repair check")
@@ -144,6 +144,10 @@ class RepairProfile:
                     kind == "browser" and name.endswith(".spec.cjs")
                 ):
                     raise RepairError("Select explicit required test files, not a suite glob")
+                if kind == "e2e" and (
+                    not name.startswith("apps/web/e2e/") or not name.endswith(".spec.ts")
+                ):
+                    raise RepairError("E2E requirements must select apps/web/e2e/*.spec.ts files")
                 if kind == "pg" and not name.endswith((".pg.test.ts", ".uat.test.ts")):
                     raise RepairError("PG requirements must select explicit PG/UAT files")
                 create = check.get("create", False)
@@ -761,7 +765,7 @@ class RepairChecks:
         if execution_runtime is not None:
             env.update(execution_runtime.check_environment(heap_mb=check_heap))
 
-        def run_command(argv, record, *, capture=False):
+        def run_command(argv, record, *, capture=False, extra_env=None):
             nonlocal command_count
             if stop.is_set():
                 raise RepairError("Worker verification canceled before its required check")
@@ -772,6 +776,7 @@ class RepairChecks:
             logfile = out / f"command-{command_count}.log"
             registered_sources.append(("check_log", logfile, len(records) - 1))
             process = None
+            command_env = {**env, **extra_env} if extra_env else env
 
             def started(child):
                 nonlocal process
@@ -785,7 +790,7 @@ class RepairChecks:
                 result = self.supervisor.run(
                     argv,
                     cwd=workspace,
-                    env=env,
+                    env=command_env,
                     marker=marker,
                     stop=signal,
                     log_path=logfile,
@@ -970,9 +975,85 @@ class RepairChecks:
                 result_path = (
                     out / f"browser-{index}" / "playwright.json"
                     if check.kind == "browser"
+                    else out / f"e2e-{index}" / "playwright.json"
+                    if check.kind == "e2e"
                     else report
                 )
                 registered_sources.append(("check_result", result_path, len(records) - 1))
+                if check.kind == "e2e":
+                    config_path = (workspace / "apps/web/e2e/playwright.config.ts").resolve()
+                    if (
+                        not config_path.is_relative_to(workspace.resolve())
+                        or not config_path.is_file()
+                    ):
+                        raise RepairError(
+                            "Required Playwright e2e config "
+                            "apps/web/e2e/playwright.config.ts is missing"
+                        )
+                    version_command = (
+                        "pnpm",
+                        "--filter",
+                        "@banter/web",
+                        "exec",
+                        "playwright",
+                        "--version",
+                    )
+                    if version_command not in runner_versions:
+                        probe = run_command(list(version_command), record, capture=True)
+                        output = getattr(probe, "output", "")
+                        if (
+                            probe.returncode
+                            or not isinstance(output, str)
+                            or output.strip() != "Version 1.52.0"
+                        ):
+                            raise RepairError(
+                                "Required Playwright runner version is missing or unsupported; "
+                                "approved helper pin is 1.52.0"
+                            )
+                        runner_versions[version_command] = "1.52.0"
+                    record["runner_version"] = runner_versions[version_command]
+                    e2e_report = out / f"e2e-{index}" / "playwright.json"
+                    e2e_report.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    spec_rel = path.relative_to(workspace.resolve() / "apps/web")
+                    code = run_command(
+                        [
+                            "pnpm",
+                            "--filter",
+                            "@banter/web",
+                            "exec",
+                            "playwright",
+                            "test",
+                            "--config=e2e/playwright.config.ts",
+                            "--reporter=json",
+                            "./" + str(spec_rel),
+                        ],
+                        record,
+                        extra_env={
+                            "PLAYWRIGHT_JSON_OUTPUT_NAME": str(e2e_report),
+                            "PLAYWRIGHT_LOCAL_WORKERS": "1",
+                            "PLAYWRIGHT_SKIP_BROWSER_GC": "1",
+                        },
+                    )
+                    if (
+                        code
+                        or e2e_report.is_symlink()
+                        or not e2e_report.is_file()
+                        or e2e_report.stat().st_size > 4 * 1024 * 1024
+                    ):
+                        raise RepairError(
+                            "Required Playwright e2e check failed; private diagnostics retained"
+                        )
+                    content = redact(e2e_report.read_text(), secrets)
+                    e2e_report.write_text(content)
+                    e2e_report.chmod(0o600)
+                    count = require_browser_pass(
+                        json.loads(content),
+                        root=(workspace / "apps/web/e2e").resolve(),
+                        expected_path=path,
+                        minimum_cases=check.minimum_cases,
+                    )
+                    record.update({"passed": True, "executed_cases": count})
+                    continue
                 if check.kind == "browser":
                     version_command = (
                         "pnpm",

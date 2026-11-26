@@ -81,7 +81,9 @@ class GitLab:
     def mr(self, project_id: int, iid: int) -> dict:
         return self.get(f"projects/{project_id}/merge_requests/{iid}")
 
-    def owned_merge_requests(self, project_id, owner_id, *, page=1, deadline):
+    def owned_merge_requests(
+        self, project_id, owner_id, *, page=1, deadline, include_failures: bool = False
+    ):
         """One bounded read-only inventory page, never an execution/CI operation."""
         if (
             type(project_id) is not int
@@ -162,6 +164,24 @@ class GitLab:
                     if not isinstance(detail, dict) or detail.get("iid") != row["iid"]:
                         raise GitLabError("Owned MR detail identity mismatch")
                     row = detail
+                head_pipeline = row.get("head_pipeline")
+                if (
+                    include_failures
+                    and isinstance(head_pipeline, dict)
+                    and head_pipeline.get("status") == "failed"
+                    and type(head_pipeline.get("id")) is int
+                    and head_pipeline["id"] > 0
+                    and "failed_jobs" not in row
+                ):
+                    failed_rows, _ = metadata(
+                        f"projects/{project_id}/pipelines/{head_pipeline['id']}/jobs",
+                        scope="failed",
+                        per_page=100,
+                        page=1,
+                    )
+                    if not isinstance(failed_rows, list) or len(failed_rows) >= 100:
+                        raise GitLabError("Owned MR failure metadata exceeds its bounded page")
+                    row = {**row, "failed_jobs": failed_rows}
                 result.append(row)
             continuation = (
                 int(next_page)

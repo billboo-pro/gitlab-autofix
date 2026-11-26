@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime
 
+from autofix.failure_class import classify_jobs
 from autofix.gitlab import GitLabError
 from autofix.monitoring_types import APIError, display_text, timestamp
 
@@ -53,9 +54,23 @@ class OwnedMergeRequests:
                     cached = None
                 if cached is None or self.clock() - cached["checked"] >= 30:
                     try:
-                        data = api.owned_merge_requests(
-                            project_id, identity.id, page=page, deadline=self.clock() + 5
+                        extra = (
+                            {"include_failures": True}
+                            if getattr(self.settings, "review_remediation", False)
+                            else {}
                         )
+                        try:
+                            data = api.owned_merge_requests(
+                                project_id,
+                                identity.id,
+                                page=page,
+                                deadline=self.clock() + 5,
+                                **extra,
+                            )
+                        except TypeError:
+                            data = api.owned_merge_requests(
+                                project_id, identity.id, page=page, deadline=self.clock() + 5
+                            )
                         items = [
                             self._project(row, project_id, identity.id) for row in data["items"]
                         ]
@@ -150,6 +165,9 @@ class OwnedMergeRequests:
                 updated_at = timestamp(updated.timestamp())
         except (ValueError, TypeError, OverflowError):
             pass
+        classification = None
+        if status == "failed" and isinstance(row.get("failed_jobs"), list):
+            classification = classify_jobs(row["failed_jobs"]).classification
         return {
             "project_id": project_id,
             "mr_iid": row["iid"],
@@ -161,6 +179,7 @@ class OwnedMergeRequests:
             "pipeline_id": pipeline_id,
             "pipeline_status": status if status in STATUSES else None,
             "pipeline_current": source == pipeline_sha if source and pipeline_sha else None,
+            "failure_classification": classification,
             "same_project": row.get("source_project_id") == project_id
             and row.get("target_project_id") == project_id,
             "web_url": f"{self.settings.gitlab_url}/{project.path}/-/merge_requests/{row['iid']}",

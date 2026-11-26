@@ -7,6 +7,7 @@ from dataclasses import asdict
 
 from autofix.agent_runs import AgentRunError, AgentRuns
 from autofix.config import Settings
+from autofix.failure_class import REVIEW_FAILURE, classify_pipeline
 from autofix.gitlab import GitLab
 from autofix.models import Identity, Job
 from autofix.observation import ExecutionObservation
@@ -133,6 +134,17 @@ class Worker:
                 report["pipeline_claimed"] = True
             review = None
             if job.event.kind == "mr_fix" and target.kind == "pipeline_repair":
+                if (
+                    not self.offline
+                    and job.event.pipeline_id
+                    and callable(getattr(self.api, "failed_jobs", None))
+                ):
+                    try:
+                        report["failure_classification"] = classify_pipeline(
+                            self.api, project.id, job.event.pipeline_id
+                        ).to_dict()
+                    except Exception:
+                        log.warning("Could not classify failed pipeline for job %s", job.id)
                 review = collect_current_review(
                     self.api,
                     project,
@@ -187,6 +199,12 @@ class Worker:
                     job, target, project, completed.workspace, completed.base, summary
                 )
             report["publication"] = conclusion.evidence
+            if (
+                conclusion.outcome == "published"
+                and (report.get("failure_classification") or {}).get("classification")
+                == REVIEW_FAILURE
+            ):
+                report["external_review_pending"] = True
             if conclusion.evidence.get("commit") or conclusion.evidence.get("owner") == "worker":
                 self.store.record_observation(job.id, publication_observed=time.time())
             mr = conclusion.evidence.get("merge_request", {})

@@ -217,6 +217,7 @@ Real private project configuration is gitignored; public examples use placeholde
 | `OPENCODE_MODEL` | `litellm/tencent-kimi-k3.1-pro` |
 | `MODEL_PROVIDER_SECRET` | Unset; selected provider credential declared only for log/report redaction (provider config is inherited) |
 | `MANUAL_BANTER_V1` | `false`; manual-only Banter admission (issues + failed MRs; webhook deliveries ignored) |
+| `REVIEW_REMEDIATION` | `false`; allow manual admission of review-gate failures when `reviewer_user_ids` are configured (external re-review remains pending after delivery) |
 | `OPENCODE_BIN`, `OPENCODE_CONFIG_FILE` | `opencode`, `config/opencode.json` |
 | `EXECUTION_RUNTIME_FILE` | Unset; optional private [prepared execution runtime](docs/prepared-execution-runtime.md) |
 | `MAX_AGENTS`, `MAX_MR_ATTEMPTS` | `1`, `3` |

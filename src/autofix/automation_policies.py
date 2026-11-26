@@ -29,7 +29,7 @@ RULE_FIELDS = {
     "human_gates",
     "delivery",
 }
-KINDS = {"unit", "web-unit", "pg", "browser"}
+KINDS = {"unit", "web-unit", "pg", "browser", "e2e"}
 TARGETS = {"pipeline_repair", "pipeline_report", "issue_new", "issue_existing"}
 ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
@@ -143,6 +143,9 @@ class PolicyRule:
             if item["kind"] == "browser":
                 if not path.endswith(".spec.cjs"):
                     raise RepairError("Browser check must select its exact supported file")
+            elif item["kind"] == "e2e":
+                if not path.startswith("apps/web/e2e/") or not path.endswith(".spec.ts"):
+                    raise RepairError("E2E check must select an apps/web/e2e/*.spec.ts file")
             elif not path.endswith((".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")):
                 raise RepairError("Check must select its exact supported test file")
             if item["kind"] == "pg" and not path.endswith((".pg.test.ts", ".uat.test.ts")):

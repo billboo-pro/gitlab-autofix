@@ -354,6 +354,21 @@ class MonitoringQueries:
                 if budget["remaining_attempts"] == 0
                 else None
             )
+            if reason is None and item.get("failure_classification") is not None:
+                failure_class = item["failure_classification"]
+                if failure_class == "review_failure":
+                    if not getattr(self.settings, "review_remediation", False):
+                        reason = (
+                            "Latest pipeline failed the review gate; "
+                            "review remediation is disabled."
+                        )
+                    elif not self.settings.projects[project_id].reviewer_user_ids:
+                        reason = "Review remediation requires configured reviewer user IDs."
+                elif failure_class != "code_failure":
+                    reason = (
+                        "Latest pipeline failure is infrastructure or unrecognized; "
+                        "human review required."
+                    )
             if reason is None:
                 event = Event(
                     "mr_fix",
@@ -773,6 +788,9 @@ class MonitoringQueries:
             else None,
             "web_url": self._url(mr.get("url")),
             "observed_at": timestamp(row["publication_observed"]),
+            "external_review_pending": bool(
+                verified and object_json(row["result"]).get("external_review_pending") is True
+            ),
         }
 
     def _summary(self, row):
@@ -854,6 +872,9 @@ class MonitoringQueries:
             },
             "cancel_requested": bool(row["cancel_requested"]),
             "can_cancel": lifecycle in {"queued", "running"} and not row["cancel_requested"],
+            "external_review_pending": bool(
+                status == "published" and report.get("external_review_pending") is True
+            ),
         }
 
     def job(self, job_id):
