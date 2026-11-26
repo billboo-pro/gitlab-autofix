@@ -371,6 +371,9 @@ class StandingAutomationPolicies:
                     if previous
                     else check.minimum_cases,
                     create=check.create and previous.create if previous else check.create,
+                    required_if_changed=()
+                    if previous and not previous.required_if_changed
+                    else check.required_if_changed,
                 )
             verification = replace(
                 verification,

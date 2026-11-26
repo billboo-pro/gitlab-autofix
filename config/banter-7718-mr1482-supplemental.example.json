@@ -1,0 +1,46 @@
+{
+  "version": 1,
+  "project_id": 7718,
+  "mr_iid": 1482,
+  "branch": "feat/2576-webhook-enable-delete",
+  "target_branch": "main",
+  "base_sha": "efeb75f57c0b9915de286d05b3eeb1042f179c58",
+  "scope": "Remediate AI code-review findings on MR !1482 (webhook enable/permanent-delete concurrency, lifecycle race codes, bounded deletion, and exact-head PostgreSQL/UI evidence).",
+  "allowed_changes": [
+    "apps/api/src/routes/admin-webhooks*",
+    "apps/web/src/shell/halus2/destinations/admin/webhooks/**",
+    "apps/web/src/strings/**",
+    "packages/application/src/webhooks/**",
+    "packages/contracts/src/**",
+    "packages/persistence/src/repositories/webhook-*",
+    "docs/design/webhooks/**"
+  ],
+  "checks": [
+    {
+      "kind": "pg",
+      "path": "packages/persistence/src/repositories/webhook-lifecycle-repository.pg.test.ts",
+      "minimum_cases": 14,
+      "create": false
+    },
+    {
+      "kind": "unit",
+      "path": "apps/api/src/routes/admin-webhooks-lifecycle.test.ts",
+      "minimum_cases": 4,
+      "create": false
+    },
+    {
+      "kind": "unit",
+      "path": "packages/application/src/webhooks/webhook-admin.test.ts",
+      "minimum_cases": 4,
+      "create": false
+    },
+    {
+      "kind": "web-unit",
+      "path": "apps/web/src/shell/halus2/destinations/admin/webhooks/webhooks-section.test.tsx",
+      "minimum_cases": 2,
+      "create": false,
+      "required_if_changed": ["apps/web/**"]
+    }
+  ],
+  "human_gates": []
+}

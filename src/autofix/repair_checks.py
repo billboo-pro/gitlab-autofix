@@ -153,7 +153,24 @@ class RepairProfile:
                 create = check.get("create", False)
                 if type(create) is not bool:
                     raise RepairError("A required check's create flag must be a boolean")
-                checks.append(RequiredCheck(kind, name, minimum, create))
+                raw_when = check.get("required_if_changed", [])
+                if (
+                    not isinstance(raw_when, list)
+                    or len(raw_when) > 32
+                    or len(set(raw_when)) != len(raw_when)
+                    or any(
+                        not isinstance(item, str)
+                        or not item.strip()
+                        or len(item) > 255
+                        or item.startswith(("/", "-"))
+                        or "\\" in item
+                        or any(ord(char) < 32 for char in item)
+                        or ".." in PurePosixPath(item).parts
+                        for item in raw_when
+                    )
+                ):
+                    raise RepairError("Supplemental required_if_changed selector is invalid")
+                checks.append(RequiredCheck(kind, name, minimum, create, tuple(raw_when)))
             if not 1 <= len(checks) <= 32:
                 raise RepairError("Select between one and 32 required checks")
             gates = data.get("human_gates", [])
