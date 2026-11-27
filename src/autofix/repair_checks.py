@@ -64,6 +64,13 @@ def check_required(check: RequiredCheck, changed_names) -> bool:
     )
 
 
+def _last_line(output: object) -> str | None:
+    if not isinstance(output, str) or len(output) > 16384:
+        return None
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    return lines[-1] if lines else None
+
+
 @dataclass(frozen=True)
 class RepairHandoff:
     patch: Path
@@ -797,6 +804,7 @@ class RepairChecks:
                 "CI": "1",
                 "NODE_ENV": "test",
                 "NODE_OPTIONS": f"--max-old-space-size={check_heap}",
+                "npm_config_verify_deps_before_run": "false",
                 "VITEST_MAX_FORKS": "1",
                 "VITEST_MIN_FORKS": "1",
                 "VITEST_MAX_THREADS": "1",
@@ -1044,11 +1052,7 @@ class RepairChecks:
                     if version_command not in runner_versions:
                         probe = run_command(list(version_command), record, capture=True)
                         output = getattr(probe, "output", "")
-                        if (
-                            probe.returncode
-                            or not isinstance(output, str)
-                            or output.strip() != "Version 1.52.0"
-                        ):
+                        if probe.returncode or _last_line(output) != "Version 1.52.0":
                             raise RepairError(
                                 "Required Playwright runner version is missing or unsupported; "
                                 "approved helper pin is 1.52.0"
@@ -1111,11 +1115,7 @@ class RepairChecks:
                     if version_command not in runner_versions:
                         probe = run_command(list(version_command), record, capture=True)
                         output = getattr(probe, "output", "")
-                        if (
-                            probe.returncode
-                            or not isinstance(output, str)
-                            or output.strip() != "Version 1.52.0"
-                        ):
+                        if probe.returncode or _last_line(output) != "Version 1.52.0":
                             raise RepairError(
                                 "Required Playwright runner version is missing or unsupported; "
                                 "approved helper pin is 1.52.0"
@@ -1182,10 +1182,10 @@ class RepairChecks:
                 version_command = (*prefix[:-2], "--version")
                 if version_command not in runner_versions:
                     probe = run_command(list(version_command), record, capture=True)
-                    output = getattr(probe, "output", "")
+                    last_line = _last_line(getattr(probe, "output", ""))
                     version = (
-                        re.match(r"^vitest/(3\.2\.\d+)(?:\s|$)", output.strip())
-                        if isinstance(output, str) and len(output) <= 1024
+                        re.match(r"^vitest/(3\.2\.\d+)(?:\s|$)", last_line)
+                        if last_line is not None
                         else None
                     )
                     if probe.returncode or version is None:

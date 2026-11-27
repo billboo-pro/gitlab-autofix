@@ -20,9 +20,16 @@ def git(path, *args):
 
 
 class E2EReporter:
-    def __init__(self, verdict="passed", *, version="Version 1.52.0\n"):
+    def __init__(
+        self,
+        verdict="passed",
+        *,
+        version="Version 1.52.0\n",
+        vitest_version="vitest/3.2.4 linux-x64 node-v22\n",
+    ):
         self.verdict = verdict
         self.version = version
+        self.vitest_version = vitest_version
         self.commands = []
         self.envs = []
 
@@ -37,9 +44,7 @@ class E2EReporter:
                 returncode=0,
                 peak_mb=0,
                 cancelled=False,
-                output=self.version
-                if "playwright" in command
-                else "vitest/3.2.4 linux-x64 node-v22\n",
+                output=self.version if "playwright" in command else self.vitest_version,
             )
         if "playwright" in command:
             report = Path(env["PLAYWRIGHT_JSON_OUTPUT_NAME"])
@@ -231,6 +236,37 @@ def test_conditional_e2e_is_skipped_when_only_backend_files_change(settings, tmp
 
     assert [item["kind"] for item in checked.checks] == ["unit"]
     assert not any("playwright" in cmd for cmd in reporter.commands)
+
+
+def test_version_probes_tolerate_pnpm_11_workspace_preamble_and_disable_auto_install(
+    settings, tmp_path
+):
+    path, base = seed_repo(tmp_path)
+    (path / "apps/web/src/shell.tsx").write_text("after\n")
+    git(path, "commit", "-am", "fix(web): shell")
+    job, target, authority = authorize_e2e(settings, base)
+    preamble = (
+        "Scope: all 16 workspace projects\n"
+        "Done in 3.4s using pnpm v11.8.0\n"
+    )
+    reporter = E2EReporter(
+        version=preamble + "Version 1.52.0\n",
+        vitest_version=preamble + "vitest/3.2.4 linux-x64 node-v24.22.0\n",
+    )
+
+    checked = RepairChecks(settings, supervisor=reporter).run(
+        job,
+        target,
+        authority.verification,
+        path,
+        base,
+        "autofix-" + "a" * 32,
+        threading.Event(),
+        authorization=authority,
+    )
+
+    assert [item["runner_version"] for item in checked.checks] == ["3.2.4", "1.52.0"]
+    assert all(env.get("npm_config_verify_deps_before_run") == "false" for env in reporter.envs)
 
 
 @pytest.mark.parametrize(
