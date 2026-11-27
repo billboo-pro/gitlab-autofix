@@ -12,7 +12,7 @@
       "target_classes": ["issue_new", "issue_existing"],
       "target_branches": ["main"],
       "source_branches": ["feat/*", "fix/*"],
-      "scope": "Operator-confirmed ready Banter issues within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard.",
+      "scope": "Operator-confirmed ready Banter issues within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard. Standing checks stay fast/low-RAM (unit + web-unit); Playwright e2e is not run unless explicitly added for a specific target.",
       "allowed_changes": ["apps/**", "packages/**", "docs/**"],
       "checks": [
         {
@@ -25,13 +25,6 @@
           "kind": "web-unit",
           "path": "apps/web/src/canonical-app-path.test.tsx",
           "minimum_cases": 4,
-          "create": false,
-          "required_if_changed": ["apps/web/**"]
-        },
-        {
-          "kind": "e2e",
-          "path": "apps/web/e2e/boot-diagnostics-guard.spec.ts",
-          "minimum_cases": 8,
           "create": false,
           "required_if_changed": ["apps/web/**"]
         }
@@ -46,7 +39,7 @@
       "target_classes": ["pipeline_repair"],
       "target_branches": ["main"],
       "source_branches": ["feat/*", "fix/*"],
-      "scope": "Operator-confirmed Banter failed-MR repairs and review-gate remediations within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard; per-MR supplemental profiles add target-specific PG/unit/web-unit/e2e checks.",
+      "scope": "Operator-confirmed Banter failed-MR repairs and review-gate remediations within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard; per-MR supplemental profiles add target-specific PG/unit/web-unit/e2e checks only when directly related.",
       "allowed_changes": ["apps/**", "packages/**", "docs/**"],
       "checks": [
         {
@@ -59,13 +52,6 @@
           "kind": "web-unit",
           "path": "apps/web/src/canonical-app-path.test.tsx",
           "minimum_cases": 4,
-          "create": false,
-          "required_if_changed": ["apps/web/**"]
-        },
-        {
-          "kind": "e2e",
-          "path": "apps/web/e2e/boot-diagnostics-guard.spec.ts",
-          "minimum_cases": 8,
           "create": false,
           "required_if_changed": ["apps/web/**"]
         }

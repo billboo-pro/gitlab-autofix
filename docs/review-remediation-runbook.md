@@ -59,9 +59,13 @@ install -m 600 config/banter-7718-policy.example.json "$STATE_DIR/automation-pol
   allowlist, `candidate_guard.py` independently blocks `Dockerfile*`, `docker-compose*`,
   `compose*`, `.dockerignore`, `.gitlab-ci.yml`, `.gitlab/**`, and `.env*` (except
   `.env.example`).
-- **Path-conditional E2E**: `web-unit` and `e2e` (`apps/web/e2e/*.spec.ts`) carry
-  `required_if_changed: ["apps/web/**"]` so backend-only candidates skip browser runs while
-  web UI edits automatically run Playwright `1.52.0`.
+- **Lightweight standing checks (E2E only when explicitly needed)**: `7718.json` runs only
+  fast, low-RAM `unit` (~490 MiB) and path-conditional `web-unit` (~600 MiB,
+  `required_if_changed: ["apps/web/**"]`) checks by default. Heavy Playwright `e2e`
+  (`apps/web/e2e/*.spec.ts`, ~1.3–2.6 GiB) is **omitted** from the standing baseline
+  because MRs never auto-merge and operators inspect UI changes before merging; add a
+  targeted `kind: "e2e"` check in a per-MR supplemental profile (`7718-<mr_iid>.json`)
+  only when an MR failure or review finding specifically requires browser/layout e2e proof.
 - **Optional per-MR supplemental profile (`repair-profiles/7718-<mr_iid>.json`)**: when a
   review-remediation MR needs target-specific `pg` / `unit` / `web-unit` / `e2e` checks or a
   narrower file scope, copy `config/banter-7718-mr1482-supplemental.example.json` to

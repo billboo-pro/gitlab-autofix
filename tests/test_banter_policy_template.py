@@ -93,8 +93,9 @@ def test_banter_standing_and_supplemental_templates_authorize_feat_and_fix_targe
         ].minimum_cases
         == 14
     )
-    assert ("e2e", "apps/web/e2e/boot-diagnostics-guard.spec.ts") in check_paths
-    assert check_paths[("e2e", "apps/web/e2e/boot-diagnostics-guard.spec.ts")].required_if_changed == (
+    assert mr_auth.verification.has_e2e is False
+    assert ("web-unit", "apps/web/src/canonical-app-path.test.tsx") in check_paths
+    assert check_paths[("web-unit", "apps/web/src/canonical-app-path.test.tsx")].required_if_changed == (
         "apps/web/**",
     )
 
@@ -114,6 +115,31 @@ def test_banter_standing_and_supplemental_templates_authorize_feat_and_fix_targe
     issue_auth = catalog.authorize(issue_job, issue_target, intake_source="manual")
     assert issue_auth.rule_id == "issue-delivery"
     assert issue_auth.verification.needs_postgres is False
+    assert issue_auth.verification.has_e2e is False
+
+    # Adding a target-specific e2e check in a supplemental profile enables has_e2e only for that MR.
+    supp_with_e2e = json.loads(SUPPLEMENTAL_EXAMPLE.read_text())
+    supp_with_e2e["mr_iid"] = 1483
+    supp_with_e2e["checks"].append(
+        {
+            "kind": "e2e",
+            "path": "apps/web/e2e/halus-shell.spec.ts",
+            "minimum_cases": 2,
+            "create": False,
+            "required_if_changed": ["apps/web/**"],
+        }
+    )
+    supp_e2e_path = cfg.state_dir / "repair-profiles/7718-1483.json"
+    supp_e2e_path.write_text(json.dumps(supp_with_e2e))
+    supp_e2e_path.chmod(0o600)
+    e2e_mr_job = Job(
+        3,
+        "manual:mr:7718:1483:test",
+        Event("mr_fix", 7718, 1483, 854254, base_sha, "feat/2576-webhook-enable-delete", "failed"),
+    )
+    e2e_mr_target = replace(mr_target, mr_iid=1483)
+    e2e_mr_auth = catalog.authorize(e2e_mr_job, e2e_mr_target, intake_source="manual")
+    assert e2e_mr_auth.verification.has_e2e is True
 
     # Independent guard still blocks Docker/CI/.env even under broad apps/packages/docs allowlist.
     for blocked in ("Dockerfile", "docker-compose.yml", ".gitlab-ci.yml", ".gitlab/ci/x.yml", "apps/web/.env"):
