@@ -342,6 +342,9 @@ def test_dashboard_page_csp_permits_the_compiled_app_without_weakening_api_csp(
 @pytest.mark.parametrize(
     "path",
     [
+        "/issues",
+        "/issues/",
+        "/issues?project_id=123&page=1",
         "/merge-requests",
         "/merge-requests/",
         "/merge-requests?project_id=123&page=1",
