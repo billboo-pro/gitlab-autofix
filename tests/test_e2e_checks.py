@@ -175,6 +175,11 @@ def test_e2e_check_runs_without_postgres_when_web_files_change(settings, tmp_pat
     git(path, "commit", "-am", "fix(web): shell")
     job, target, authority = authorize_e2e(settings, base)
     assert authority.verification.needs_postgres is False
+    assert authority.verification.has_e2e is True
+    assert "Playwright web e2e test capability is explicitly operator-provisioned" in (
+        authority.verification.briefing
+    )
+    assert "./e2e/halus-shell.spec.ts" in authority.verification.briefing
 
     reporter = E2EReporter()
     checked = RepairChecks(settings, supervisor=reporter).run(

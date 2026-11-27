@@ -303,6 +303,10 @@ class RepairProfile:
         return any(check.kind == "browser" for check in self.checks)
 
     @property
+    def has_e2e(self) -> bool:
+        return any(check.kind == "e2e" for check in self.checks)
+
+    @property
     def briefing(self) -> str:
         context = (
             "Operator-approved MR repair scope and Required Checks:\n"
@@ -319,6 +323,28 @@ class RepairProfile:
             "MR approval flag. Local checks, publication, new CI and issue acceptance "
             "remain separate. Missing mandatory human evidence requires needs_human."
         )
+        if self.has_e2e:
+            specs = ", ".join(
+                "./" + str(Path(check.path).relative_to("apps/web"))
+                for check in self.checks
+                if check.kind == "e2e"
+            )
+            context += (
+                "\nPlaywright web e2e test capability is explicitly operator-provisioned and "
+                "authorized for this job only (Playwright 1.52.0 Chromium headless-shell is "
+                "installed, and Playwright's configured loopback Vite webServer in "
+                "e2e/playwright.config.ts is authorized for sequential single-worker runs). "
+                "Run PLAYWRIGHT_LOCAL_WORKERS=1 PLAYWRIGHT_SKIP_BROWSER_GC=1 "
+                "pnpm --filter @banter/web exec playwright test "
+                "--config=e2e/playwright.config.ts --reporter=list "
+                f"{specs} (and any targeted ./e2e/<name>.spec.ts regression you add or "
+                "update) one at a time in the foreground. Do not use the HTML reporter, "
+                "stop any child processes before exiting, leave git status clean, and "
+                "report outcome prepared once your candidate commit and automated checks "
+                "pass so the worker can independently re-run Required Checks and publish "
+                "the MR. Post-MR human screenshots explicitly deferred in the issue are "
+                "not agent blockers."
+            )
         if self.handoff:
             context += (
                 f"\nPreserved candidate handoff applied at base {self.handoff.base_sha}; "
@@ -1030,7 +1056,8 @@ class RepairChecks:
                         runner_versions[version_command] = "1.52.0"
                     record["runner_version"] = runner_versions[version_command]
                     e2e_report = out / f"e2e-{index}" / "playwright.json"
-                    e2e_report.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+                    e2e_results = out / f"e2e-{index}" / "results"
+                    e2e_results.mkdir(parents=True, mode=0o700, exist_ok=True)
                     spec_rel = path.relative_to(workspace.resolve() / "apps/web")
                     code = run_command(
                         [
@@ -1042,6 +1069,7 @@ class RepairChecks:
                             "test",
                             "--config=e2e/playwright.config.ts",
                             "--reporter=json",
+                            f"--output={e2e_results}",
                             "./" + str(spec_rel),
                         ],
                         record,
