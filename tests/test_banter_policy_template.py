@@ -114,7 +114,7 @@ def test_banter_standing_and_supplemental_templates_authorize_feat_and_fix_targe
     )
     issue_auth = catalog.authorize(issue_job, issue_target, intake_source="manual")
     assert issue_auth.rule_id == "issue-delivery"
-    assert issue_auth.verification.needs_postgres is False
+    assert issue_auth.verification.needs_postgres is True
     assert issue_auth.verification.has_e2e is False
 
     # Adding a target-specific e2e check in a supplemental profile enables has_e2e only for that MR.

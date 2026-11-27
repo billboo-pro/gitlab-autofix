@@ -12,7 +12,7 @@
       "target_classes": ["issue_new", "issue_existing"],
       "target_branches": ["main"],
       "source_branches": ["feat/*", "fix/*"],
-      "scope": "Operator-confirmed ready Banter issues within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard. Standing checks stay fast/low-RAM (unit + web-unit); Playwright e2e is not run unless explicitly added for a specific target.",
+      "scope": "Operator-confirmed ready Banter issues within apps/packages/docs. Docker, CI and environment files remain prohibited by the worker candidate guard. Standing checks stay fast/low-RAM (unit + conditional pg/web-unit); Playwright e2e is omitted unless explicitly added for a specific target.",
       "allowed_changes": ["apps/**", "packages/**", "docs/**"],
       "checks": [
         {
@@ -20,6 +20,13 @@
           "path": "apps/api/src/authenticated-actor.test.ts",
           "minimum_cases": 10,
           "create": false
+        },
+        {
+          "kind": "pg",
+          "path": "packages/application/src/auth/agent-auth-exclusions.pg.test.ts",
+          "minimum_cases": 6,
+          "create": false,
+          "required_if_changed": ["packages/**", "apps/api/**"]
         },
         {
           "kind": "web-unit",
@@ -47,6 +54,13 @@
           "path": "apps/api/src/authenticated-actor.test.ts",
           "minimum_cases": 10,
           "create": false
+        },
+        {
+          "kind": "pg",
+          "path": "packages/application/src/auth/agent-auth-exclusions.pg.test.ts",
+          "minimum_cases": 6,
+          "create": false,
+          "required_if_changed": ["packages/**", "apps/api/**"]
         },
         {
           "kind": "web-unit",
