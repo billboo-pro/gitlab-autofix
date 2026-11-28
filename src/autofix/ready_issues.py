@@ -1,9 +1,11 @@
 """Shared read-only ready-issue snapshots; held callers never construct dependencies."""
 
 import copy
+import re
 import threading
 import time
 from datetime import datetime
+from urllib.parse import urlsplit
 
 from autofix.gitlab import GitLabError
 from autofix.models import Identity
@@ -11,6 +13,17 @@ from autofix.monitoring_types import APIError, display_text, timestamp
 from autofix.rules import issue_ready
 
 PAGE_SIZE = 10
+ISSUE_WEB_PATH = re.compile(r"/[A-Za-z0-9_./-]+/-/(?:issues|work_items)/[1-9][0-9]*")
+
+
+def _iso_timestamp(value):
+    try:
+        parsed = datetime.fromisoformat(value or "")
+        if parsed.tzinfo is not None:
+            return timestamp(parsed.timestamp())
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
 
 
 class ReadyIssues:
@@ -121,19 +134,74 @@ class ReadyIssues:
         if not ready:
             raise ValueError("Issue is not ready for the configured owner")
         project = self.settings.projects[project_id]
-        updated_at = None
-        try:
-            updated = datetime.fromisoformat(row.get("updated_at", ""))
-            if updated.tzinfo is not None:
-                updated_at = timestamp(updated.timestamp())
-        except (ValueError, TypeError, OverflowError):
-            pass
+        created_at = _iso_timestamp(row.get("created_at"))
+        updated_at = _iso_timestamp(row.get("updated_at"))
+        raw_blockers = row.get("blocked_by", [])
+        if not isinstance(raw_blockers, list) or len(raw_blockers) > 100:
+            raise ValueError("Untrusted ready-issue blocker metadata")
+        blocked_by = [self._project_blocker(item, project_id) for item in raw_blockers]
         return {
             "project_id": project_id,
             "issue_iid": row["iid"],
-            "title": display_text(row.get("title"), self.settings, 512),
+            "title": display_text(row.get("title"), self.settings, 512) or "",
             "assigned_owner_id": owner_id,
             "readiness": "ready",
-            "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
+            "created_at": created_at,
             "updated_at": updated_at,
+            "blocked_by": blocked_by,
+            "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
+        }
+
+    def _project_blocker(self, item, current_project_id):
+        if not isinstance(item, dict):
+            raise ValueError("Untrusted ready-issue blocker metadata")
+        blocker_project_id = item.get("project_id")
+        blocker_iid = item.get("iid", item.get("issue_iid"))
+        if (
+            type(blocker_project_id) is not int
+            or not 1 <= blocker_project_id < 2**53
+            or type(blocker_iid) is not int
+            or not 1 <= blocker_iid < 2**53
+        ):
+            raise ValueError("Untrusted ready-issue blocker identifier")
+        if blocker_project_id == current_project_id:
+            reference = f"#{blocker_iid}"
+        elif blocker_project_id in self.settings.projects:
+            reference = f"{self.settings.projects[blocker_project_id].path}#{blocker_iid}"
+        else:
+            refs = item.get("references")
+            raw_ref = (
+                refs.get("full") or refs.get("relative")
+                if isinstance(refs, dict)
+                else item.get("reference")
+            )
+            reference = (
+                display_text(raw_ref, self.settings, 255)
+                or f"project #{blocker_project_id} issue #{blocker_iid}"
+            )
+        web_url = None
+        if blocker_project_id in self.settings.projects:
+            blocker_project = self.settings.projects[blocker_project_id]
+            web_url = f"{self.settings.gitlab_url}/{blocker_project.path}/-/issues/{blocker_iid}"
+        else:
+            raw_url = item.get("web_url")
+            if isinstance(raw_url, str) and len(raw_url) <= 4096:
+                parsed = urlsplit(raw_url)
+                base = urlsplit(self.settings.gitlab_url)
+                if (
+                    (parsed.scheme, parsed.netloc) == (base.scheme, base.netloc)
+                    and parsed.scheme in {"http", "https"}
+                    and not parsed.username
+                    and not parsed.password
+                    and not parsed.query
+                    and not parsed.fragment
+                    and ISSUE_WEB_PATH.fullmatch(parsed.path)
+                ):
+                    web_url = raw_url
+        return {
+            "project_id": blocker_project_id,
+            "issue_iid": blocker_iid,
+            "reference": reference,
+            "title": display_text(item.get("title"), self.settings, 512) or "",
+            "web_url": web_url,
         }

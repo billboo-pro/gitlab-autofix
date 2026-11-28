@@ -5,7 +5,7 @@ import json
 import time
 
 from automation_helpers import FixtureExecutionFactory
-from monitoring_helpers import sign_in
+from monitoring_helpers import assert_contract, sign_in
 from test_manual_banter_admission import _enable, _runtime, manual_qualification_fixture
 
 from autofix.browser_auth import BrowserAuthentication
@@ -31,7 +31,35 @@ class ReadyAPI:
                     "assignees": [{"id": 7}],
                     "labels": ["ready-for-agent"],
                     "issue_type": "issue",
+                    "created_at": "2026-11-18T09:30:00Z",
                     "updated_at": "2026-11-20T00:00:00Z",
+                    "blocked_by": [
+                        {
+                            "iid": 12,
+                            "project_id": 123,
+                            "state": "closed",
+                            "title": "Earlier prerequisite access_token=fixture-gitlab-secret",
+                            "link_type": "is_blocked_by",
+                        },
+                        {
+                            "iid": 9,
+                            "project_id": 999,
+                            "state": "opened",
+                            "title": "Cross-project contract",
+                            "references": {"full": "platform/core#9"},
+                            "web_url": "https://gitlab.example.com/platform/core/-/issues/9",
+                            "link_type": "is_blocked_by",
+                        },
+                        {
+                            "iid": 10,
+                            "project_id": 999,
+                            "state": "opened",
+                            "title": "Untrusted external link",
+                            "references": {"full": "evil/repo#10"},
+                            "web_url": "https://evil.invalid/evil/repo/-/issues/10",
+                            "link_type": "is_blocked_by",
+                        },
+                    ],
                 }
             ],
             "next_page": None,
@@ -65,9 +93,25 @@ def test_ready_issue_snapshot_is_shared_and_goes_stale_when_held(settings, store
         first = queries.ready_issues(123)
         second = queries.ready_issues(123)
 
+        assert_contract("ReadyIssuePage", first)
         assert first["items"][0]["issue_iid"] == 45
         assert first["items"][0]["readiness"] == "ready"
         assert first["items"][0]["assigned_owner_id"] == 7
+        assert first["items"][0]["created_at"] == "2026-11-18T09:30:00.000000Z"
+        assert first["items"][0]["updated_at"] == "2026-11-20T00:00:00.000000Z"
+        blockers = first["items"][0]["blocked_by"]
+        assert len(blockers) == 3
+        assert blockers[0]["reference"] == "#12"
+        assert blockers[0]["web_url"] == "https://gitlab.example.com/team/service/-/issues/12"
+        assert "fixture-gitlab-secret" not in blockers[0]["title"]
+        assert blockers[1] == {
+            "project_id": 999,
+            "issue_iid": 9,
+            "reference": "platform/core#9",
+            "title": "Cross-project contract",
+            "web_url": "https://gitlab.example.com/platform/core/-/issues/9",
+        }
+        assert blockers[2]["web_url"] is None
         assert first["items"][0]["can_run"] is True
         assert api.reads == 1
         assert second["items"][0]["issue_iid"] == 45
@@ -94,9 +138,7 @@ def test_ready_issue_route_serves_the_contracted_page_when_held(settings, store,
     sign_in(client)
     try:
         runtime.start()
-        response = client.get(
-            "/api/v1/projects/123/ready-issues", base_url="http://localhost:5173"
-        )
+        response = client.get("/api/v1/projects/123/ready-issues", base_url="http://localhost:5173")
 
         assert response.status_code == 200
         assert response.json["items"] == []
@@ -157,7 +199,90 @@ def test_ready_issue_read_is_bounded_and_filtered(settings, monkeypatch):
     )
 
     assert result["items"][0]["iid"] == 45
+    assert result["items"][0]["blocked_by"] == []
     assert calls[0][1]["assignee_id"] == 7
     assert calls[0][1]["labels"] == "ready-for-agent"
     assert calls[0][1]["state"] == "opened"
     assert calls[0][1]["per_page"] == 10
+    assert calls[1][0].endswith("/api/v4/projects/123/issues/45/links")
+    assert calls[1][1] == {"per_page": 100, "page": 1}
+
+
+def test_ready_issue_links_extract_only_is_blocked_by_regardless_of_blocker_state(monkeypatch):
+    issue_row = {
+        "iid": 45,
+        "project_id": 123,
+        "state": "opened",
+        "title": "Prepare the Banter fix",
+        "assignees": [{"id": 7}],
+        "labels": ["ready-for-agent"],
+        "issue_type": "issue",
+        "created_at": "2026-11-18T09:30:00Z",
+    }
+    links = [
+        {
+            "iid": 10,
+            "project_id": 123,
+            "title": "Related item",
+            "state": "opened",
+            "link_type": "relates_to",
+        },
+        {
+            "iid": 11,
+            "project_id": 123,
+            "title": "Downstream item",
+            "state": "opened",
+            "link_type": "blocks",
+        },
+        {
+            "iid": 12,
+            "project_id": 123,
+            "title": "Closed blocker",
+            "state": "closed",
+            "link_type": "is_blocked_by",
+        },
+        {
+            "iid": 13,
+            "project_id": 123,
+            "title": "Open blocker",
+            "state": "opened",
+            "link_type": "is_blocked_by",
+        },
+    ]
+
+    class Response:
+        status_code = 200
+        headers = {"X-Next-Page": ""}
+
+        def __init__(self, value):
+            self.body = io.BytesIO(json.dumps(value).encode())
+            self.raw = self
+
+        def read(self, amount, decode_content):
+            return self.body.read(amount)
+
+        def close(self):
+            pass
+
+    class Session:
+        def __init__(self):
+            self.headers = {}
+            self.trust_env = True
+
+        def mount(self, prefix, adapter):
+            pass
+
+        def get(self, url, **options):
+            if url.endswith("/issues/45/links"):
+                return Response(links)
+            return Response([issue_row])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("autofix.gitlab.requests.Session", Session)
+    result = GitLab("https://gitlab.example.com", "fixture-token").ready_issues(
+        123, 7, page=1, deadline=time.monotonic() + 5
+    )
+
+    assert [item["iid"] for item in result["items"][0]["blocked_by"]] == [12, 13]

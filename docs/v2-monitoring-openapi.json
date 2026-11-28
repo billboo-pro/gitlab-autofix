@@ -334,14 +334,27 @@
           "stale": {"type": "boolean"}, "reason": {"$ref": "#/components/schemas/NullableText"}, "gitlab_observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "observed_at": {"$ref": "#/components/schemas/UtcTimestamp"}
         }
       },
+      "IssueBlocker": {
+        "type": "object", "additionalProperties": false,
+        "required": ["project_id", "issue_iid", "reference", "title", "web_url"],
+        "description": "Observed GitLab issue-link entry from the issue's blocked-by list (link_type is_blocked_by), regardless of whether the linked issue is currently open or closed.",
+        "properties": {
+          "project_id": {"$ref": "#/components/schemas/IntegerId"}, "issue_iid": {"$ref": "#/components/schemas/IntegerId"},
+          "reference": {"type": "string", "minLength": 1, "maxLength": 255}, "title": {"type": "string", "maxLength": 512},
+          "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}
+        }
+      },
       "ReadyIssue": {
         "type": "object", "additionalProperties": false,
-        "required": ["project_id", "issue_iid", "title", "assigned_owner_id", "readiness", "updated_at", "web_url", "job", "can_run", "run_block_reason"],
+        "required": ["project_id", "issue_iid", "title", "assigned_owner_id", "readiness", "created_at", "updated_at", "blocked_by", "web_url", "job", "can_run", "run_block_reason"],
         "properties": {
           "project_id": {"$ref": "#/components/schemas/IntegerId"}, "issue_iid": {"$ref": "#/components/schemas/IntegerId"},
           "title": {"type": "string", "maxLength": 512}, "assigned_owner_id": {"$ref": "#/components/schemas/NullableId"},
           "readiness": {"type": "string", "enum": ["ready", "not_ready", "unknown"]},
-          "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "web_url": {"type": "string", "format": "uri", "maxLength": 4096},
+          "created_at": {"$ref": "#/components/schemas/NullableTimestamp"},
+          "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"},
+          "blocked_by": {"type": "array", "maxItems": 100, "items": {"$ref": "#/components/schemas/IssueBlocker"}},
+          "web_url": {"type": "string", "format": "uri", "maxLength": 4096},
           "job": {"anyOf": [{"$ref": "#/components/schemas/JobSummary"}, {"type": "null"}]}, "can_run": {"type": "boolean"}, "run_block_reason": {"$ref": "#/components/schemas/NullableText"}
         }
       },
