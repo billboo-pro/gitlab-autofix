@@ -157,6 +157,21 @@ class ReadyIssues:
         project = self.settings.projects[project_id]
         created_at = _iso_timestamp(row.get("created_at"))
         updated_at = _iso_timestamp(row.get("updated_at"))
+        inspected = self.inspect_issue(row, project_id)
+        return {
+            "project_id": project_id,
+            "issue_iid": row["iid"],
+            "title": display_text(row.get("title"), self.settings, 512) or "",
+            "assigned_owner_id": owner_id,
+            "readiness": "ready",
+            "created_at": created_at,
+            "updated_at": updated_at,
+            "blocker_status": inspected["blocker_status"],
+            "blocked_by": inspected["blocked_by"],
+            "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
+        }
+
+    def inspect_issue(self, row, project_id, api=None, *, deadline=None):
         raw_blockers = row.get("blocked_by", [])
         if not isinstance(raw_blockers, list) or len(raw_blockers) > 100:
             raise ValueError("Untrusted ready-issue blocker metadata")
@@ -175,18 +190,12 @@ class ReadyIssues:
             if key not in seen and len(blocked_by) < 100:
                 seen.add(key)
                 blocked_by.append(projected)
-        return {
-            "project_id": project_id,
-            "issue_iid": row["iid"],
-            "title": display_text(row.get("title"), self.settings, 512) or "",
-            "assigned_owner_id": owner_id,
-            "readiness": "ready",
-            "created_at": created_at,
-            "updated_at": updated_at,
-            "blocker_status": self._blocker_status(blocked_by),
-            "blocked_by": blocked_by,
-            "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
-        }
+        probe = {"blocked_by": blocked_by, "blocker_status": self._blocker_status(blocked_by)}
+        if api is not None and blocked_by:
+            self._resolve_blocker_states(
+                [probe], api, deadline=deadline if deadline is not None else self.clock() + 5
+            )
+        return probe
 
     @staticmethod
     def _blocker_state(raw_state):

@@ -21,6 +21,7 @@ from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipelin
 from autofix.models import Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope, tagged_pids
+from autofix.ready_issues import ReadyIssues
 from autofix.rules import issue_ready
 from autofix.security_audit import (
     AuditError,
@@ -365,6 +366,25 @@ class OperatorControls:
                         "The issue is not open, assigned to the Automation Owner "
                         "and labelled ready-for-agent.",
                     )
+                if project_id in self.settings.projects:
+                    try:
+                        blockers = ReadyIssues(self.settings, lambda: None).inspect_issue(
+                            {**issue, "project_id": project_id, "iid": iid},
+                            project_id,
+                            api=self.api,
+                        )
+                    except Exception:
+                        raise APIError(
+                            503,
+                            "dependency_unavailable",
+                            "Issue blocker status is temporarily unavailable.",
+                        ) from None
+                    if blockers["blocker_status"] == "blocked":
+                        raise APIError(
+                            409,
+                            "issue_blocked",
+                            "The issue is blocked by open prerequisites.",
+                        )
             return Event("issue_fix", project_id, iid, branch=f"fix/issue-{iid}")
         if self.api is None:
             raise APIError(

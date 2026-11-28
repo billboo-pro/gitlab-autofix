@@ -437,6 +437,8 @@ class MonitoringQueries:
                 if not self.runtime.automation.work_enabled()
                 else "Issue metadata is stale."
                 if result["stale"]
+                else "Issue is blocked by open prerequisites."
+                if item.get("blocker_status") == "blocked"
                 else None
             )
             if reason is None:

@@ -115,7 +115,8 @@ def test_ready_issue_snapshot_is_shared_and_goes_stale_when_held(settings, store
             "web_url": "https://gitlab.example.com/platform/core/-/issues/9",
         }
         assert blockers[2]["web_url"] is None
-        assert first["items"][0]["can_run"] is True
+        assert first["items"][0]["can_run"] is False
+        assert first["items"][0]["run_block_reason"] == "Issue is blocked by open prerequisites."
         assert api.reads == 1
         assert second["items"][0]["issue_iid"] == 45
 
@@ -123,6 +124,7 @@ def test_ready_issue_snapshot_is_shared_and_goes_stale_when_held(settings, store
         held = queries.ready_issues(123)
 
         assert held["items"][0]["can_run"] is False
+        assert held["items"][0]["run_block_reason"] == "Automation is held."
         assert held["stale"] is True
         assert held["availability"] == "cached"
         assert api.reads == 1
@@ -332,6 +334,8 @@ def test_ready_issue_parses_markdown_blocked_by_and_batches_single_state_lookup(
         items = {item["issue_iid"]: item for item in page["items"]}
 
         assert items[2691]["blocker_status"] == "blocked"
+        assert items[2691]["can_run"] is False
+        assert items[2691]["run_block_reason"] == "Issue is blocked by open prerequisites."
         assert items[2691]["blocked_by"] == [
             {
                 "project_id": 123,
@@ -351,8 +355,10 @@ def test_ready_issue_parses_markdown_blocked_by_and_batches_single_state_lookup(
             },
         ]
 
-        # #2694's sole blocker (#2696) is closed -> status becomes "unblocked"
+        # #2694's sole blocker (#2696) is closed -> status becomes "unblocked" and can_run is True
         assert items[2694]["blocker_status"] == "unblocked"
+        assert items[2694]["can_run"] is True
+        assert items[2694]["run_block_reason"] is None
         assert [(b["reference"], b["state"]) for b in items[2694]["blocked_by"]] == [
             ("#2696", "closed")
         ]
@@ -429,3 +435,69 @@ def test_batched_issues_by_iids_uses_single_request_with_deduplicated_iids(monke
     assert calls[0][1]["per_page"] == 100
     assert by_iid[12]["state"] == "closed"
     assert by_iid[45]["state"] == "opened"
+
+
+def test_controls_refuse_queue_fix_for_blocked_issue_and_admit_unblocked_issue(
+    settings, store, tmp_path
+):
+    import pytest
+
+    from autofix.controls import local_actor
+    from autofix.monitoring_types import APIError
+
+    class AdmissionAPI:
+        def issue(self, project, iid):
+            assert project == 123
+            description = (
+                "## Blocked by\n\n- #2694\n" if iid == 2691 else "## Blocked by\n\n- #2696\n"
+            )
+            return {
+                "iid": iid,
+                "project_id": 123,
+                "state": "opened",
+                "title": f"Issue #{iid}",
+                "assignees": [{"id": 7}],
+                "labels": ["ready-for-agent"],
+                "issue_type": "issue",
+                "description": description,
+            }
+
+        def issues_by_iids(self, project, iids, *, deadline):
+            return {
+                2694: {"iid": 2694, "project_id": 123, "state": "opened", "title": "Open blocker"},
+                2696: {
+                    "iid": 2696,
+                    "project_id": 123,
+                    "state": "closed",
+                    "title": "Closed blocker",
+                },
+            }
+
+    configuration, package, _request = manual_qualification_fixture(settings, tmp_path)
+    runtime = _runtime(
+        configuration, package, FixtureExecutionFactory(blocked=True, api=AdmissionAPI())
+    )
+    try:
+        runtime.start()
+        _enable(runtime)
+
+        with pytest.raises(APIError) as blocked:
+            runtime.controls.apply(
+                "start",
+                {"project_id": 123, "resource_type": "issue", "resource_iid": 2691},
+                key="blocked-issue-start",
+                actor=local_actor(),
+            )
+        assert blocked.value.status == 409
+        assert blocked.value.code == "issue_blocked"
+
+        admitted = runtime.controls.apply(
+            "start",
+            {"project_id": 123, "resource_type": "issue", "resource_iid": 2694},
+            key="unblocked-issue-start",
+            actor=local_actor(),
+        )
+        assert admitted.status == 202
+        assert admitted.body["state"] == "applied"
+    finally:
+        runtime.stop()
