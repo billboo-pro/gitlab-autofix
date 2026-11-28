@@ -13,7 +13,26 @@ from autofix.monitoring_types import APIError, display_text, timestamp
 from autofix.rules import issue_ready
 
 PAGE_SIZE = 10
-ISSUE_WEB_PATH = re.compile(r"/[A-Za-z0-9_./-]+/-/(?:issues|work_items)/[1-9][0-9]*")
+ISSUE_WEB_PATH = re.compile(r"/([A-Za-z0-9_./-]+?)/-/(?:issues|work_items)/([1-9][0-9]*)")
+HEADING_BLOCKED_BY = re.compile(
+    r"^\s*#{1,6}\s*\*{0,2}\s*blocked\s+by\s*\*{0,2}\s*:?\s*(.*)$", re.IGNORECASE
+)
+ANY_HEADING = re.compile(r"^\s*#{1,6}\s+\S")
+HORIZONTAL_RULE = re.compile(r"^\s*(?:---+|\*\*\*+|___+)\s*$")
+INLINE_BLOCKED_BY = re.compile(
+    r"^\s*(?:[-*+]\s+)?\*{0,2}\s*blocked\s+by\s*\*{0,2}\s*:\s*(.+)$", re.IGNORECASE
+)
+CODE_FENCE = re.compile(r"^\s*(?:```|~~~)")
+LIST_PREFIX = re.compile(r"^\s*(?:(?:[-*+]|\d+[.)])\s+)?(?:\[[ xX]\]\s+)?[*_`~]*\s*")
+NONE_PREFIX = re.compile(
+    r"^(?:none|nothing|n/a|nil|no\s+blockers?|not\s+blocked|unblocked)\b", re.IGNORECASE
+)
+MARKDOWN_LINK = re.compile(r"\[([^\]]*)\]\((https?://[^)\s]+)\)")
+BARE_URL = re.compile(r"https?://[^\s)>\]\"']+")
+ISSUE_REF = re.compile(
+    r"(?<![A-Za-z0-9_/!-])([A-Za-z0-9_.-]+(?:/[A-Za-z0-9_.-]+)+)?#([1-9][0-9]*)\b"
+)
+BARE_REF_LABEL = re.compile(r"^(?:issue\s+)?(?:[A-Za-z0-9_./-]+)?#[1-9][0-9]*$", re.IGNORECASE)
 
 
 def _iso_timestamp(value):
@@ -139,7 +158,21 @@ class ReadyIssues:
         raw_blockers = row.get("blocked_by", [])
         if not isinstance(raw_blockers, list) or len(raw_blockers) > 100:
             raise ValueError("Untrusted ready-issue blocker metadata")
-        blocked_by = [self._project_blocker(item, project_id) for item in raw_blockers]
+        blocked_by = []
+        seen = set()
+        for item in raw_blockers:
+            projected = self._project_blocker(item, project_id)
+            if projected["project_id"] == project_id and projected["issue_iid"] == row["iid"]:
+                continue
+            key = (projected["project_id"] or projected["reference"], projected["issue_iid"])
+            if key not in seen:
+                seen.add(key)
+                blocked_by.append(projected)
+        for projected in self._description_blockers(row.get("description"), project_id, row["iid"]):
+            key = (projected["project_id"] or projected["reference"], projected["issue_iid"])
+            if key not in seen and len(blocked_by) < 100:
+                seen.add(key)
+                blocked_by.append(projected)
         return {
             "project_id": project_id,
             "issue_iid": row["iid"],
@@ -151,6 +184,134 @@ class ReadyIssues:
             "blocked_by": blocked_by,
             "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
         }
+
+    def _description_blockers(self, description, current_project_id, current_iid):
+        if not isinstance(description, str) or not description:
+            return []
+        lines = []
+        in_fence = False
+        in_section = False
+        for raw_line in description[:65536].splitlines():
+            if CODE_FENCE.match(raw_line):
+                in_fence = not in_fence
+                continue
+            if in_fence:
+                continue
+            heading = HEADING_BLOCKED_BY.match(raw_line)
+            if heading:
+                in_section = True
+                if heading.group(1).strip():
+                    lines.append(heading.group(1).strip())
+                continue
+            if in_section:
+                if ANY_HEADING.match(raw_line) or HORIZONTAL_RULE.match(raw_line):
+                    in_section = False
+                else:
+                    lines.append(raw_line)
+                    continue
+            inline = INLINE_BLOCKED_BY.match(raw_line)
+            if inline:
+                lines.append(inline.group(1).strip())
+        if not lines:
+            return []
+        current_project = self.settings.projects[current_project_id]
+        by_path = {proj.path: proj for proj in self.settings.projects.values()}
+        base = urlsplit(self.settings.gitlab_url)
+        found = []
+
+        def make_entry(ns_path, iid, title, trusted_host=True):
+            clean_title = "" if BARE_REF_LABEL.fullmatch(title.strip()) else title.strip()
+            if not ns_path or ns_path == current_project.path:
+                if iid == current_iid:
+                    return None
+                return {
+                    "project_id": current_project_id,
+                    "issue_iid": iid,
+                    "reference": f"#{iid}",
+                    "title": display_text(clean_title, self.settings, 512) or "",
+                    "web_url": f"{self.settings.gitlab_url}/{current_project.path}/-/issues/{iid}",
+                }
+            if ns_path in by_path:
+                proj = by_path[ns_path]
+                return {
+                    "project_id": proj.id,
+                    "issue_iid": iid,
+                    "reference": f"{proj.path}#{iid}",
+                    "title": display_text(clean_title, self.settings, 512) or "",
+                    "web_url": f"{self.settings.gitlab_url}/{proj.path}/-/issues/{iid}",
+                }
+            return {
+                "project_id": None,
+                "issue_iid": iid,
+                "reference": display_text(f"{ns_path}#{iid}", self.settings, 255) or f"#{iid}",
+                "title": display_text(clean_title, self.settings, 512) or "",
+                "web_url": f"{self.settings.gitlab_url}/{ns_path}/-/issues/{iid}"
+                if trusted_host
+                else None,
+            }
+
+        def parse_issue_url(url_value, label=""):
+            if len(url_value) > 4096:
+                return None
+            parsed = urlsplit(url_value)
+            match = ISSUE_WEB_PATH.fullmatch(parsed.path.rstrip("/"))
+            if not match or parsed.username or parsed.password:
+                return None
+            ns_path, iid_text = match.group(1), match.group(2)
+            iid = int(iid_text)
+            if not 1 <= iid < 2**53:
+                return None
+            same_host = (parsed.scheme, parsed.netloc) == (
+                base.scheme,
+                base.netloc,
+            ) and parsed.scheme in {"http", "https"}
+            if not same_host:
+                return None
+            return make_entry(ns_path, iid, label, trusted_host=True)
+
+        for line in lines:
+            stripped = LIST_PREFIX.sub("", line).strip()
+            if not stripped or NONE_PREFIX.match(stripped):
+                continue
+            line_entries = []
+
+            def consume_markdown_link(match, entries=line_entries):
+                label, url_value = match.group(1).strip(), match.group(2).strip()
+                entry = parse_issue_url(url_value, label)
+                if entry is not None:
+                    entries.append(entry)
+                    return " "
+                return label
+
+            remaining = MARKDOWN_LINK.sub(consume_markdown_link, stripped)
+
+            def consume_bare_url(match, entries=line_entries):
+                url_value = match.group(0).rstrip(".,;:)")
+                entry = parse_issue_url(url_value)
+                if entry is not None:
+                    entries.append(entry)
+                    return " "
+                return match.group(0)
+
+            remaining = BARE_URL.sub(consume_bare_url, remaining)
+            ref_matches = list(ISSUE_REF.finditer(remaining))
+            summary = ""
+            if not line_entries and len(ref_matches) == 1:
+                m = ref_matches[0]
+                before = remaining[: m.start()].rstrip(" (\t:-—–")
+                after = remaining[m.end() :].lstrip(" )\t:-—–")
+                prose = f"{before} {after}".strip().strip("().:-—–")
+                summary = prose
+            for ref_match in ref_matches:
+                ns_path, iid_text = ref_match.group(1), ref_match.group(2)
+                iid = int(iid_text)
+                if not 1 <= iid < 2**53:
+                    continue
+                entry = make_entry(ns_path, iid, summary)
+                if entry is not None:
+                    line_entries.append(entry)
+            found.extend(line_entries)
+        return found
 
     def _project_blocker(self, item, current_project_id):
         if not isinstance(item, dict):

@@ -286,3 +286,103 @@ def test_ready_issue_links_extract_only_is_blocked_by_regardless_of_blocker_stat
     )
 
     assert [item["iid"] for item in result["items"][0]["blocked_by"]] == [12, 13]
+
+
+def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(
+    settings, store, tmp_path
+):
+    class MarkdownReadyAPI:
+        def ready_issues(self, project, owner, *, page, deadline):
+            base = {
+                "project_id": 123,
+                "state": "opened",
+                "assignees": [{"id": 7}],
+                "labels": ["ready-for-agent"],
+                "issue_type": "issue",
+                "created_at": "2026-11-28T00:00:00Z",
+                "updated_at": "2026-11-28T01:00:00Z",
+                "blocked_by": [],
+            }
+            return {
+                "items": [
+                    {
+                        **base,
+                        "iid": 2691,
+                        "title": "feat(webhooks): allow mention-only bot Web Push",
+                        "description": (
+                            "## Scope\n\nImplement slice 5 (#2600 is background context).\n\n"
+                            "## Blocked by\n\n"
+                            "This body list is the blocking source of truth because this GitLab "
+                            "license rejects native blocking links (HTTP 403).\n\n"
+                            "- [feat(webhooks): resolve exact email mentions and render suffix]"
+                            "(https://gitlab.example.com/team/service/-/issues/2694)\n"
+                            "- [feat(webhooks): govern bot channel-wide mentions]"
+                            "(https://gitlab.example.com/team/service/-/work_items/2692)\n"
+                        ),
+                    },
+                    {
+                        **base,
+                        "iid": 2708,
+                        "title": "Release post build",
+                        "description": (
+                            "## Blocked by\n\n"
+                            "None for the build. Its first real post waits for #2707 (the setup).\n"
+                        ),
+                    },
+                    {
+                        **base,
+                        "iid": 2736,
+                        "title": "Follow-up ticket",
+                        "description": (
+                            "## Blocked by\n\n"
+                            "#2708 (!1554 must merge first; this extends its script).\n\n"
+                            "## Incident\n\n#9999 unrelated section.\n"
+                        ),
+                    },
+                    {
+                        **base,
+                        "iid": 2711,
+                        "title": "Inline blocked ticket",
+                        "description": (
+                            "```markdown\n## Blocked by\n- #8888\n```\n"
+                            "Blocked by: #2710, platform/core#42\n"
+                        ),
+                    },
+                ],
+                "next_page": None,
+            }
+
+    configuration, package, _request = manual_qualification_fixture(settings, tmp_path)
+    runtime = _runtime(configuration, package, FixtureExecutionFactory(api=MarkdownReadyAPI()))
+    queries = MonitoringQueries(configuration, store, runtime)
+    try:
+        runtime.start()
+        _enable(runtime)
+        page = queries.ready_issues(123)
+        assert_contract("ReadyIssuePage", page)
+        by_iid = {item["issue_iid"]: item["blocked_by"] for item in page["items"]}
+
+        assert by_iid[2691] == [
+            {
+                "project_id": 123,
+                "issue_iid": 2694,
+                "reference": "#2694",
+                "title": "feat(webhooks): resolve exact email mentions and render suffix",
+                "web_url": "https://gitlab.example.com/team/service/-/issues/2694",
+            },
+            {
+                "project_id": 123,
+                "issue_iid": 2692,
+                "reference": "#2692",
+                "title": "feat(webhooks): govern bot channel-wide mentions",
+                "web_url": "https://gitlab.example.com/team/service/-/issues/2692",
+            },
+        ]
+        assert by_iid[2708] == []
+        assert [(b["reference"], b["issue_iid"]) for b in by_iid[2736]] == [("#2708", 2708)]
+        assert [(b["project_id"], b["reference"], b["issue_iid"]) for b in by_iid[2711]] == [
+            (123, "#2710", 2710),
+            (None, "platform/core#42", 42),
+        ]
+    finally:
+        runtime.stop()

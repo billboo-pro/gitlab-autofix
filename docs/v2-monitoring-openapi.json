@@ -337,9 +337,9 @@
       "IssueBlocker": {
         "type": "object", "additionalProperties": false,
         "required": ["project_id", "issue_iid", "reference", "title", "web_url"],
-        "description": "Observed GitLab issue-link entry from the issue's blocked-by list (link_type is_blocked_by), regardless of whether the linked issue is currently open or closed.",
+        "description": "Observed blocker entry from the issue's blocked-by section/links, regardless of whether the referenced issue is currently open or closed.",
         "properties": {
-          "project_id": {"$ref": "#/components/schemas/IntegerId"}, "issue_iid": {"$ref": "#/components/schemas/IntegerId"},
+          "project_id": {"$ref": "#/components/schemas/NullableId"}, "issue_iid": {"$ref": "#/components/schemas/IntegerId"},
           "reference": {"type": "string", "minLength": 1, "maxLength": 255}, "title": {"type": "string", "maxLength": 512},
           "web_url": {"type": ["string", "null"], "format": "uri", "maxLength": 4096}
         }
