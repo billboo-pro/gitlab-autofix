@@ -199,93 +199,11 @@ def test_ready_issue_read_is_bounded_and_filtered(settings, monkeypatch):
     )
 
     assert result["items"][0]["iid"] == 45
-    assert result["items"][0]["blocked_by"] == []
+    assert len(calls) == 1
     assert calls[0][1]["assignee_id"] == 7
     assert calls[0][1]["labels"] == "ready-for-agent"
     assert calls[0][1]["state"] == "opened"
     assert calls[0][1]["per_page"] == 10
-    assert calls[1][0].endswith("/api/v4/projects/123/issues/45/links")
-    assert calls[1][1] == {"per_page": 100, "page": 1}
-
-
-def test_ready_issue_links_extract_only_is_blocked_by_regardless_of_blocker_state(monkeypatch):
-    issue_row = {
-        "iid": 45,
-        "project_id": 123,
-        "state": "opened",
-        "title": "Prepare the Banter fix",
-        "assignees": [{"id": 7}],
-        "labels": ["ready-for-agent"],
-        "issue_type": "issue",
-        "created_at": "2026-11-18T09:30:00Z",
-    }
-    links = [
-        {
-            "iid": 10,
-            "project_id": 123,
-            "title": "Related item",
-            "state": "opened",
-            "link_type": "relates_to",
-        },
-        {
-            "iid": 11,
-            "project_id": 123,
-            "title": "Downstream item",
-            "state": "opened",
-            "link_type": "blocks",
-        },
-        {
-            "iid": 12,
-            "project_id": 123,
-            "title": "Closed blocker",
-            "state": "closed",
-            "link_type": "is_blocked_by",
-        },
-        {
-            "iid": 13,
-            "project_id": 123,
-            "title": "Open blocker",
-            "state": "opened",
-            "link_type": "is_blocked_by",
-        },
-    ]
-
-    class Response:
-        status_code = 200
-        headers = {"X-Next-Page": ""}
-
-        def __init__(self, value):
-            self.body = io.BytesIO(json.dumps(value).encode())
-            self.raw = self
-
-        def read(self, amount, decode_content):
-            return self.body.read(amount)
-
-        def close(self):
-            pass
-
-    class Session:
-        def __init__(self):
-            self.headers = {}
-            self.trust_env = True
-
-        def mount(self, prefix, adapter):
-            pass
-
-        def get(self, url, **options):
-            if url.endswith("/issues/45/links"):
-                return Response(links)
-            return Response([issue_row])
-
-        def close(self):
-            pass
-
-    monkeypatch.setattr("autofix.gitlab.requests.Session", Session)
-    result = GitLab("https://gitlab.example.com", "fixture-token").ready_issues(
-        123, 7, page=1, deadline=time.monotonic() + 5
-    )
-
-    assert [item["iid"] for item in result["items"][0]["blocked_by"]] == [12, 13]
 
 
 def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(

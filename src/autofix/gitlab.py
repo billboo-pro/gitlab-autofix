@@ -275,24 +275,6 @@ class GitLab:
                     or "ready-for-agent" not in label_names(row.get("labels", []))
                 ):
                     raise GitLabError("Ready issue inventory identity mismatch")
-                if "blocked_by" not in row:
-                    links, _ = metadata(
-                        f"projects/{project_id}/issues/{row['iid']}/links",
-                        per_page=100,
-                        page=1,
-                    )
-                    if (
-                        not isinstance(links, list)
-                        or len(links) >= 100
-                        or any(not isinstance(item, dict) for item in links)
-                    ):
-                        raise GitLabError("Ready issue link metadata exceeds its bounded page")
-                    row = {
-                        **row,
-                        "blocked_by": [
-                            item for item in links if item.get("link_type") == "is_blocked_by"
-                        ],
-                    }
                 result.append(row)
             continuation = (
                 int(next_page)
