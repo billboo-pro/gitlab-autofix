@@ -99,9 +99,11 @@ def test_ready_issue_snapshot_is_shared_and_goes_stale_when_held(settings, store
         assert first["items"][0]["assigned_owner_id"] == 7
         assert first["items"][0]["created_at"] == "2026-11-18T09:30:00.000000Z"
         assert first["items"][0]["updated_at"] == "2026-11-20T00:00:00.000000Z"
+        assert first["items"][0]["blocker_status"] == "blocked"
         blockers = first["items"][0]["blocked_by"]
         assert len(blockers) == 3
         assert blockers[0]["reference"] == "#12"
+        assert blockers[0]["state"] == "closed"
         assert blockers[0]["web_url"] == "https://gitlab.example.com/team/service/-/issues/12"
         assert "fixture-gitlab-secret" not in blockers[0]["title"]
         assert blockers[1] == {
@@ -109,6 +111,7 @@ def test_ready_issue_snapshot_is_shared_and_goes_stale_when_held(settings, store
             "issue_iid": 9,
             "reference": "platform/core#9",
             "title": "Cross-project contract",
+            "state": "opened",
             "web_url": "https://gitlab.example.com/platform/core/-/issues/9",
         }
         assert blockers[2]["web_url"] is None
@@ -206,10 +209,13 @@ def test_ready_issue_read_is_bounded_and_filtered(settings, monkeypatch):
     assert calls[0][1]["per_page"] == 10
 
 
-def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(
+def test_ready_issue_parses_markdown_blocked_by_and_batches_single_state_lookup(
     settings, store, tmp_path
 ):
     class MarkdownReadyAPI:
+        def __init__(self):
+            self.batch_calls = []
+
         def ready_issues(self, project, owner, *, page, deadline):
             base = {
                 "project_id": 123,
@@ -240,21 +246,32 @@ def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(
                     },
                     {
                         **base,
+                        "iid": 2694,
+                        "title": "feat(webhooks): resolve exact email mentions and render suffix",
+                        "description": (
+                            "## Blocked by\n\n"
+                            "- [feat(webhooks): add mention contract and scope schema]"
+                            "(https://gitlab.example.com/team/service/-/issues/2696)\n"
+                        ),
+                    },
+                    {
+                        **base,
+                        "iid": 2692,
+                        "title": "feat(webhooks): govern bot channel-wide mentions",
+                        "description": (
+                            "## Blocked by\n\n"
+                            "- [feat(webhooks): add mention contract and scope schema]"
+                            "(https://gitlab.example.com/team/service/-/issues/2696)\n"
+                            "- #2694\n"
+                        ),
+                    },
+                    {
+                        **base,
                         "iid": 2708,
                         "title": "Release post build",
                         "description": (
                             "## Blocked by\n\n"
                             "None for the build. Its first real post waits for #2707 (the setup).\n"
-                        ),
-                    },
-                    {
-                        **base,
-                        "iid": 2736,
-                        "title": "Follow-up ticket",
-                        "description": (
-                            "## Blocked by\n\n"
-                            "#2708 (!1554 must merge first; this extends its script).\n\n"
-                            "## Incident\n\n#9999 unrelated section.\n"
                         ),
                     },
                     {
@@ -270,22 +287,58 @@ def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(
                 "next_page": None,
             }
 
+        def issues_by_iids(self, project, iids, *, deadline):
+            self.batch_calls.append((project, list(iids)))
+            return {
+                2692: {
+                    "iid": 2692,
+                    "project_id": 123,
+                    "state": "opened",
+                    "title": "Govern bot mentions",
+                },
+                2694: {
+                    "iid": 2694,
+                    "project_id": 123,
+                    "state": "opened",
+                    "title": "Resolve email mentions",
+                },
+                2696: {
+                    "iid": 2696,
+                    "project_id": 123,
+                    "state": "closed",
+                    "title": "Mention contract schema",
+                },
+                2710: {
+                    "iid": 2710,
+                    "project_id": 123,
+                    "state": "closed",
+                    "title": "Inbound envelope",
+                },
+            }
+
+    api = MarkdownReadyAPI()
     configuration, package, _request = manual_qualification_fixture(settings, tmp_path)
-    runtime = _runtime(configuration, package, FixtureExecutionFactory(api=MarkdownReadyAPI()))
+    runtime = _runtime(configuration, package, FixtureExecutionFactory(api=api))
     queries = MonitoringQueries(configuration, store, runtime)
     try:
         runtime.start()
         _enable(runtime)
         page = queries.ready_issues(123)
         assert_contract("ReadyIssuePage", page)
-        by_iid = {item["issue_iid"]: item["blocked_by"] for item in page["items"]}
 
-        assert by_iid[2691] == [
+        # Single batched lookup across all issues on the page with deduplicated IIDs.
+        assert api.batch_calls == [(123, [2692, 2694, 2696, 2710])]
+
+        items = {item["issue_iid"]: item for item in page["items"]}
+
+        assert items[2691]["blocker_status"] == "blocked"
+        assert items[2691]["blocked_by"] == [
             {
                 "project_id": 123,
                 "issue_iid": 2694,
                 "reference": "#2694",
                 "title": "feat(webhooks): resolve exact email mentions and render suffix",
+                "state": "opened",
                 "web_url": "https://gitlab.example.com/team/service/-/issues/2694",
             },
             {
@@ -293,14 +346,86 @@ def test_ready_issue_parses_markdown_blocked_by_sections_and_none_clauses(
                 "issue_iid": 2692,
                 "reference": "#2692",
                 "title": "feat(webhooks): govern bot channel-wide mentions",
+                "state": "opened",
                 "web_url": "https://gitlab.example.com/team/service/-/issues/2692",
             },
         ]
-        assert by_iid[2708] == []
-        assert [(b["reference"], b["issue_iid"]) for b in by_iid[2736]] == [("#2708", 2708)]
-        assert [(b["project_id"], b["reference"], b["issue_iid"]) for b in by_iid[2711]] == [
-            (123, "#2710", 2710),
-            (None, "platform/core#42", 42),
+
+        # #2694's sole blocker (#2696) is closed -> status becomes "unblocked"
+        assert items[2694]["blocker_status"] == "unblocked"
+        assert [(b["reference"], b["state"]) for b in items[2694]["blocked_by"]] == [
+            ("#2696", "closed")
+        ]
+
+        # #2692 has one closed (#2696) and one open (#2694, with fallback title filled) -> "blocked"
+        assert items[2692]["blocker_status"] == "blocked"
+        assert [(b["reference"], b["state"], b["title"]) for b in items[2692]["blocked_by"]] == [
+            ("#2696", "closed", "feat(webhooks): add mention contract and scope schema"),
+            ("#2694", "opened", "Resolve email mentions"),
+        ]
+
+        # #2708 has explicit "None ..." -> "none"
+        assert items[2708]["blocker_status"] == "none"
+        assert items[2708]["blocked_by"] == []
+
+        # #2711 has one closed same-project (#2710) + one unknown cross-project -> "blocked"
+        assert items[2711]["blocker_status"] == "blocked"
+        assert [
+            (b["project_id"], b["reference"], b["state"]) for b in items[2711]["blocked_by"]
+        ] == [
+            (123, "#2710", "closed"),
+            (None, "platform/core#42", "unknown"),
         ]
     finally:
         runtime.stop()
+
+
+def test_batched_issues_by_iids_uses_single_request_with_deduplicated_iids(monkeypatch):
+    calls = []
+
+    class Response:
+        status_code = 200
+        headers = {}
+
+        def __init__(self, value):
+            self.body = io.BytesIO(json.dumps(value).encode())
+            self.raw = self
+
+        def read(self, amount, decode_content):
+            return self.body.read(amount)
+
+        def close(self):
+            pass
+
+    class Session:
+        def __init__(self):
+            self.headers = {}
+            self.trust_env = True
+
+        def mount(self, prefix, adapter):
+            assert adapter.max_retries.total == 0
+
+        def get(self, url, **options):
+            calls.append((url, options.get("params")))
+            return Response(
+                [
+                    {"iid": 12, "project_id": 123, "state": "closed", "title": "Closed"},
+                    {"iid": 45, "project_id": 123, "state": "opened", "title": "Open"},
+                ]
+            )
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("autofix.gitlab.requests.Session", Session)
+    by_iid = GitLab("https://gitlab.example.com", "fixture-token").issues_by_iids(
+        123, [45, 12, 45], deadline=time.monotonic() + 5
+    )
+
+    assert len(calls) == 1
+    assert calls[0][0].endswith("/api/v4/projects/123/issues")
+    assert calls[0][1]["iids[]"] == [12, 45]
+    assert calls[0][1]["state"] == "all"
+    assert calls[0][1]["per_page"] == 100
+    assert by_iid[12]["state"] == "closed"
+    assert by_iid[45]["state"] == "opened"

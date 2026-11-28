@@ -287,6 +287,75 @@ class GitLab:
         finally:
             session.close()
 
+    def issues_by_iids(self, project_id, iids, *, deadline):
+        """One bounded batched read-only lookup for blocker states on a snapshot page."""
+        unique_iids = sorted(set(iids))
+        if (
+            type(project_id) is not int
+            or project_id < 1
+            or not unique_iids
+            or len(unique_iids) > 100
+            or any(type(iid) is not int or not 1 <= iid < 2**53 for iid in unique_iids)
+        ):
+            raise GitLabError("Batched issue lookup requires explicit bounded identifiers")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise GitLabError("Ready issue metadata budget reached")
+        session = requests.Session()
+        session.trust_env = False
+        session.headers.update({"PRIVATE-TOKEN": self.token, "Accept": "application/json"})
+        session.mount("https://", HTTPAdapter(max_retries=0))
+        response = None
+        try:
+            response = session.get(
+                f"{self.url}/api/v4/projects/{project_id}/issues",
+                params={
+                    "iids[]": unique_iids,
+                    "state": "all",
+                    "scope": "all",
+                    "per_page": 100,
+                    "page": 1,
+                },
+                stream=True,
+                allow_redirects=False,
+                timeout=(min(3, remaining), min(3, remaining)),
+                verify=True,
+            )
+            if response.status_code != 200:
+                raise GitLabError("Batched issue metadata read failed", response.status_code)
+            body = bytearray()
+            while True:
+                room = 2 * 1024**2 - len(body)
+                if room <= 0 or time.monotonic() >= deadline:
+                    raise GitLabError("Ready issue metadata budget reached")
+                chunk = response.raw.read(min(8192, room), decode_content=True)
+                if not chunk:
+                    break
+                body.extend(chunk)
+            rows = json.loads(body)
+        except GitLabError:
+            raise
+        except (requests.RequestException, ValueError, UnicodeError, RecursionError, OSError):
+            raise GitLabError("Batched issue metadata is unavailable or invalid") from None
+        finally:
+            if response is not None:
+                response.close()
+            session.close()
+        if not isinstance(rows, list) or len(rows) > 100:
+            raise GitLabError("Batched issue lookup returned an invalid collection")
+        allowed = set(unique_iids)
+        by_iid = {}
+        for row in rows:
+            if (
+                not isinstance(row, dict)
+                or row.get("project_id") != project_id
+                or type(row.get("iid")) is not int
+                or row["iid"] not in allowed
+            ):
+                raise GitLabError("Batched issue lookup identity mismatch")
+            by_iid[row["iid"]] = row
+        return by_iid
+
     def issue(self, project_id: int, iid: int) -> dict:
         return self.get(f"projects/{project_id}/issues/{iid}")
 

@@ -72,14 +72,16 @@ class ReadyIssues:
                     cached = None
                 if cached is None or self.clock() - cached["checked"] >= 30:
                     try:
+                        deadline = self.clock() + 5
                         data = api.ready_issues(
-                            project_id, identity.id, page=page, deadline=self.clock() + 5
+                            project_id, identity.id, page=page, deadline=deadline
                         )
                         items = [
                             self._project(row, project_id, identity.id) for row in data["items"]
                         ]
                         if len(items) > PAGE_SIZE:
                             raise ValueError("Oversized metadata page")
+                        self._resolve_blocker_states(items, api, deadline=deadline)
                         next_page = data.get("next_page")
                         if next_page is not None and (
                             type(next_page) is not int or next_page != page + 1 or next_page > 100
@@ -181,9 +183,59 @@ class ReadyIssues:
             "readiness": "ready",
             "created_at": created_at,
             "updated_at": updated_at,
+            "blocker_status": self._blocker_status(blocked_by),
             "blocked_by": blocked_by,
             "web_url": f"{self.settings.gitlab_url}/{project.path}/-/issues/{row['iid']}",
         }
+
+    @staticmethod
+    def _blocker_state(raw_state):
+        if raw_state == "closed":
+            return "closed"
+        if raw_state in {"opened", "open"}:
+            return "opened"
+        return "unknown"
+
+    @staticmethod
+    def _blocker_status(blocked_by):
+        if not blocked_by:
+            return "none"
+        if all(blocker.get("state") == "closed" for blocker in blocked_by):
+            return "unblocked"
+        return "blocked"
+
+    def _resolve_blocker_states(self, items, api, *, deadline):
+        lookup = getattr(api, "issues_by_iids", None)
+        if lookup is not None:
+            iids_by_project = {}
+            for item in items:
+                for blocker in item["blocked_by"]:
+                    target_pid = blocker["project_id"]
+                    if target_pid in self.settings.projects:
+                        iids_by_project.setdefault(target_pid, set()).add(blocker["issue_iid"])
+            resolved_by_project = {}
+            for target_pid, iids in sorted(iids_by_project.items()):
+                if len(iids) > 100:
+                    raise ValueError("Ready-issue blocker lookup exceeds bounded batch size")
+                resolved_by_project[target_pid] = lookup(
+                    target_pid, sorted(iids), deadline=deadline
+                )
+            for item in items:
+                for blocker in item["blocked_by"]:
+                    target_pid = blocker["project_id"]
+                    if target_pid not in resolved_by_project:
+                        continue
+                    found = resolved_by_project[target_pid].get(blocker["issue_iid"])
+                    if found is None:
+                        blocker["state"] = "unknown"
+                        continue
+                    blocker["state"] = self._blocker_state(found.get("state"))
+                    if not blocker["title"]:
+                        blocker["title"] = (
+                            display_text(found.get("title"), self.settings, 512) or ""
+                        )
+        for item in items:
+            item["blocker_status"] = self._blocker_status(item["blocked_by"])
 
     def _description_blockers(self, description, current_project_id, current_iid):
         if not isinstance(description, str) or not description:
@@ -229,6 +281,7 @@ class ReadyIssues:
                     "issue_iid": iid,
                     "reference": f"#{iid}",
                     "title": display_text(clean_title, self.settings, 512) or "",
+                    "state": "unknown",
                     "web_url": f"{self.settings.gitlab_url}/{current_project.path}/-/issues/{iid}",
                 }
             if ns_path in by_path:
@@ -238,6 +291,7 @@ class ReadyIssues:
                     "issue_iid": iid,
                     "reference": f"{proj.path}#{iid}",
                     "title": display_text(clean_title, self.settings, 512) or "",
+                    "state": "unknown",
                     "web_url": f"{self.settings.gitlab_url}/{proj.path}/-/issues/{iid}",
                 }
             return {
@@ -245,6 +299,7 @@ class ReadyIssues:
                 "issue_iid": iid,
                 "reference": display_text(f"{ns_path}#{iid}", self.settings, 255) or f"#{iid}",
                 "title": display_text(clean_title, self.settings, 512) or "",
+                "state": "unknown",
                 "web_url": f"{self.settings.gitlab_url}/{ns_path}/-/issues/{iid}"
                 if trusted_host
                 else None,
@@ -364,5 +419,6 @@ class ReadyIssues:
             "issue_iid": blocker_iid,
             "reference": reference,
             "title": display_text(item.get("title"), self.settings, 512) or "",
+            "state": self._blocker_state(item.get("state")),
             "web_url": web_url,
         }
