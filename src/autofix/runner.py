@@ -372,14 +372,15 @@ class Runner:
                     {"action": "tool.use", "resource": action + ":*", "effect": "allow"}
                 )
         if managed_publication:
-            for resource in (
-                "shell:*git *push*",
-                "shell:*git *send-pack*",
-                "shell:*git *http-push*",
-            ):
-                content["policies"].append(
-                    {"action": "tool.use", "resource": resource, "effect": "deny"}
-                )
+            for subcmd in ("push", "send-pack", "http-push"):
+                for prefix in ("git", "*/git", "* git", "git -*", "*/git -*", "* git -*"):
+                    content["policies"].append(
+                        {
+                            "action": "tool.use",
+                            "resource": f"shell:{prefix} {subcmd} *",
+                            "effect": "deny",
+                        }
+                    )
         path = self.settings.state_dir / "runtime" / f"{marker}.json"
         path.touch(mode=0o600)
         path.write_text(json.dumps(content))

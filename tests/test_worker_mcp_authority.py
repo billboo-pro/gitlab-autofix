@@ -157,9 +157,59 @@ def test_public_runner_launch_profile_is_read_only_and_removed_after_completion(
     if report_only:
         assert {"shell:*", "edit:*"} <= denials
     else:
-        assert "shell:*git *push*" in denials
+        assert {"shell:git push *", "shell:git -* push *", "shell:git send-pack *"} <= denials
+        assert "shell:*git *push*" not in denials
     assert seen["authorized"] and seen["launch_admitted"]
     assert not seen["profile_path"].exists()
+
+
+def test_managed_publication_shell_denials_block_git_push_without_blocking_push_filenames(settings):
+    from fnmatch import fnmatchcase
+
+    runner = Runner(settings)
+    profile_path = runner._config("autofix-push-glob-test", settings.projects[123], managed_publication=True)
+    try:
+        profile = json.loads(profile_path.read_text())
+    finally:
+        profile_path.unlink(missing_ok=True)
+
+    shell_denials = [
+        item["resource"].removeprefix("shell:")
+        for item in profile["policies"]
+        if item["action"] == "tool.use"
+        and item["effect"] == "deny"
+        and item["resource"].startswith("shell:")
+    ]
+
+    def denied(command: str) -> bool:
+        for pattern in shell_denials:
+            if fnmatchcase(command, pattern):
+                return True
+            if pattern.endswith(" *") and fnmatchcase(command, pattern[:-2]):
+                return True
+        return False
+
+    for allowed_cmd in (
+        "git add apps/api/src/routes/webhooks.test.ts packages/application/src/notifications/push-enqueue.test.ts",
+        'git commit -m "feat(webhooks): resolve exact email mentions" -m "Refs #2694"',
+        'git commit -m "feat(webhooks): allow mention-only bot Web Push + tests"',
+        "git diff -- packages/application/src/notifications/push-enqueue.test.ts",
+        "pnpm exec vitest run packages/application/src/notifications/push-enqueue.test.ts",
+    ):
+        assert not denied(allowed_cmd), f"Falsely denied safe command: {allowed_cmd}"
+
+    for blocked_cmd in (
+        "git push",
+        "git push origin fix/issue-2694",
+        "git push --force origin fix/issue-2694",
+        "/usr/bin/git push origin fix/issue-2694",
+        "GIT_SSH_COMMAND=ssh git push origin fix/issue-2694",
+        "git -C . push origin fix/issue-2694",
+        "git -c http.extraheader=x push origin fix/issue-2694",
+        "git send-pack origin HEAD:refs/heads/fix/issue-2694",
+        "git http-push origin fix/issue-2694",
+    ):
+        assert denied(blocked_cmd), f"Failed to deny remote push command: {blocked_cmd}"
 
 
 @pytest.mark.parametrize("change", [
