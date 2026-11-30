@@ -103,8 +103,8 @@ class PostgresConfig:
             raise ConfigError("TEST_PG_PROJECT_IDS and TEST_PG_INSTANCE_ID must be valid") from exc
         if ids - projects.keys():
             raise ConfigError("TEST_PG_PROJECT_IDS must be configured projects")
-        if ids and max_agents != 1:
-            raise ConfigError("The PostgreSQL test pilot requires MAX_AGENTS=1")
+        if ids and not 1 <= max_agents <= 2:
+            raise ConfigError("The PostgreSQL test capability supports MAX_AGENTS of 1 or 2")
         host = str(env.get("TEST_PG_HOST") or "127.0.0.1")
         if host != "127.0.0.1":
             raise ConfigError("TEST_PG_HOST must be the explicit loopback address 127.0.0.1")

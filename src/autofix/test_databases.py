@@ -8,6 +8,7 @@ import re
 import secrets
 import subprocess
 import tempfile
+import threading
 from dataclasses import dataclass, field
 from importlib.resources import files
 from pathlib import Path
@@ -371,6 +372,8 @@ class TestDatabases:
         self.folder = settings.state_dir / "test-databases"
         self.owner = hashlib.sha256(str(settings.state_dir.resolve()).encode()).hexdigest()
         self.errors: list[str] = []
+        self._lock = threading.RLock()
+        self._active_markers: set[str] = set()
 
     def _record(self, marker, project_id):
         if self.folder.is_symlink():
@@ -398,90 +401,102 @@ class TestDatabases:
             Path(temporary).unlink(missing_ok=True)
 
     def acquire(self, project_id, marker, stop):
-        if not self.config or project_id not in self.config.projects:
-            return None
-        names(marker)
-        if stop.is_set():
-            raise DatabaseError("Stopped before preparing test PostgreSQL")
-        if self.errors or (self.folder.exists() and list(self.folder.glob("*.json"))):
-            raise DatabaseError(
-                "Outstanding test leases require cleanup before another database run"
-            )
-        self.control.verify()
-        self._record(marker, project_id)  # Durable before any create; no passwords in this record.
-        password = secrets.token_urlsafe(32)
-        try:
-            self.control.create(marker, self.owner, project_id, password)
+        with self._lock:
+            if not self.config or project_id not in self.config.projects:
+                return None
+            names(marker)
             if stop.is_set():
-                raise DatabaseError("Stopped during test PostgreSQL preparation")
-            return DatabaseLease(self, marker, project_id, password)
-        except Exception:
-            self.release(marker)
-            raise
+                raise DatabaseError("Stopped before preparing test PostgreSQL")
+            existing = (
+                {path.stem for path in self.folder.glob("*.json")}
+                if self.folder.exists()
+                else set()
+            )
+            orphans = existing - self._active_markers
+            if self.errors or orphans or marker in self._active_markers:
+                raise DatabaseError(
+                    "Outstanding test leases require cleanup before another database run"
+                )
+            if len(self._active_markers) >= max(1, self.settings.max_agents):
+                raise DatabaseError("Test PostgreSQL lease concurrency limit reached")
+            self.control.verify()
+            self._record(
+                marker, project_id
+            )  # Durable before any create; no passwords in this record.
+            self._active_markers.add(marker)
+            password = secrets.token_urlsafe(32)
+            try:
+                self.control.create(marker, self.owner, project_id, password)
+                if stop.is_set():
+                    raise DatabaseError("Stopped during test PostgreSQL preparation")
+                return DatabaseLease(self, marker, project_id, password)
+            except Exception:
+                self.release(marker)
+                raise
 
     def release(self, marker, *, secrets: tuple[str, ...] | None = None):
-        names(marker)
-        evidence = self.settings.state_dir / "check-evidence" / marker
-        if evidence.is_symlink() or evidence.parent.is_symlink():
-            raise DatabaseError("Refusing a symlinked owned helper evidence directory")
-        for path in evidence.rglob("*.json") if evidence.exists() else ():
-            if path.is_symlink() or not path.is_file():
-                continue
-            if secrets is None or path.stat().st_size > 4 * 1024 * 1024:
-                # Recovery intentionally has no durable plaintext password. Do not retain raw
-                # helper payloads whose arbitrary strings cannot then be safely attributed.
-                path.write_text(
-                    json.dumps(
-                        {
-                            "verified": False,
-                            "reason": (
-                                "interruption: raw helper diagnostics withheld; replay required"
-                            ),
-                        }
-                    )
-                )
-            else:
-                content = path.read_text()
-                for secret in secrets:
-                    content = content.replace(secret, "[redacted]")
-                path.write_text(content)
-            path.chmod(0o600)
-        self.control.drop(marker, self.owner)
-        (self.folder / (marker + ".json")).unlink(missing_ok=True)
+        with self._lock:
+            try:
+                names(marker)
+                evidence = self.settings.state_dir / "check-evidence" / marker
+                if evidence.is_symlink() or evidence.parent.is_symlink():
+                    raise DatabaseError("Refusing a symlinked owned helper evidence directory")
+                for path in evidence.rglob("*.json") if evidence.exists() else ():
+                    if path.is_symlink() or not path.is_file():
+                        continue
+                    if secrets is None or path.stat().st_size > 4 * 1024 * 1024:
+                        # Recovery has no durable plaintext password; withhold raw helper
+                        # payloads whose arbitrary strings cannot be safely attributed.
+                        reason_msg = (
+                            "interruption: raw helper diagnostics withheld; replay required"
+                        )
+                        path.write_text(json.dumps({"verified": False, "reason": reason_msg}))
+                    else:
+                        content = path.read_text()
+                        for secret in secrets:
+                            content = content.replace(secret, "[redacted]")
+                        path.write_text(content)
+                    path.chmod(0o600)
+                self.control.drop(marker, self.owner)
+                (self.folder / (marker + ".json")).unlink(missing_ok=True)
+            finally:
+                self._active_markers.discard(marker)
 
     def recover(self) -> list[str]:
-        self.errors = []
-        if not self.config:
-            if self.folder.exists() and list(self.folder.glob("*.json")):
+        with self._lock:
+            self.errors = []
+            self._active_markers.clear()
+            if not self.config:
+                if self.folder.exists() and list(self.folder.glob("*.json")):
+                    self.errors.append(
+                        "Test leases remain but their controller configuration is unavailable"
+                    )
+                return self.errors
+            try:
+                markers = set()
+                for path in self.folder.glob("*.json") if self.folder.exists() else ():
+                    if path.is_symlink() or path.stat().st_size > 4096:
+                        raise DatabaseError("Unsafe test lease record; manual review required")
+                    value = json.loads(path.read_text())
+                    if not isinstance(value, dict):
+                        raise DatabaseError("Invalid test lease record; manual review required")
+                    marker = value.get("marker", "")
+                    names(marker)
+                    if (
+                        path.name != marker + ".json"
+                        or value.get("owner") != self.owner
+                        or value.get("instance_id") != self.config.instance_id
+                        or value.get("version") != 1
+                    ):
+                        raise DatabaseError("Test lease identity mismatch; manual review required")
+                    markers.add(marker)
+                markers.update(self.control.owned(self.owner))
+                for marker in sorted(markers):
+                    self.release(marker)
+            except (DatabaseError, OSError, ValueError) as exc:
                 self.errors.append(
-                    "Test leases remain but their controller configuration is unavailable"
+                    str(exc)
+                    if isinstance(exc, DatabaseError)
+                    else "Invalid/unreadable test lease record"
                 )
             return self.errors
-        try:
-            markers = set()
-            for path in self.folder.glob("*.json") if self.folder.exists() else ():
-                if path.is_symlink() or path.stat().st_size > 4096:
-                    raise DatabaseError("Unsafe test lease record; manual review required")
-                value = json.loads(path.read_text())
-                if not isinstance(value, dict):
-                    raise DatabaseError("Invalid test lease record; manual review required")
-                marker = value.get("marker", "")
-                names(marker)
-                if (
-                    path.name != marker + ".json"
-                    or value.get("owner") != self.owner
-                    or value.get("instance_id") != self.config.instance_id
-                    or value.get("version") != 1
-                ):
-                    raise DatabaseError("Test lease identity mismatch; manual review required")
-                markers.add(marker)
-            markers.update(self.control.owned(self.owner))
-            for marker in sorted(markers):
-                self.release(marker)
-        except (DatabaseError, OSError, ValueError) as exc:
-            self.errors.append(
-                str(exc)
-                if isinstance(exc, DatabaseError)
-                else "Invalid/unreadable test lease record"
-            )
-        return self.errors

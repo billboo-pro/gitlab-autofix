@@ -22,11 +22,15 @@ actual behavior being changed; a large unrelated passing-test count is not a sub
    being asserted. Update a stale expectation only when the approved behavior changed and
    replacement assertions still prove the invariant. Increasing a timeout, retrying, or
    blaming CI load without evidence is not a demonstrated fix.
-4. Decide before publication. Required checks must actually run and pass. If a required
-   check is unavailable, skipped, still failing, or needs an unprovided environment,
-   $verification_block. Operator/CI-only evidence may remain pending
-   only for an explicitly approved staged delivery; state its limits and never claim the
-   entire issue is complete. Unclear security guarantees or scope changes need human approval.
+4. Decide before publication. Local Required Checks must actually run and pass. If a local
+   required check is unavailable, skipped, still failing, or needs an unprovided local test
+   capability, $verification_block. When all product code and local test/typecheck gates in
+   scope are complete and passing, external post-MR acceptance steps that inherently require
+   Docker Compose, staging, Web Push provider delivery, CI, or human/device capture at the
+   delivered MR head do not block reporting prepared for worker MR creation: commit the clean
+   candidate, report prepared, and state those pending post-MR human/staging evidence items
+   explicitly without claiming complete issue acceptance. Unclear security guarantees or
+   unapproved code-scope omissions still need human approval.
 
 Bounded execution:
 - Run one heavyweight check at a time in the foreground. Use Vitest

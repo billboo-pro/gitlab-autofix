@@ -217,11 +217,12 @@ def format_mr_description(
         if not isinstance(check, dict):
             continue
         kind = check.get("kind", "check")
-        path = check.get("path", "")
-        cases = check.get("cases")
-        exit_code = check.get("exit_code")
+        path = check.get("path") or ("pnpm migrate" if kind == "migration" else "")
+        cases = check.get("executed_cases", check.get("cases"))
+        exit_code = check.get("exit", check.get("exit_code", 0))
         detail = f"{cases} cases, exit {exit_code}" if cases is not None else f"exit {exit_code}"
-        sections.append(f"- `{kind}` `{path}`: passed ({detail})")
+        label = f"`{kind}` `{path}`" if path else f"`{kind}`"
+        sections.append(f"- {label}: passed ({detail})")
     if claim is not None and claim.verification:
         notes = _clean_mr_text(claim.verification, 1200, secrets)
         if notes:

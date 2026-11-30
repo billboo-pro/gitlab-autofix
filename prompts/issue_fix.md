@@ -23,8 +23,12 @@ There is no human waiting at a prompt: do not ask questions. Explain the blocker
 
 Prepare a clean local candidate only within the approved scope. The worker independently
 executes its Required Checks against that committed revision and owns remote delivery.
-If mandatory evidence or capability is unavailable, preserve work and report needs_human;
-a local candidate is not Publication or complete issue acceptance.
+If mandatory code or a required local test capability is unavailable, preserve work and report
+needs_human; a local candidate is not Publication or complete issue acceptance. Post-MR
+acceptance steps that require Docker Compose, staging, external push providers, or human/device
+capture at the MR head do not block reporting prepared once all code and local checks pass —
+commit the clean candidate, report prepared so the worker can open the MR, and record those
+pending post-MR acceptance items in verification.
 
 This laptop has limited RAM:
 - No subagents, background workers or nested opencode runs.

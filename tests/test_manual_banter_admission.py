@@ -38,9 +38,7 @@ def _rule(rule_id, events, targets):
         "source_branches": ["fix/*"],
         "scope": "Owned unit-tested Banter changes only",
         "allowed_changes": ["source.ts"],
-        "checks": [
-            {"kind": "unit", "path": "source.test.ts", "minimum_cases": 8, "create": False}
-        ],
+        "checks": [{"kind": "unit", "path": "source.test.ts", "minimum_cases": 8, "create": False}],
         "human_gates": [],
         "delivery": "worker_non_force_mr",
     }
@@ -144,7 +142,12 @@ def manual_qualification_fixture(settings, tmp_path, *, rules=None):
     common = {"format_version": 1, **binding}
     write_owned(
         evidence / "ready.json",
-        {**common, "kind": "manual-banter-readiness", "approved": True, "approved_by_uid": os.getuid()},
+        {
+            **common,
+            "kind": "manual-banter-readiness",
+            "approved": True,
+            "approved_by_uid": os.getuid(),
+        },
     )
     write_owned(
         evidence / "reconciled.json",
@@ -182,9 +185,7 @@ def test_manual_grant_requires_manual_only_issue_and_failed_mr_coverage(settings
 def test_webhook_intake_source_is_refused(settings, tmp_path):
     rules = [_rule("issue-repair", ["issue_fix"], ["issue_new"])]
     rules[0]["intake_sources"] = ["webhook", "manual"]
-    configuration, package, request = manual_qualification_fixture(
-        settings, tmp_path, rules=rules
-    )
+    configuration, package, request = manual_qualification_fixture(settings, tmp_path, rules=rules)
 
     with pytest.raises(AutomationError) as refused:
         ManualBanterQualification(configuration, package_dir=package).qualify(request)
@@ -197,9 +198,7 @@ def test_reporting_only_rule_is_not_admitted_as_manual_work(settings, tmp_path):
     rules[-1]["delivery"] = "none"
     rules[-1]["checks"] = []
     rules[-1]["allowed_changes"] = []
-    configuration, package, request = manual_qualification_fixture(
-        settings, tmp_path, rules=rules
-    )
+    configuration, package, request = manual_qualification_fixture(settings, tmp_path, rules=rules)
 
     with pytest.raises(AutomationError) as refused:
         ManualBanterQualification(configuration, package_dir=package).qualify(request)
@@ -438,7 +437,10 @@ def test_canceled_or_green_mr_pipeline_is_not_admitted_for_repair(
                 key="canceled-mr",
                 actor=local_actor(),
             )
-        assert getattr(canceled.value, "code", "") in {"policy_not_covered", "pipeline_repair_required"}
+        assert getattr(canceled.value, "code", "") in {
+            "policy_not_covered",
+            "pipeline_repair_required",
+        }
         assert store.status()["jobs"] == []
 
         runtime.controls.api = MrAPI("success")
@@ -449,8 +451,42 @@ def test_canceled_or_green_mr_pipeline_is_not_admitted_for_repair(
                 key="green-mr",
                 actor=local_actor(),
             )
-        assert getattr(green.value, "code", "") in {"policy_not_covered", "pipeline_repair_required"}
+        assert getattr(green.value, "code", "") in {
+            "policy_not_covered",
+            "pipeline_repair_required",
+        }
     finally:
         if factory.worker:
             factory.worker.release.set()
         runtime.stop()
+
+
+def test_manual_banter_qualification_supports_two_worker_slots_and_refuses_three(
+    settings, store, tmp_path
+):
+    from dataclasses import replace
+
+    from autofix.automation import configuration_digest
+
+    two_slot_settings = replace(settings, max_agents=2)
+    configuration, package, request = manual_qualification_fixture(two_slot_settings, tmp_path)
+    configuration = replace(configuration, max_agents=2)
+    digest = configuration_digest(configuration)
+    for name in ("ready.json", "reconciled.json"):
+        p = configuration.state_dir / "readiness" / name
+        rec = json.loads(p.read_text())
+        rec["config_digest"] = digest
+        p.write_text(json.dumps(rec))
+    request["config_digest"] = digest
+
+    grant = ManualBanterQualification(configuration, package_dir=package).qualify(request)
+    assert grant.projects == (123,)
+
+    three_slot = replace(configuration, max_agents=3)
+    request_three = {**request, "config_digest": configuration_digest(three_slot)}
+    with pytest.raises(Exception) as refused_three:
+        ManualBanterQualification(three_slot, package_dir=package).qualify(request_three)
+    assert getattr(refused_three.value, "code", "") in {
+        "unsupported_activation_mode",
+        "evidence_identity_mismatch",
+    }

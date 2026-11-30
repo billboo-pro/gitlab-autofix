@@ -210,8 +210,43 @@ def test_config_is_explicit_project_scoped_and_redacts_controller_secret(tmp_pat
         Settings.load(tmp_path, {**env, "TEST_PG_HOST": "production.example.com"})
     with pytest.raises(ConfigError):
         Settings.load(tmp_path, {**env, "TEST_PG_PROJECT_IDS": "999"})
+    assert Settings.load(tmp_path, {**env, "MAX_AGENTS": "2"}).max_agents == 2
     with pytest.raises(ConfigError):
-        Settings.load(tmp_path, {**env, "MAX_AGENTS": "2"})
+        Settings.load(tmp_path, {**env, "MAX_AGENTS": "3"})
+    with pytest.raises(ConfigError):
+        Settings.load(tmp_path, {**env, "MAX_AGENTS": "0"})
     with pytest.raises(ConfigError):
         Settings.load(tmp_path, {**env, "TEST_PG_ADMIN_PASSWORD": ""})
     assert Settings.load(tmp_path, {"PROJECTS_FILE": str(projects)}).test_postgres is None
+
+
+def test_two_worker_slots_hold_independent_pg_leases_while_orphans_still_refuse(settings):
+    two_slots = replace(configured(settings), max_agents=2)
+    control = Control()
+    fixtures = Fixtures(two_slots, control=control)
+    marker_a = "autofix-" + "a" * 32
+    marker_b = "autofix-" + "b" * 32
+    marker_c = "autofix-" + "c" * 32
+
+    lease_a = fixtures.acquire(123, marker_a, threading.Event())
+    lease_b = fixtures.acquire(123, marker_b, threading.Event())
+    assert lease_a.environment["PGDATABASE"] != lease_b.environment["PGDATABASE"]
+
+    # Exceeding max_agents=2 is refused
+    with pytest.raises(DatabaseError, match="concurrency limit"):
+        fixtures.acquire(123, marker_c, threading.Event())
+
+    lease_a.close()
+    assert marker_a not in control.leases and marker_b in control.leases
+
+    # An unowned orphan .json file on disk still blocks further acquisitions
+    orphan = two_slots.state_dir / "test-databases" / ("autofix-" + "d" * 32 + ".json")
+    orphan.write_text("{}")
+    with pytest.raises(DatabaseError, match="Outstanding test leases"):
+        fixtures.acquire(123, marker_c, threading.Event())
+    orphan.unlink()
+
+    lease_c = fixtures.acquire(123, marker_c, threading.Event())
+    lease_b.close()
+    lease_c.close()
+    assert not control.leases

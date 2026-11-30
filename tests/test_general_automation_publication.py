@@ -759,16 +759,20 @@ def test_worker_mr_title_and_description_match_conventional_commit_and_closes_co
         ),
         checks=(
             {
+                "kind": "migration",
+                "exit": 0,
+            },
+            {
                 "kind": "unit",
                 "path": "apps/api/src/authenticated-actor.test.ts",
-                "cases": 11,
-                "exit_code": 0,
+                "executed_cases": 11,
+                "exit": 0,
             },
             {
                 "kind": "pg",
                 "path": "packages/application/src/auth/agent-auth-exclusions.pg.test.ts",
-                "cases": 6,
-                "exit_code": 0,
+                "executed_cases": 6,
+                "exit": 0,
             },
         ),
         secrets=("secret-tok",),
@@ -780,6 +784,7 @@ def test_worker_mr_title_and_description_match_conventional_commit_and_closes_co
     assert "secret-tok" not in desc
     assert "## Verification" in desc
     assert f"- Worker-verified candidate: `{'a' * 40}`" in desc
+    assert "- `migration` `pnpm migrate`: passed (exit 0)" in desc
     assert "- `unit` `apps/api/src/authenticated-actor.test.ts`: passed (11 cases, exit 0)" in desc
     assert "- Agent verification summary: 173 unit cases and 50 PostgreSQL cases passed." in desc
 

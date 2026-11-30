@@ -428,6 +428,16 @@ class ManualBanterQualification(MRReleaseQualification):
     MANUAL_EVENTS = frozenset({"mr_fix", "issue_fix"})
     MANUAL_TARGETS = frozenset({"pipeline_repair", "issue_new", "issue_existing"})
 
+    def _assert_supported_runtime(self):
+        if (
+            not 1 <= self.settings.max_agents <= 2
+            or self.settings.dry_run
+            or self.settings.systemd_scope != "on"
+            or self.settings.agent_memory_mb != 4096
+            or self.settings.vitest_workers != 1
+        ):
+            raise refused("unsupported_activation_mode")
+
     def qualify(self, request):
         try:
             VerificationRuntimes(self.settings).validate()
