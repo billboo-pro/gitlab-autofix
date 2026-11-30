@@ -1,6 +1,6 @@
 [project]
 name = "gitlab-autofix"
-version = "1.0.0rc16"
+version = "1.0.0rc17"
 description = "Webhook-only GitLab automation with OpenCode and structured execution reports"
 readme = "README.md"
 requires-python = ">=3.12"
