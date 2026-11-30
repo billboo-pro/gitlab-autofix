@@ -44,7 +44,11 @@ class Worker:
         self.observation = ExecutionObservation(settings, store)
         self.resolver = TargetResolver(api, identity, observe=self.observation.context)
         self.publication = PublicationVerifier(
-            api, identity, observation=self.observation, automation=store.automation
+            api,
+            identity,
+            observation=self.observation,
+            automation=store.automation,
+            secrets=settings.secrets,
         )
 
     def process(self, job: Job, slot: int, *, supervised: bool = False) -> None:

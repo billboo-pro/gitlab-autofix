@@ -447,17 +447,25 @@ class GitLab:
         target_branch: str,
         issue_iid: int,
         candidate: str,
+        title: str | None = None,
+        description: str | None = None,
     ):
         """One bounded publisher-owned create; no generic write/merge/retry interface."""
         if source_branch in {project.default_branch, target_branch} or issue_iid < 1:
             raise GitLabError("Worker MR delivery scope is invalid")
+        mr_title = (title or "").strip() or f"fix: resolve issue (#{issue_iid})"
+        mr_description = (description or "").strip() or (
+            f"Closes #{issue_iid}\n\n"
+            "## Summary\n\n"
+            f"Prepared repair delivery for issue #{issue_iid}.\n\n"
+            "## Verification\n\n"
+            f"- Worker-verified candidate: `{candidate}`"
+        )
         payload = {
             "source_branch": source_branch,
             "target_branch": target_branch,
-            "title": f"Issue #{issue_iid}: prepared delivery",
-            "description": f"Related to #{issue_iid}.\n\nWorker-verified candidate `{candidate}`. "
-            "Required local checks and publication are not post-publication CI "
-            "or complete issue acceptance.",
+            "title": mr_title[:255],
+            "description": mr_description[:16384],
             "remove_source_branch": False,
             "allow_collaboration": False,
         }

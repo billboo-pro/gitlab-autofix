@@ -675,9 +675,113 @@ def test_worker_mr_http_write_has_no_retry_policy_or_agent_controlled_metadata(m
     assert observed[0][0] == "https://gitlab.example.invalid/api/v4/projects/123/merge_requests"
     payload = observed[0][1]["json"]
     assert payload["source_branch"] == "fix/issue-10" and payload["target_branch"] == "main"
-    assert "Related to #10" in payload["description"]
-    assert "Closes" not in payload["description"]
+    assert payload["title"] == "fix: resolve issue (#10)"
+    assert payload["description"].startswith("Closes #10\n\n## Summary\n")
+    assert "## Verification" in payload["description"]
+    assert "Related to #10" not in payload["description"]
     assert payload["remove_source_branch"] is False
+
+
+def test_worker_mr_title_and_description_match_conventional_commit_and_closes_conventions():
+    from autofix.models import AgentResult
+    from autofix.publication import format_mr_description, format_mr_title
+
+    # 1. Preserves existing Conventional Commit issue title (#2694)
+    assert (
+        format_mr_title(
+            issue_iid=2694,
+            issue={
+                "title": "feat(webhooks): resolve exact email mentions and render suffix",
+                "labels": ["ready-for-agent"],
+            },
+            commit_subject="feat(webhooks): resolve exact email mentions",
+        )
+        == "feat(webhooks): resolve exact email mentions and render suffix (#2694)"
+    )
+
+    # 2. Converts area prefix "Web: ..." (#2677)
+    assert (
+        format_mr_title(
+            issue_iid=2677,
+            issue={
+                "title": "Web: remove Service Desk menu from Admin page",
+                "labels": ["ready-for-agent"],
+            },
+            commit_subject="fix(web): remove Service Desk from Admin registry",
+        )
+        == "fix(web): remove Service Desk menu from Admin page (#2677)"
+    )
+
+    # 3. Infers feat + scope from labels (#2373)
+    assert (
+        format_mr_title(
+            issue_iid=2373,
+            issue={
+                "title": "Revamp the Search page for desktop and PWA",
+                "labels": ["design", "enhancement", "halus2", "pwa", "ready-for-agent", "web"],
+            },
+        )
+        == "feat(web): revamp the Search page for desktop and PWA (#2373)"
+    )
+
+    # 4. Infers fix + scope from bug label and changed files, without duplicating (#2803)
+    assert (
+        format_mr_title(
+            issue_iid=2803,
+            issue={
+                "title": "Unknown link bypasses guarded routes (#2803)",
+                "labels": ["bug", "ready-for-agent"],
+            },
+            changed_files=["apps/mobile/app/+not-found.tsx"],
+        )
+        == "fix(mobile): unknown link bypasses guarded routes (#2803)"
+    )
+
+    # 5. Bounds overly long titles to <= 255 chars while keeping (#iid)
+    long_title = format_mr_title(
+        issue_iid=9999,
+        issue={"title": "Add " + ("very-detailed-clause " * 20), "labels": ["enhancement", "api"]},
+    )
+    assert len(long_title) <= 255
+    assert long_title.startswith("feat(api): add ")
+    assert long_title.endswith(" (#9999)")
+
+    # 6. Formats Closes #<iid>, Summary, Verification, redacts secrets/paths, neutralizes @mentions
+    desc = format_mr_description(
+        issue_iid=2694,
+        candidate="a" * 40,
+        claim=AgentResult(
+            outcome="prepared",
+            root_cause="Missing mention resolver for @all in /home/hrywi/work with secret-tok.",
+            discussions="",
+            fix_applied="Added exact-email roster resolution and suffix cap.",
+            verification="173 unit cases and 50 PostgreSQL cases passed.",
+        ),
+        checks=(
+            {
+                "kind": "unit",
+                "path": "apps/api/src/authenticated-actor.test.ts",
+                "cases": 11,
+                "exit_code": 0,
+            },
+            {
+                "kind": "pg",
+                "path": "packages/application/src/auth/agent-auth-exclusions.pg.test.ts",
+                "cases": 6,
+                "exit_code": 0,
+            },
+        ),
+        secrets=("secret-tok",),
+    )
+    assert desc.startswith("Closes #2694\n\n## Summary\n")
+    assert "Related to #2694" not in desc
+    assert "`@all`" in desc
+    assert "[private path]" in desc
+    assert "secret-tok" not in desc
+    assert "## Verification" in desc
+    assert f"- Worker-verified candidate: `{'a' * 40}`" in desc
+    assert "- `unit` `apps/api/src/authenticated-actor.test.ts`: passed (11 cases, exit 0)" in desc
+    assert "- Agent verification summary: 173 unit cases and 50 PostgreSQL cases passed." in desc
 
 
 def test_malformed_post_write_observation_keeps_known_partial_delivery(settings, store, tmp_path):

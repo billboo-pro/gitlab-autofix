@@ -1,5 +1,6 @@
 """Publication is one conclusion from local Git, remote commits and current MR authority."""
 
+import re
 import time
 import uuid
 from dataclasses import dataclass, replace
@@ -10,9 +11,222 @@ from autofix.gitlab import GitLab, GitLabError
 from autofix.models import AgentResult, Identity, Job, Project
 from autofix.publication_guard import assert_publication_hook, publication_hook
 from autofix.repair_checks import CheckedCandidate, RepairError
-from autofix.rules import issue_ready
+from autofix.rules import issue_ready, label_names
 from autofix.targets import ExecutionTarget, TargetResolver, eligible_mr
+from autofix.text import summary_text
 from autofix.workspaces import WorkspaceError, git, safe_environment
+
+CC_PREFIX = re.compile(
+    r"^(feat|fix|ci|test|refactor|perf|docs|chore|build)(?:\(([A-Za-z0-9_./-]+)\))?!?:\s*(.+)$",
+    re.IGNORECASE,
+)
+AREA_TITLE_PREFIX = re.compile(
+    r"^(web|mobile|pwa|api|worker|server|backend|frontend|webhooks|service[-\s]?desk|symphonyai|igris|admin|auth|ci|docs)\s*:\s*(.+)$",
+    re.IGNORECASE,
+)
+SCOPE_TOKEN = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
+PRIVATE_PATH = re.compile(r"(?<![:/\w])/(?:home|tmp|etc|var|run|mnt|root)/[^\s\"'<>]+")
+PRIORITY_SCOPES = (
+    "web",
+    "mobile",
+    "pwa",
+    "api",
+    "worker",
+    "server",
+    "backend",
+    "frontend",
+    "webhooks",
+    "service-desk",
+    "symphonyai",
+    "igris",
+    "admin",
+    "auth",
+    "messaging",
+    "notifications",
+    "persistence",
+    "contracts",
+    "ci",
+    "docs",
+)
+META_LABELS = frozenset(
+    {
+        "ready-for-agent",
+        "enhancement",
+        "feature",
+        "feat",
+        "bug",
+        "fix",
+        "regression",
+        "hotfix",
+        "defect",
+        "design",
+        "ui",
+        "ux",
+        "chore",
+        "refactor",
+        "test",
+        "tests",
+    }
+)
+BUG_LABELS = frozenset({"bug", "fix", "regression", "hotfix", "defect"})
+FEAT_LABELS = frozenset({"enhancement", "feature", "feat"})
+FEAT_WORDS = re.compile(
+    r"^(?:add|implement|introduce|revamp|support|allow|enable|create|build|ship|expose)\b",
+    re.IGNORECASE,
+)
+
+
+def _clean_mr_text(value: str, limit: int, secrets: tuple[str, ...] = ()) -> str:
+    cleaned = summary_text(value or "", limit=limit, secrets=secrets)
+    cleaned = PRIVATE_PATH.sub("[private path]", cleaned)
+    return re.sub(r"(?<!\w)@([A-Za-z0-9_.-]+)", r"`@\1`", cleaned)
+
+
+def _infer_scope_from_files(changed_files: list[str] | tuple[str, ...]) -> str:
+    scopes = []
+    for raw in changed_files:
+        parts = [part for part in raw.strip("/").split("/") if part]
+        if len(parts) >= 2 and parts[0] == "apps" and SCOPE_TOKEN.fullmatch(parts[1].lower()):
+            scopes.append(parts[1].lower())
+        elif len(parts) >= 2 and parts[0] == "packages" and SCOPE_TOKEN.fullmatch(parts[1].lower()):
+            if parts[1].lower() not in {"testing", "test-assert"}:
+                scopes.append(parts[1].lower())
+        elif parts and parts[0] in {"docs", "scripts"}:
+            scopes.append(parts[0])
+    for preferred in ("web", "mobile", "api", "worker"):
+        if preferred in scopes:
+            return preferred
+    return scopes[0] if scopes else ""
+
+
+def _infer_scope(
+    labels: set[str], commit_scope: str, changed_files: list[str] | tuple[str, ...]
+) -> str:
+    normalized = {label.strip().lower() for label in labels if isinstance(label, str)}
+    for candidate in PRIORITY_SCOPES:
+        if candidate in normalized:
+            return candidate
+    custom = sorted(
+        label
+        for label in normalized
+        if SCOPE_TOKEN.fullmatch(label)
+        and label not in META_LABELS
+        and not label.startswith(("wayfinder", "priority", "severity", "status", "type"))
+    )
+    if custom:
+        return custom[0]
+    if commit_scope and SCOPE_TOKEN.fullmatch(commit_scope.lower()):
+        return commit_scope.lower()
+    return _infer_scope_from_files(changed_files)
+
+
+def _lowercase_lead(summary: str) -> str:
+    if len(summary) >= 2 and summary[0].isupper() and summary[1].islower():
+        return summary[0].lower() + summary[1:]
+    return summary
+
+
+def format_mr_title(
+    *,
+    issue_iid: int,
+    issue: dict | None = None,
+    commit_subject: str = "",
+    changed_files: list[str] | tuple[str, ...] = (),
+    secrets: tuple[str, ...] = (),
+) -> str:
+    issue = issue or {}
+    labels = label_names(issue.get("labels", []))
+    raw_issue_title = (
+        _clean_mr_text(str(issue.get("title") or ""), 300, secrets)
+        .replace("`", "")
+        .replace("@", "")
+    )
+    raw_commit = (
+        _clean_mr_text(commit_subject or "", 300, secrets).replace("`", "").replace("@", "")
+    )
+    suffix_re = re.compile(rf"(?:\s*-\s*|\s+)?\(#{issue_iid}\)\s*$")
+    raw_issue_title = suffix_re.sub("", raw_issue_title).strip()
+    raw_commit = suffix_re.sub("", raw_commit).strip()
+
+    commit_match = CC_PREFIX.match(raw_commit)
+    commit_type = commit_match.group(1).lower() if commit_match else ""
+    commit_scope = (commit_match.group(2) or "").lower() if commit_match else ""
+
+    cc_match = CC_PREFIX.match(raw_issue_title)
+    if cc_match:
+        cc_type = cc_match.group(1).lower()
+        scope = (cc_match.group(2) or "").lower() or _infer_scope(
+            labels, commit_scope, changed_files
+        )
+        summary = cc_match.group(3).strip()
+    else:
+        area_match = AREA_TITLE_PREFIX.match(raw_issue_title)
+        area_scope = ""
+        if area_match:
+            area_scope = re.sub(r"\s+", "-", area_match.group(1).strip().lower())
+            summary = area_match.group(2).strip()
+        else:
+            summary = raw_issue_title
+        if not summary and commit_match:
+            summary = commit_match.group(3).strip()
+        summary = _lowercase_lead(summary) if summary else "resolve issue"
+
+        lowered_labels = {label.strip().lower() for label in labels if isinstance(label, str)}
+        if lowered_labels & BUG_LABELS:
+            cc_type = "fix"
+        elif lowered_labels & FEAT_LABELS:
+            cc_type = "feat"
+        elif commit_type in {"feat", "fix"}:
+            cc_type = commit_type
+        elif FEAT_WORDS.match(summary):
+            cc_type = "feat"
+        else:
+            cc_type = "fix"
+        scope = area_scope or _infer_scope(labels, commit_scope, changed_files)
+
+    prefix = f"{cc_type}({scope}): " if scope else f"{cc_type}: "
+    suffix = f" (#{issue_iid})"
+    budget = 255 - len(prefix) - len(suffix)
+    if len(summary) > budget:
+        summary = summary[: max(1, budget - 1)].rstrip() + "…"
+    return f"{prefix}{summary}{suffix}"
+
+
+def format_mr_description(
+    *,
+    issue_iid: int,
+    candidate: str,
+    claim: AgentResult | None = None,
+    checks: tuple[dict, ...] | list[dict] = (),
+    secrets: tuple[str, ...] = (),
+) -> str:
+    sections = [f"Closes #{issue_iid}", "", "## Summary", ""]
+    summary_parts = []
+    if claim is not None:
+        for field in (claim.root_cause, claim.fix_applied):
+            cleaned = _clean_mr_text(field, 1200, secrets)
+            if cleaned and cleaned not in summary_parts:
+                summary_parts.append(cleaned)
+    if summary_parts:
+        sections.append("\n\n".join(summary_parts))
+    else:
+        sections.append(f"Prepared delivery for issue #{issue_iid}.")
+
+    sections.extend(["", "## Verification", "", f"- Worker-verified candidate: `{candidate}`"])
+    for check in checks[:32]:
+        if not isinstance(check, dict):
+            continue
+        kind = check.get("kind", "check")
+        path = check.get("path", "")
+        cases = check.get("cases")
+        exit_code = check.get("exit_code")
+        detail = f"{cases} cases, exit {exit_code}" if cases is not None else f"exit {exit_code}"
+        sections.append(f"- `{kind}` `{path}`: passed ({detail})")
+    if claim is not None and claim.verification:
+        notes = _clean_mr_text(claim.verification, 1200, secrets)
+        if notes:
+            sections.append(f"- Agent verification summary: {notes}")
+    return "\n".join(sections)
 
 
 @dataclass(frozen=True)
@@ -24,13 +238,21 @@ class PublicationResult:
 
 class PublicationVerifier:
     def __init__(
-        self, api: GitLab, owner: Identity, *, observation=None, automation=None, git_command=None
+        self,
+        api: GitLab,
+        owner: Identity,
+        *,
+        observation=None,
+        automation=None,
+        git_command=None,
+        secrets: tuple[str, ...] = (),
     ):
         self.api = api
         self.owner = owner
         self.observation = observation
         self.automation = automation
         self._git = git_command or git
+        self.secrets = secrets + ((api.token,) if getattr(api, "token", "") else ())
 
     @staticmethod
     def _mr_head(mr: dict) -> str:
@@ -214,7 +436,8 @@ class PublicationVerifier:
                             "A competing issue MR appeared after branch delivery; "
                             "preserved for reconciliation"
                         )
-                    if not issue_ready(self.api.issue(project.id, job.event.iid), self.owner):
+                    current_issue = self.api.issue(project.id, job.event.iid)
+                    if not issue_ready(current_issue, self.owner):
                         raise RepairError(
                             "Issue authority changed after branch delivery; no MR created"
                         )
@@ -240,12 +463,39 @@ class PublicationVerifier:
                         raise RepairError(
                             "Source branch protection changed after delivery; no MR created"
                         )
+                    commit_subject = ""
+                    changed_files = []
+                    try:
+                        commit_subject = self._git(
+                            workspace, "log", "-1", "--format=%s", checked.revision.commit, env=env
+                        )
+                        changed_files = self._git(
+                            workspace, "diff", "--name-only", base, checked.revision.commit, env=env
+                        ).splitlines()
+                    except WorkspaceError:
+                        pass
+                    mr_title = format_mr_title(
+                        issue_iid=job.event.iid,
+                        issue=current_issue if isinstance(current_issue, dict) else None,
+                        commit_subject=commit_subject,
+                        changed_files=changed_files,
+                        secrets=self.secrets,
+                    )
+                    mr_description = format_mr_description(
+                        issue_iid=job.event.iid,
+                        candidate=checked.revision.commit,
+                        claim=claim,
+                        checks=checked.checks,
+                        secrets=self.secrets,
+                    )
                     created = self.api.create_worker_mr(
                         project,
                         source_branch=target.branch,
                         target_branch=target.target_branch,
                         issue_iid=job.event.iid,
                         candidate=checked.revision.commit,
+                        title=mr_title,
+                        description=mr_description,
                     )
                     if (
                         not isinstance(created, dict)
