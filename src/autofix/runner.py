@@ -12,6 +12,7 @@ from autofix.config import Settings
 from autofix.mcp_probe import GitLabMCPProbe
 from autofix.models import AgentResult, Job, Project
 from autofix.processes import Supervisor
+from autofix.release import release_identity
 from autofix.review_comments import ReviewBriefing, prepare_review_briefing
 from autofix.targets import ExecutionTarget
 from autofix.text import summary_text
@@ -103,6 +104,8 @@ class Runner:
         self.mcp_probe_factory = mcp_probe_factory or GitLabMCPProbe
 
     def _prompt_source(self, name: str) -> str:
+        if release_identity()["source"] == "packaged":
+            return files("autofix").joinpath("prompts", name).read_text()
         source = self.settings.root / "prompts" / name
         return (
             source.read_text()

@@ -1,7 +1,11 @@
 import json
+import os
+import re
+import stat
 import threading
 import time
 from fnmatch import fnmatchcase
+from pathlib import Path
 from urllib.parse import quote, urlsplit
 
 import requests
@@ -493,6 +497,75 @@ class GitLab:
             return response.json()
         except ValueError as exc:
             raise GitLabError("Worker MR creation response is unknown; reconcile delivery") from exc
+
+    def upload_project_file(self, project_id: int, file_path: Path) -> dict:
+        """Upload one validated screenshot/recording to GitLab project markdown uploads."""
+        path = Path(file_path)
+        if type(project_id) is not int or project_id < 1:
+            raise GitLabError("Project upload requires a valid project ID")
+        try:
+            info = path.lstat()
+        except OSError as exc:
+            raise GitLabError("Evidence upload file is missing") from exc
+        if (
+            not stat.S_ISREG(info.st_mode)
+            or info.st_uid != os.getuid()
+            or not 1 <= info.st_size <= 10 * 1024 * 1024
+        ):
+            raise GitLabError("Evidence upload file must be an owned regular file up to 10 MiB")
+        name = path.name
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.(?:png|webm|mp4)", name):
+            raise GitLabError("Unsupported evidence upload filename")
+        mime = (
+            "image/png"
+            if name.endswith(".png")
+            else "video/webm"
+            if name.endswith(".webm")
+            else "video/mp4"
+        )
+        content = path.read_bytes()
+        if name.endswith(".png") and not content.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise GitLabError("Evidence PNG file failed header validation")
+        if name.endswith(".webm") and not content.startswith(b"\x1a\x45\xdf\xa3"):
+            raise GitLabError("Evidence WebM file failed header validation")
+        if name.endswith(".mp4") and content[4:8] != b"ftyp":
+            raise GitLabError("Evidence MP4 file failed header validation")
+        try:
+            with requests.Session() as session:
+                session.trust_env = False
+                session.headers.update({"PRIVATE-TOKEN": self.token})
+                session.mount("https://", HTTPAdapter(max_retries=0))
+                response = session.post(
+                    f"{self.url}/api/v4/projects/{project_id}/uploads",
+                    files={"file": (name, content, mime)},
+                    timeout=(5, 60),
+                    allow_redirects=False,
+                )
+        except requests.RequestException as exc:
+            raise GitLabError("GitLab evidence file upload failed") from exc
+        if not 200 <= response.status_code < 300:
+            raise GitLabError(
+                f"GitLab evidence file upload returned HTTP {response.status_code}",
+                response.status_code,
+            )
+        try:
+            data = response.json()
+        except ValueError as exc:
+            raise GitLabError("GitLab evidence upload returned invalid JSON") from exc
+        rel_url = data.get("url") if isinstance(data, dict) else None
+        if (
+            not isinstance(rel_url, str)
+            or not rel_url.startswith("/uploads/")
+            or len(rel_url) > 1024
+            or any(ch in rel_url for ch in (" ", ")", "(", "\n", "\r"))
+        ):
+            raise GitLabError("GitLab evidence upload returned an unexpected URL")
+        alt = re.sub(r"[^A-Za-z0-9_.-]", "-", Path(name).stem)[:80] or "evidence"
+        return {
+            "filename": name,
+            "url": rel_url,
+            "markdown": f"![{alt}]({rel_url})",
+        }
 
     def link(self, project: Project, kind: str, iid: int) -> str:
         path = quote(project.path, safe="/")

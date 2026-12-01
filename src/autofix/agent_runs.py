@@ -9,6 +9,7 @@ from pathlib import Path
 
 from autofix.automation import AutomationError
 from autofix.config import Settings
+from autofix.evidence_pack import EvidenceLease, EvidencePackError
 from autofix.models import Job
 from autofix.observation import ExecutionObservation
 from autofix.processes import Supervisor, kill_tagged, stop_scope
@@ -55,6 +56,7 @@ class _Resources:
         self.process = None
         self.database = None
         self.execution_runtime = None
+        self.evidence_lease = None
         self.closed = False
         self.cleanup_failed = False
         self.lock = threading.RLock()
@@ -78,8 +80,13 @@ class _Resources:
                     try:
                         self.close_database()
                     finally:
-                        if self.execution_runtime is not None:
-                            self.execution_runtime.close()
+                        try:
+                            if self.evidence_lease is not None:
+                                self.evidence_lease.close()
+                                self.evidence_lease = None
+                        finally:
+                            if self.execution_runtime is not None:
+                                self.execution_runtime.close()
             except Exception:
                 self.cleanup_failed = True
                 raise
@@ -112,6 +119,12 @@ class _Resources:
     def attach_runtime(self, lease) -> None:
         with self.lock:
             self.execution_runtime = lease
+            if self.closed:
+                lease.close()
+
+    def attach_evidence(self, lease) -> None:
+        with self.lock:
+            self.evidence_lease = lease
             if self.closed:
                 lease.close()
 
@@ -287,6 +300,21 @@ class AgentRuns:
                     raise RunRejected(
                         "Required PostgreSQL test capability is unavailable; no agent launched"
                     )
+            evidence_lease = None
+            if not target.report_only and target.project_id in getattr(
+                self.settings, "compose_evidence_projects", ()
+            ):
+                evidence_lease = EvidenceLease(
+                    marker=marker,
+                    minio_image=getattr(
+                        self.settings, "compose_minio_image", "elestio/minio:latest"
+                    ),
+                    mailpit_image=getattr(
+                        self.settings, "compose_mailpit_image", "axllent/mailpit:v1.21.8"
+                    ),
+                )
+                resources.attach_evidence(evidence_lease)
+                capability += evidence_lease.prepare(workspace)
             if signal.is_set():
                 raise RunStopped("Canceled during test capability preparation")
             if target.repair_resource:
@@ -359,6 +387,31 @@ class AgentRuns:
                 # Refuse verification/delivery if the owned agent cleanup cannot complete.
                 resources.stop_processes()
                 details["agent_teardown"] = {"verified": True, "owner": "worker"}
+                evidence_pack = None
+                if evidence_lease is not None:
+                    try:
+                        evidence_pack = evidence_lease.collect()
+                    except EvidencePackError as exc:
+                        raise RunRejected(f"Invalid Compose evidence pack: {exc}") from exc
+                    if evidence_lease.helper_path:
+                        evidence_lease.helper_path.unlink(missing_ok=True)
+                    if evidence_pack is not None:
+                        manifest_bytes = (
+                            evidence_lease.artifacts_dir / "manifest.json"
+                        ).read_bytes()
+                        self.observation.register_artifact(
+                            job.id,
+                            "check_result",
+                            manifest_bytes,
+                            media_type="application/json",
+                            display_name="Compose Level-5 evidence manifest",
+                            secrets=self.settings.secrets,
+                        )
+                        details["compose_evidence"] = {
+                            "seed": evidence_pack.seed,
+                            "claims_count": len(evidence_pack.claims),
+                            "files_count": len(evidence_pack.files),
+                        }
                 # The agent's fixture contents are not independent verification evidence.
                 resources.close_database()
                 verification_lease = None
@@ -392,9 +445,31 @@ class AgentRuns:
                 if execution_runtime is not None:
                     details["execution_runtime"] = execution_runtime.evidence
                 details["worker_verification"] = checked.evidence
-                conclusion = publish(
-                    job, target, project, workspace, base, output.summary, checked, signal, marker
-                )
+                try:
+                    conclusion = publish(
+                        job,
+                        target,
+                        project,
+                        workspace,
+                        base,
+                        output.summary,
+                        checked,
+                        signal,
+                        marker,
+                        evidence_pack=evidence_pack,
+                    )
+                except TypeError:
+                    conclusion = publish(
+                        job,
+                        target,
+                        project,
+                        workspace,
+                        base,
+                        output.summary,
+                        checked,
+                        signal,
+                        marker,
+                    )
                 details["publication"] = conclusion.evidence
                 return CompletedRun(output, workspace, base, details, conclusion)
             return CompletedRun(output, workspace, base, details)

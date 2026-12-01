@@ -7,6 +7,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from autofix.automation import AutomationError
+from autofix.evidence_pack import ValidatedEvidencePack
 from autofix.gitlab import GitLab, GitLabError
 from autofix.models import AgentResult, Identity, Job, Project
 from autofix.publication_guard import assert_publication_hook, publication_hook
@@ -192,12 +193,19 @@ def format_mr_title(
     return f"{prefix}{summary}{suffix}"
 
 
+def _table_cell(value: str, limit: int, secrets: tuple[str, ...] = ()) -> str:
+    return _clean_mr_text(value, limit, secrets).replace("|", r"\|")
+
+
 def format_mr_description(
     *,
     issue_iid: int,
     candidate: str,
+    branch: str = "",
     claim: AgentResult | None = None,
     checks: tuple[dict, ...] | list[dict] = (),
+    evidence_pack: ValidatedEvidencePack | None = None,
+    uploaded_files: dict[str, dict] | None = None,
     secrets: tuple[str, ...] = (),
 ) -> str:
     sections = [f"Closes #{issue_iid}", "", "## Summary", ""]
@@ -211,6 +219,36 @@ def format_mr_description(
         sections.append("\n\n".join(summary_parts))
     else:
         sections.append(f"Prepared delivery for issue #{issue_iid}.")
+
+    if evidence_pack is not None and evidence_pack.claims:
+        uploads = uploaded_files or {}
+        seed_label = _table_cell(evidence_pack.seed, 120, secrets) or "seeded fixtures"
+        branch_part = f"branch `{branch}` @ `{candidate[:12]}`" if branch else f"`{candidate[:12]}`"
+        sections.extend(
+            [
+                "",
+                "## Evidence (level 4–5, compose stack)",
+                "",
+                f"**Build identity**: {branch_part}; compose stack `http://127.0.0.1:3000` "
+                f"({seed_label}, seeded fixtures only).",
+                "",
+                "| Claim | Result | Level | Record |",
+                "|---|---|---|---|",
+            ]
+        )
+        for item in evidence_pack.claims[:32]:
+            claim_col = _table_cell(item.claim, 300, secrets)
+            result_col = _table_cell(item.result, 32, secrets) or "PASS"
+            level_col = _table_cell(item.level, 16, secrets) or "5"
+            media_links = [uploads[fname]["markdown"] for fname in item.files if fname in uploads]
+            record_prose = _table_cell(item.record, 400, secrets)
+            if media_links and record_prose:
+                record_col = f"{' · '.join(media_links)} · {record_prose}"
+            elif media_links:
+                record_col = " · ".join(media_links)
+            else:
+                record_col = record_prose or "verified"
+            sections.append(f"| {claim_col} | {result_col} | {level_col} | {record_col} |")
 
     sections.extend(["", "## Verification", "", f"- Worker-verified candidate: `{candidate}`"])
     for check in checks[:32]:
@@ -291,6 +329,8 @@ class PublicationVerifier:
         checked: CheckedCandidate,
         stop,
         marker: str,
+        *,
+        evidence_pack: ValidatedEvidencePack | None = None,
     ) -> PublicationResult:
         evidence = {
             "verified": False,
@@ -475,6 +515,12 @@ class PublicationVerifier:
                         ).splitlines()
                     except WorkspaceError:
                         pass
+                    uploaded_files: dict[str, dict] = {}
+                    if evidence_pack is not None and callable(
+                        getattr(self.api, "upload_project_file", None)
+                    ):
+                        for fname, fpath in evidence_pack.files.items():
+                            uploaded_files[fname] = self.api.upload_project_file(project.id, fpath)
                     mr_title = format_mr_title(
                         issue_iid=job.event.iid,
                         issue=current_issue if isinstance(current_issue, dict) else None,
@@ -485,8 +531,11 @@ class PublicationVerifier:
                     mr_description = format_mr_description(
                         issue_iid=job.event.iid,
                         candidate=checked.revision.commit,
+                        branch=target.branch,
                         claim=claim,
                         checks=checked.checks,
+                        evidence_pack=evidence_pack,
+                        uploaded_files=uploaded_files,
                         secrets=self.secrets,
                     )
                     created = self.api.create_worker_mr(

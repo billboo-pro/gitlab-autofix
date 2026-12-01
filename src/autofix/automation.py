@@ -88,6 +88,8 @@ def configuration_digest(settings):
             "path": str(settings.execution_runtime_file),
             "sha256": runtime_identity(settings.execution_runtime_file),
         }
+    if getattr(settings, "compose_evidence_projects", None):
+        values["compose_evidence_projects"] = sorted(settings.compose_evidence_projects)
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 

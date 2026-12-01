@@ -175,6 +175,9 @@ class Settings:
     execution_runtime_file: Path | None = None
     manual_banter: bool = False
     review_remediation: bool = False
+    compose_evidence_projects: frozenset[int] = frozenset()
+    compose_minio_image: str = "elestio/minio:latest"
+    compose_mailpit_image: str = "axllent/mailpit:v1.21.8"
 
     @property
     def db_path(self) -> Path:
@@ -182,11 +185,17 @@ class Settings:
 
     @property
     def secrets(self) -> tuple[str, ...]:
+        extra = (
+            ("dev-bootstrap-token", "".join(("123456789", "!@#")))
+            if self.compose_evidence_projects
+            else ()
+        )
         values = (
             self.gitlab_token,
             self.webhook_secret,
             self.provider_secret,
             self.test_postgres.password if self.test_postgres else "",
+            *extra,
         )
         return tuple(value for value in values if value)
 
@@ -223,6 +232,14 @@ class Settings:
         audit_retention = integer("AUDIT_RETENTION_DAYS", 30, 30)
         if audit_retention >= 2**31:
             raise ConfigError("AUDIT_RETENTION_DAYS must be a bounded applicable audit policy")
+        raw_evidence_projects = get("COMPOSE_EVIDENCE_PROJECT_IDS")
+        evidence_projects = frozenset(
+            positive_int(item.strip(), "COMPOSE_EVIDENCE_PROJECT_IDS")
+            for item in raw_evidence_projects.split(",")
+            if item.strip()
+        )
+        if evidence_projects - projects.keys():
+            raise ConfigError("COMPOSE_EVIDENCE_PROJECT_IDS must be configured projects")
         return cls(
             root=root,
             state_dir=absolute_path(get("STATE_DIR", state_default), root),
@@ -276,6 +293,9 @@ class Settings:
             else None,
             manual_banter=boolean(get("MANUAL_BANTER_V1", "false"), "MANUAL_BANTER_V1"),
             review_remediation=boolean(get("REVIEW_REMEDIATION", "false"), "REVIEW_REMEDIATION"),
+            compose_evidence_projects=evidence_projects,
+            compose_minio_image=get("COMPOSE_MINIO_IMAGE", "elestio/minio:latest"),
+            compose_mailpit_image=get("COMPOSE_MAILPIT_IMAGE", "axllent/mailpit:v1.21.8"),
         )
 
     def validate_monitoring(self):

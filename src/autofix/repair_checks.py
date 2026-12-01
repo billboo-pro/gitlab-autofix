@@ -328,7 +328,10 @@ class RepairProfile:
             )
             + "\nNo staged-delivery approval can be inferred from prior reports or an "
             "MR approval flag. Local checks, publication, new CI and issue acceptance "
-            "remain separate. Missing mandatory human evidence requires needs_human."
+            "remain separate. When UI, web/PWA, or level-5 runtime evidence is required "
+            "and the Compose evidence helper is supplied, capture the evidence pack and "
+            "report prepared; report needs_human only if code or a required local check "
+            "fails or needs an unprovided capability."
         )
         if self.has_e2e:
             specs = ", ".join(
@@ -992,9 +995,7 @@ class RepairChecks:
                 ):
                     raise RepairError("Candidate changes exceed supplemental approved scope")
                 if prohibited_candidate_path(name):
-                    raise RepairError(
-                        "Docker/CI/environment files cannot be repair publication"
-                    )
+                    raise RepairError("Docker/CI/environment files cannot be repair publication")
             if profile.needs_postgres and database is None:
                 raise RepairError("Required PostgreSQL test capability is unavailable")
             if database:
