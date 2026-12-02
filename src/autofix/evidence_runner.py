@@ -420,6 +420,8 @@ def main() -> int:
                 env={
                     **os.environ,
                     "DATABASE_URL": db_url,
+                    "SEED_ADMIN_PASSWORD": ADMIN_PASSWORD,
+                    "SEED_S2_USER_PASSWORD": ADMIN_PASSWORD,
                     "npm_config_verify_deps_before_run": "false",
                 },
                 check=True,

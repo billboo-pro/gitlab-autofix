@@ -33,6 +33,9 @@ pending post-MR acceptance items in verification.
 This laptop has limited RAM:
 - No subagents, background workers or nested opencode runs.
 - For Vitest use --maxWorkers=$vitest_workers --minWorkers=1; environment caps are set too.
+- Never run unscoped full-package Vitest or Playwright suites (e.g. bare `pnpm --filter @banter/web test`
+  or `test:e2e` without target spec paths); run targeted spec files for your feature plus mandatory
+  Required Checks, and leave full sharded suites to GitLab CI.
 - Keep heavyweight checks sequential and inspect helper concurrency before invoking them.
 - No database test capability is provided by default. Use only an explicitly supplied,
   isolated test capability; do not start Docker, database servers, dev servers or full

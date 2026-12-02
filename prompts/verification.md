@@ -35,7 +35,11 @@ actual behavior being changed; a large unrelated passing-test count is not a sub
 Bounded execution:
 - Run one heavyweight check at a time in the foreground. Use Vitest
   --maxWorkers=$vitest_workers --minWorkers=1. Inspect wrapper scripts: hardcoded concurrency
-  can override environment caps. Choose a budget-respecting equivalent invocation, or
+  can override environment caps. Never run unscoped full-monorepo or full-package test/Playwright
+  suites (such as bare `pnpm --filter @banter/web test` or `pnpm --filter @banter/web test:e2e`
+  without explicit spec file paths), which CI shards across multiple pods and will time out a
+  single-worker job; run focused Vitest/Playwright spec files for the changed feature plus
+  mandatory Required Checks instead. Choose a budget-respecting equivalent invocation, or
   report the blocker; do not alter unrelated tooling just to fit this laptop.
 - Use only operator-provisioned, test-only services explicitly supplied by the app for this
   job. None is provided by default. Repository docs or CI services are not authorization to

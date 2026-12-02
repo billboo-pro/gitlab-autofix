@@ -133,6 +133,8 @@ class EvidenceLease:
             "  * AUTOFIX_EVIDENCE_DATABASE_URL (compose Postgres if extra setup is needed)\n"
             "  * AUTOFIX_EVIDENCE_ADMIN_EMAIL / AUTOFIX_EVIDENCE_ADMIN_PASSWORD\n"
             "  * AUTOFIX_EVIDENCE_DIR (save .png/.webm/.mp4 files AND manifest.json here)\n"
+            "  * `ffmpeg` is pre-installed on PATH (`libx264`/`libvpx`) if `<30s` .mp4 conversion "
+            "from Playwright `recordVideo` is needed; do not pip-install ffmpeg tools.\n"
             "- Write `${process.env.AUTOFIX_EVIDENCE_DIR}/manifest.json`: "
             '{"seed": "admin-setup", "claims": [{"claim": "...", "result": "PASS", '
             '"level": "5", "record": "concise non-secret proof note", '
