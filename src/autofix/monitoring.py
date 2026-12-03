@@ -9,6 +9,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from autofix.config import project_owner_id
 from autofix.evidence import EXTENSIONS, MAX_ARTIFACT_BYTES, ArtifactContent, open_owned
 from autofix.models import Event
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
@@ -310,7 +311,7 @@ class MonitoringQueries:
             "page": int(page),
             "page_size": 10,
             "next_page": None,
-            "owner_id": self.settings.user_id,
+            "owner_id": project_owner_id(self.settings, project_id),
             "availability": "unavailable",
             "stale": True,
             "reason": "Automation is held; no GitLab inventory has been observed.",
@@ -410,7 +411,7 @@ class MonitoringQueries:
             "page": int(page),
             "page_size": 10,
             "next_page": None,
-            "owner_id": self.settings.user_id,
+            "owner_id": project_owner_id(self.settings, project_id),
             "availability": "unavailable",
             "stale": True,
             "reason": "Automation is held; no GitLab inventory has been observed.",

@@ -40,11 +40,11 @@ def assigned_to(attrs: dict, identity: Identity) -> bool:
     return str(identity.id) in {str(value) for value in ids}
 
 
-def issue_ready(issue: dict, identity: Identity) -> bool:
+def issue_ready(issue: dict, identity: Identity, label: str = "ready-for-agent") -> bool:
     return (
         issue.get("state") in {"opened", "open"}
         and assigned_to(issue, identity)
-        and "ready-for-agent" in label_names(issue.get("labels", []))
+        and label in label_names(issue.get("labels", []))
         and str(issue.get("issue_type", issue.get("type", "Issue"))).lower() == "issue"
     )
 
@@ -58,7 +58,9 @@ class Decision:
     updated_at: str = ""
 
 
-def decide(payload: dict, identity: Identity, project_id: int) -> Decision:
+def decide(
+    payload: dict, identity: Identity, project_id: int, label: str = "ready-for-agent"
+) -> Decision:
     kind = payload.get("object_kind")
     attrs = payload.get("object_attributes")
     if kind not in {"pipeline", "issue"}:
@@ -93,7 +95,7 @@ def decide(payload: dict, identity: Identity, project_id: int) -> Decision:
     snapshot = dict(attrs)
     snapshot["labels"] = attrs.get("labels", payload.get("labels", []))
     snapshot["assignees"] = payload.get("assignees", [])
-    ready = issue_ready(snapshot, identity)
+    ready = issue_ready(snapshot, identity, label)
     changes = payload.get("changes") or {}
     labels_change = changes.get("labels", {})
     assignee_change = changes.get("assignee_ids", changes.get("assignees", {}))
@@ -105,7 +107,7 @@ def decide(payload: dict, identity: Identity, project_id: int) -> Decision:
     label_added = (
         isinstance(labels_change, dict)
         and "previous" in labels_change
-        and "ready-for-agent" not in label_names(labels_change["previous"] or [])
+        and label not in label_names(labels_change["previous"] or [])
     )
     assigned = bool(assignee_change) and str(identity.id) not in {
         str(value) for value in previous_ids

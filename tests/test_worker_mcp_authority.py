@@ -70,7 +70,7 @@ def test_public_runner_preflight_uses_supported_server_read_only_mode(settings, 
         def __init__(self, server, *_args):
             seen["server"] = deepcopy(server)
 
-        def verify(self, _target, _owner):
+        def verify(self, _target, _owner, **_kwargs):
             return {"verified": True}
 
         def close(self):

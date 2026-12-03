@@ -69,6 +69,9 @@ class TargetResolver:
         self.owner = owner
         self.observe = observe
 
+    def _project_owner(self, project: Project) -> Identity:
+        return Identity(project.automation_owner_id or self.owner.id, self.owner.username)
+
     def resolve(self, job: Job, project: Project) -> TargetDecision:
         return (
             self._issue(job, project)
@@ -81,7 +84,7 @@ class TargetResolver:
         mr = self.api.mr(project.id, event.iid)
         if self.observe:
             self.observe(job, project, mr)
-        if not eligible_mr(mr, project.id, self.owner.id):
+        if not eligible_mr(mr, project.id, self._project_owner(project).id):
             return TargetDecision(reason="MR is closed, foreign, forked or not owned by you")
         pipeline = self.api.pipeline(project.id, event.pipeline_id)
         status = pipeline.get("status")
@@ -117,25 +120,29 @@ class TargetResolver:
 
     def _issue(self, job: Job, project: Project) -> TargetDecision:
         event = job.event
+        owner = self._project_owner(project)
         issue = self.api.issue(project.id, event.iid)
         if self.observe:
             self.observe(job, project, issue)
-        if not issue_ready(issue, self.owner):
+        if not issue_ready(issue, owner, project.issue_label):
             return TargetDecision(
-                reason="Issue is no longer open, assigned to you and ready-for-agent"
+                reason=(
+                    "Issue is no longer open, assigned to you and labelled "
+                    f"{project.issue_label}"
+                )
             )
         found = self.api.existing_issue_mrs(project.id, event.branch)
         found += self.api.issue_open_mrs(project.id, event.iid)
         unique = {(int(mr.get("project_id", project.id)), int(mr["iid"])): mr for mr in found}
         if unique:
-            eligible = [mr for mr in unique.values() if eligible_mr(mr, project.id, self.owner.id)]
+            eligible = [mr for mr in unique.values() if eligible_mr(mr, project.id, owner.id)]
             if len(unique) != 1 or len(eligible) != 1:
                 return TargetDecision(
                     outcome="needs_human",
                     reason="Existing issue MRs are ambiguous or not owned by you",
                 )
             mr = self.api.mr(project.id, int(eligible[0]["iid"]))
-            if not eligible_mr(mr, project.id, self.owner.id):
+            if not eligible_mr(mr, project.id, owner.id):
                 return TargetDecision(
                     outcome="needs_human", reason="The selected existing MR is no longer eligible"
                 )

@@ -198,7 +198,7 @@ class GitLab:
         finally:
             session.close()
 
-    def ready_issues(self, project_id, owner_id, *, page=1, deadline):
+    def ready_issues(self, project_id, owner_id, *, page=1, deadline, label="ready-for-agent"):
         """One bounded read-only ready-issue inventory page, never an execution effect."""
         if (
             type(project_id) is not int
@@ -253,7 +253,7 @@ class GitLab:
             rows, next_page = metadata(
                 f"projects/{project_id}/issues",
                 assignee_id=owner_id,
-                labels="ready-for-agent",
+                labels=label,
                 state="opened",
                 scope="all",
                 per_page=10,
@@ -276,7 +276,7 @@ class GitLab:
                         isinstance(item, dict) and item.get("id") == owner_id
                         for item in row["assignees"]
                     )
-                    or "ready-for-agent" not in label_names(row.get("labels", []))
+                    or label not in label_names(row.get("labels", []))
                 ):
                     raise GitLabError("Ready issue inventory identity mismatch")
                 result.append(row)
@@ -376,7 +376,34 @@ class GitLab:
     def pipeline_has_running_jobs(self, project_id: int, pipeline_id: int) -> bool:
         jobs = self.pages(f"projects/{project_id}/pipelines/{pipeline_id}/jobs")
         bridges = self.pages(f"projects/{project_id}/pipelines/{pipeline_id}/bridges")
-        return any(job.get("status") == "running" for job in jobs + bridges)
+        if any(job.get("status") == "running" for job in jobs + bridges):
+            return True
+        downstream_ids = []
+        for bridge in bridges:
+            if not isinstance(bridge, dict):
+                continue
+            downstream = bridge.get("downstream_pipeline")
+            if not isinstance(downstream, dict):
+                continue
+            if downstream.get("status") == "running":
+                return True
+            child_id = downstream.get("id")
+            if (
+                bridge.get("status") == "failed"
+                and type(child_id) is int
+                and child_id > 0
+                and child_id != pipeline_id
+                and downstream.get("project_id", project_id) == project_id
+            ):
+                downstream_ids.append(child_id)
+        if len(downstream_ids) > 16:
+            raise GitLabError("CI child pipeline metadata exceeds its bounded bridge limit")
+        for child_id in dict.fromkeys(downstream_ids):
+            child_jobs = self.pages(f"projects/{project_id}/pipelines/{child_id}/jobs")
+            child_bridges = self.pages(f"projects/{project_id}/pipelines/{child_id}/bridges")
+            if any(job.get("status") == "running" for job in child_jobs + child_bridges):
+                return True
+        return False
 
     def failed_jobs(self, project_id, pipeline_id):
         result = {}
@@ -390,6 +417,41 @@ class GitLab:
             if not isinstance(rows, list) or len(rows) >= 100:
                 raise GitLabError("CI failure metadata exceeds its bounded page")
             result[kind] = rows
+        required = [
+            bridge
+            for bridge in result["bridges"]
+            if isinstance(bridge, dict) and bridge.get("allow_failure") is not True
+        ]
+        if len(required) > 16:
+            raise GitLabError("CI child pipeline metadata exceeds its bounded bridge limit")
+        if required:
+            children = {}
+            for bridge in required:
+                downstream = bridge.get("downstream_pipeline")
+                child_id = downstream.get("id") if isinstance(downstream, dict) else None
+                if (
+                    type(child_id) is not int
+                    or child_id < 1
+                    or child_id == pipeline_id
+                    or downstream.get("project_id", project_id) != project_id
+                ):
+                    continue
+                key = str(child_id)
+                if key in children:
+                    continue
+                child = {}
+                for kind in ("jobs", "bridges"):
+                    rows = self.get(
+                        f"projects/{project_id}/pipelines/{child_id}/{kind}",
+                        scope="failed",
+                        per_page=100,
+                        page=1,
+                    )
+                    if not isinstance(rows, list) or len(rows) >= 100:
+                        raise GitLabError("CI failure metadata exceeds its bounded page")
+                    child[kind] = rows
+                children[key] = child
+            result["children"] = children
         return result
 
     def pipeline_covers_head(self, project: Project, pipeline: dict, source_sha: str) -> bool:

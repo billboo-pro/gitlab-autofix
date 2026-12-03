@@ -7,6 +7,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from autofix.config import project_issue_label, project_owner_id
 from autofix.gitlab import GitLabError
 from autofix.models import Identity
 from autofix.monitoring_types import APIError, display_text, timestamp
@@ -67,17 +68,34 @@ class ReadyIssues:
             cached = self._pages.get((project_id, page))
             if context is not None:
                 api, identity, epoch = context
-                token = (identity.id, epoch)
+                owner_id = project_owner_id(self.settings, project_id)
+                issue_label = project_issue_label(self.settings, project_id)
+                token = (identity.id, epoch, owner_id, issue_label)
                 if cached and cached["token"] != token:
                     cached = None
                 if cached is None or self.clock() - cached["checked"] >= 30:
                     try:
                         deadline = self.clock() + 5
-                        data = api.ready_issues(
-                            project_id, identity.id, page=page, deadline=deadline
-                        )
+                        try:
+                            data = api.ready_issues(
+                                project_id,
+                                owner_id,
+                                page=page,
+                                deadline=deadline,
+                                label=issue_label,
+                            )
+                        except TypeError:
+                            if issue_label != "ready-for-agent":
+                                raise
+                            data = api.ready_issues(
+                                project_id,
+                                owner_id,
+                                page=page,
+                                deadline=deadline,
+                            )
                         items = [
-                            self._project(row, project_id, identity.id) for row in data["items"]
+                            self._project(row, project_id, owner_id, issue_label)
+                            for row in data["items"]
                         ]
                         if len(items) > PAGE_SIZE:
                             raise ValueError("Oversized metadata page")
@@ -88,12 +106,13 @@ class ReadyIssues:
                         ):
                             raise ValueError("Invalid metadata continuation")
                         current = self.execution_context()
-                        if current is None or (current[1].id, current[2]) != token:
+                        if current is None or (current[1].id, current[2]) != token[:2]:
                             return self._reply(project_id, page, cached, stale=True)
                         cached = {
                             "token": token,
                             "checked": self.clock(),
-                            "owner_id": identity.id,
+                            "owner_id": owner_id,
+                            "issue_label": issue_label,
                             "items": items,
                             "next_page": next_page,
                             "gitlab_observed_at": timestamp(now=True),
@@ -103,7 +122,8 @@ class ReadyIssues:
                     except (GitLabError, KeyError, TypeError, ValueError, OSError):
                         cached = cached or {
                             "token": token,
-                            "owner_id": identity.id,
+                            "owner_id": owner_id,
+                            "issue_label": issue_label,
                             "items": [],
                             "next_page": None,
                             "gitlab_observed_at": None,
@@ -126,7 +146,9 @@ class ReadyIssues:
             "page": page,
             "page_size": PAGE_SIZE,
             "next_page": cached["next_page"] if cached else None,
-            "owner_id": cached["owner_id"] if cached else self.settings.user_id,
+            "owner_id": cached["owner_id"]
+            if cached
+            else project_owner_id(self.settings, project_id),
             "availability": "cached"
             if stale and observed
             else "available"
@@ -142,7 +164,7 @@ class ReadyIssues:
             "observed_at": timestamp(now=True),
         }
 
-    def _project(self, row, project_id, owner_id):
+    def _project(self, row, project_id, owner_id, issue_label):
         if (
             not isinstance(row, dict)
             or row.get("project_id") != project_id
@@ -151,7 +173,7 @@ class ReadyIssues:
         ):
             raise ValueError("Untrusted ready-issue metadata")
         owner = Identity(owner_id, "configured-owner")
-        ready = issue_ready(row, owner)
+        ready = issue_ready(row, owner, issue_label)
         if not ready:
             raise ValueError("Issue is not ready for the configured owner")
         project = self.settings.projects[project_id]

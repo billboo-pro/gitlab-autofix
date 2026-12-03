@@ -3,6 +3,7 @@
 import io
 import json
 import time
+from dataclasses import replace
 
 from automation_helpers import FixtureExecutionFactory
 from monitoring_helpers import assert_contract, sign_in
@@ -10,16 +11,19 @@ from test_manual_banter_admission import _enable, _runtime, manual_qualification
 
 from autofix.browser_auth import BrowserAuthentication
 from autofix.gitlab import GitLab
+from autofix.models import Identity, Project
 from autofix.monitoring import MonitoringQueries
 from autofix.monitoring_app import create_monitoring_app
+from autofix.ready_issues import ReadyIssues
 
 
 class ReadyAPI:
     def __init__(self):
         self.reads = 0
 
-    def ready_issues(self, project, owner, *, page, deadline):
+    def ready_issues(self, project, owner, *, page, deadline, label="ready-for-agent"):
         assert (project, owner, page) == (123, 7, 1)
+        assert label == "ready-for-agent"
         self.reads += 1
         return {
             "items": [
@@ -64,6 +68,58 @@ class ReadyAPI:
             ],
             "next_page": None,
         }
+
+
+def test_ready_issue_snapshot_uses_the_project_owner_and_label(settings):
+    configured = replace(
+        settings,
+        user_id=7,
+        projects={
+            123: Project(123, "team/service"),
+            7971: Project(
+                7971,
+                "devops/scripts/radar",
+                automation_owner_id=2611,
+                issue_label="radar-ready",
+            ),
+        },
+    )
+
+    class RadarAPI:
+        def __init__(self):
+            self.reads = []
+
+        def ready_issues(self, project, owner, *, page, deadline, label):
+            self.reads.append((project, owner, page, label))
+            assert (project, owner, label) == (7971, 2611, "radar-ready")
+            return {
+                "items": [
+                    {
+                        "iid": 313,
+                        "project_id": 7971,
+                        "state": "opened",
+                        "title": "Radar cleanup",
+                        "assignees": [{"id": 2611}],
+                        "labels": ["radar-ready"],
+                        "issue_type": "issue",
+                        "updated_at": "2026-11-24T00:00:00Z",
+                    }
+                ],
+                "next_page": None,
+            }
+
+    api = RadarAPI()
+    inventory = ReadyIssues(
+        configured, lambda: (api, Identity(7, "token-owner"), "runtime-epoch")
+    )
+
+    result = inventory.snapshot(7971)
+
+    assert api.reads == [(7971, 2611, 1, "radar-ready")]
+    assert result["owner_id"] == 2611
+    assert result["items"][0]["issue_iid"] == 313
+    assert result["items"][0]["assigned_owner_id"] == 2611
+    assert result["items"][0]["readiness"] == "ready"
 
 
 def test_held_ready_issue_list_is_unavailable_without_dependency_reads(settings, store, tmp_path):

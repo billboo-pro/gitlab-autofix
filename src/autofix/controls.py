@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from autofix.automation import AutomationError
 from autofix.browser_auth import BrowserAuthentication, BrowserSession
+from autofix.config import project_issue_label, project_owner_id
 from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
 from autofix.models import Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
@@ -340,11 +341,13 @@ class OperatorControls:
 
     def _select_event(self, data):
         project_id, iid = data["project_id"], data["resource_iid"]
+        configured_owner = project_owner_id(self.settings, project_id)
         owner = (
-            Identity(self.settings.user_id, "configured-owner")
-            if type(self.settings.user_id) is int and self.settings.user_id > 0
+            Identity(configured_owner, "configured-owner")
+            if type(configured_owner) is int and configured_owner > 0
             else None
         )
+        issue_label = project_issue_label(self.settings, project_id)
         if data["resource_type"] == "issue":
             # Recheck readiness at admission, not only at execution. Owner/readiness
             # filtering stays server-side; the browser supplies identifiers only.
@@ -359,12 +362,12 @@ class OperatorControls:
                         "dependency_unavailable",
                         "Issue readiness is temporarily unavailable.",
                     ) from None
-                if not issue_ready(issue, owner):
+                if not issue_ready(issue, owner, issue_label):
                     raise APIError(
                         409,
                         "issue_not_ready",
                         "The issue is not open, assigned to the Automation Owner "
-                        "and labelled ready-for-agent.",
+                        f"and labelled {issue_label}.",
                     )
                 if project_id in self.settings.projects:
                     try:
@@ -411,11 +414,14 @@ class OperatorControls:
             if not isinstance(mr.get("source_branch"), str) or not mr["source_branch"]:
                 raise ValueError("Missing observed branch")
             status = selected["status"]
-            # Reclassify the exact selected pipeline at admission. A review-gate failure is
-            # only admissible in explicit review-remediation mode; infrastructure/unknown
+            pipeline_id = int(selected["id"])
+            sha = selected.get("sha") or ""
+            # Reclassify the exact selected pipeline at admission (unwrapping child
+            # pipelines when present). Review-gate failures require review-remediation
+            # mode; size-gate, deferred-toolchain, infrastructure and unrecognized
             # failures are never auto-fix targets.
             if status == "failed" and callable(getattr(self.api, "failed_jobs", None)):
-                assessment = classify_pipeline(self.api, project_id, int(selected["id"]))
+                assessment = classify_pipeline(self.api, project_id, pipeline_id)
                 if assessment.classification == REVIEW_FAILURE:
                     if not self.settings.review_remediation:
                         raise APIError(
@@ -436,14 +442,14 @@ class OperatorControls:
                         409,
                         "pipeline_failure_not_repairable",
                         "The latest pipeline failure is infrastructure or unrecognized; "
-                        "review is required.",
+                        f"review is required ({assessment.reason}).",
                     )
             return Event(
                 "mr_success" if status == "success" else "mr_fix",
                 project_id,
                 iid,
-                int(selected["id"]),
-                selected.get("sha") or "",
+                pipeline_id,
+                sha,
                 mr["source_branch"],
                 status,
             )

@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 from dotenv import dotenv_values
 
-from autofix.models import Project
+from autofix.models import DEFAULT_ISSUE_LABEL, Project
 
 
 class ConfigError(ValueError):
@@ -61,6 +61,19 @@ def load_projects(path: Path) -> dict[int, Project]:
             type(value) is not int or value < 1 for value in reviewers
         ):
             raise ConfigError("reviewer_user_ids must be a list of positive GitLab user IDs")
+        owner_id = entry.get("automation_owner_id")
+        if owner_id is not None and (
+            type(owner_id) is not int or not 1 <= owner_id < 2**63
+        ):
+            raise ConfigError("automation_owner_id must be a positive GitLab user ID")
+        issue_label = entry.get("issue_label", DEFAULT_ISSUE_LABEL)
+        if (
+            not isinstance(issue_label, str)
+            or not 1 <= len(issue_label) <= 255
+            or issue_label != issue_label.strip()
+            or any(ord(char) < 32 or ord(char) == 127 for char in issue_label)
+        ):
+            raise ConfigError("issue_label must be a bounded, control-free label")
         projects[project_id] = Project(
             id=project_id,
             path=project_path,
@@ -68,10 +81,25 @@ def load_projects(path: Path) -> dict[int, Project]:
             clone_url=entry.get("clone_url", ""),
             instructions=entry.get("instructions", ""),
             reviewer_user_ids=tuple(dict.fromkeys(reviewers)),
+            automation_owner_id=owner_id,
+            issue_label=issue_label,
         )
     if not projects:
         raise ConfigError("Configure at least one [[projects]] entry")
     return projects
+
+
+def project_owner_id(settings, project_id: int) -> int | None:
+    """Project-specific Automation Owner, falling back to the configured owner."""
+    project = settings.projects.get(project_id)
+    if project is None:
+        return None
+    return project.automation_owner_id or settings.user_id
+
+
+def project_issue_label(settings, project_id: int) -> str:
+    project = settings.projects.get(project_id)
+    return project.issue_label if project is not None else DEFAULT_ISSUE_LABEL
 
 
 @dataclass(frozen=True)

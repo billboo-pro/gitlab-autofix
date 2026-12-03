@@ -6,8 +6,9 @@ import time
 from dataclasses import asdict
 
 from autofix.agent_runs import AgentRunError, AgentRuns
+from autofix.automation import AutomationError, classify_pipeline_failures
 from autofix.config import Settings
-from autofix.failure_class import REVIEW_FAILURE, classify_pipeline
+from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
 from autofix.gitlab import GitLab
 from autofix.models import Identity, Job
 from autofix.observation import ExecutionObservation
@@ -96,22 +97,51 @@ class Worker:
                 raise AgentRunError(
                     "Standing policy set does not match the admitted runtime identity", {}
                 )
+            observations = None
+            attribution = None
+            need_failures = False
+            if target.kind == "pipeline_repair":
+                need_failures = self.store.automation.requires_failed_jobs(
+                    project.id
+                ) or self.policies.requires_failed_jobs(target)
+                if need_failures and self.offline:
+                    raise AgentRunError("MR-only execution needs observed CI failure metadata", {})
+                if not self.offline and need_failures:
+                    observations = self.api.failed_jobs(project.id, job.event.pipeline_id)
+                    attribution = classify_pipeline_failures(
+                        observations,
+                        project_id=project.id,
+                        pipeline_id=job.event.pipeline_id,
+                        expected_sha=job.event.sha,
+                    )
+                    attribution.require_code_only()
+                    report["failure_attribution"] = asdict(attribution)
+                elif not self.offline and callable(getattr(self.api, "failed_jobs", None)):
+                    assessment = classify_pipeline(self.api, project.id, job.event.pipeline_id)
+                    report["failure_classification"] = assessment.to_dict()
+                    if assessment.classification not in {CODE_FAILURE, REVIEW_FAILURE}:
+                        raise AutomationError(
+                            "unsupported_pipeline_failure",
+                            f"Unsupported CI failure ({assessment.reason}): "
+                            + ", ".join(assessment.failed_jobs),
+                        )
             authorization = self.policies.authorize(
-                job, target, intake_source=self.store.execution_intake(job.id)
+                job,
+                target,
+                intake_source=self.store.execution_intake(job.id),
+                failed_jobs=attribution.code_jobs if attribution else None,
             )
             if not self.store.bind_target(job, target):
                 if self._stopped(job):
                     self._finish(job, "canceled", report, "Canceled while resolving the target")
                 return
             self.store.automation.require_execution(job, target, authorization=authorization)
-            if self.store.automation.requires_failed_jobs():
-                if self.offline:
-                    raise AgentRunError("MR-only execution needs observed CI failure metadata", {})
+            if target.kind == "pipeline_repair" and need_failures:
                 self.store.automation.require_failed_jobs(
                     job,
                     target,
                     authorization,
-                    self.api.failed_jobs(project.id, job.event.pipeline_id),
+                    observations,
                 )
             report.update(
                 {"report_only": target.report_only, "pipeline_current": target.pipeline_current}

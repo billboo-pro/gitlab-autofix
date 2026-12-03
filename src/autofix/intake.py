@@ -65,7 +65,12 @@ class Intake:
         configured = self.projects.get(project_id)
         if not configured or project.get("path_with_namespace") != configured.path:
             return ignored("project not allowed", "project_not_allowed", project_id)
-        decision = decide(payload, self.identity, project_id)
+        decision = decide(
+            payload,
+            Identity(configured.automation_owner_id or self.identity.id, self.identity.username),
+            project_id,
+            configured.issue_label,
+        )
         if not decision.event:
             codes = {
                 "non-terminal pipeline": "pipeline_nonterminal",

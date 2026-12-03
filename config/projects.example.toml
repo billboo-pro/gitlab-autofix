@@ -5,6 +5,10 @@ path = "team/service"
 default_branch = "main"
 # Optional: numeric IDs of the trusted CI review commenter, not its CI job name.
 # reviewer_user_ids = [42]
+# Optional: a project-specific Automation Owner and ready-issue label. When the
+# owner is omitted the single configured GitLab owner remains authoritative.
+# automation_owner_id = 2611
+# issue_label = "ready-for-agent"
 # Optional: otherwise GitLab's ssh_url_to_repo is used. Never embed a token here.
 # clone_url = "git@gitlab.example.com:team/service.git"
 # Project-specific agent rules, not application code:

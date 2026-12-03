@@ -1,0 +1,109 @@
+{
+  "version": 1,
+  "id": "radar-manual-v1-1",
+  "project_id": 7971,
+  "project_path": "devops/scripts/radar",
+  "automation_owner_id": 2611,
+  "rules": [
+    {
+      "id": "issue-delivery",
+      "intake_sources": ["manual"],
+      "event_classes": ["issue_fix"],
+      "target_classes": ["issue_new", "issue_existing"],
+      "target_branches": ["main"],
+      "source_branches": ["feat/*", "fix/*"],
+      "scope": "Operator-confirmed ready Radar issues within backend/frontend/docs. Docker, CI and environment files remain prohibited by the worker candidate guard; lidar (Python/uv/pytest), mobile (Expo/tsc), otelcol/buildah, and Playwright browser e2e stay explicitly deferred unless authorized by a target-specific profile.",
+      "allowed_changes": ["backend/**", "frontend/**", "docs/**"],
+      "checks": [
+        {
+          "kind": "go-vet",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 1,
+          "create": false,
+          "required_if_changed": ["backend/**"]
+        },
+        {
+          "kind": "go-test",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 10,
+          "create": false,
+          "required_if_changed": ["backend/**"]
+        },
+        {
+          "kind": "jest",
+          "path": "frontend/test/components/radar/shell/radar-shell-utils.test.ts",
+          "minimum_cases": 5,
+          "create": false,
+          "required_if_changed": ["frontend/**"]
+        },
+        {
+          "kind": "jest",
+          "path": "frontend/test/hooks/useListFilters.test.tsx",
+          "minimum_cases": 4,
+          "create": false,
+          "required_if_changed": ["frontend/**"]
+        }
+      ],
+      "human_gates": [],
+      "delivery": "worker_non_force_mr"
+    },
+    {
+      "id": "mr-repair-backend",
+      "intake_sources": ["manual"],
+      "event_classes": ["mr_fix"],
+      "target_classes": ["pipeline_repair"],
+      "target_branches": ["main"],
+      "source_branches": ["feat/*", "fix/*"],
+      "scope": "Operator-confirmed Radar Go backend child-pipeline repairs within backend/docs. Docker, CI and environment files remain prohibited by the worker candidate guard.",
+      "allowed_changes": ["backend/**", "docs/**"],
+      "checks": [
+        {
+          "kind": "go-vet",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 1,
+          "create": false
+        },
+        {
+          "kind": "go-test",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 10,
+          "create": false
+        }
+      ],
+      "human_gates": [],
+      "delivery": "worker_non_force_mr",
+      "failure_jobs": ["radar:lint", "radar:build-smoke", "radar:test:unit"]
+    },
+    {
+      "id": "mr-repair-frontend",
+      "intake_sources": ["manual"],
+      "event_classes": ["mr_fix"],
+      "target_classes": ["pipeline_repair"],
+      "target_branches": ["main"],
+      "source_branches": ["feat/*", "fix/*"],
+      "scope": "Operator-confirmed Radar Next.js frontend child-pipeline repairs within frontend/docs. Docker, CI and environment files remain prohibited by the worker candidate guard.",
+      "allowed_changes": ["frontend/**", "docs/**"],
+      "checks": [
+        {
+          "kind": "jest",
+          "path": "frontend/test/components/radar/shell/radar-shell-utils.test.ts",
+          "minimum_cases": 5,
+          "create": false
+        },
+        {
+          "kind": "jest",
+          "path": "frontend/test/hooks/useListFilters.test.tsx",
+          "minimum_cases": 4,
+          "create": false
+        }
+      ],
+      "human_gates": [],
+      "delivery": "worker_non_force_mr",
+      "failure_jobs": [
+        "radar-frontend:lint",
+        "radar-frontend:build-smoke",
+        "radar-frontend:test:unit"
+      ]
+    }
+  ]
+}

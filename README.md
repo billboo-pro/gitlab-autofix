@@ -204,9 +204,10 @@ must remain protected. A hard boundary would require a separate user or real san
 ## Configuration
 
 `.env` supplies defaults; exported variables override it. No shell sourcing/interpolation.
-Project TOML entries contain `id`, `path`, `default_branch`, optional `clone_url` and
-trusted project-specific `instructions`. Clone URLs must match the configured host/project.
-Real private project configuration is gitignored; public examples use placeholders.
+Project TOML entries contain `id`, `path`, `default_branch`, optional `clone_url`,
+trusted project-specific `instructions` and optional `automation_owner_id`/`issue_label`
+overrides. Clone URLs must match the configured host/project. Real private project
+configuration is gitignored; public examples use placeholders.
 
 | Variable | Default / purpose |
 | --- | --- |

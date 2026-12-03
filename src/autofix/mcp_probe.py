@@ -159,7 +159,12 @@ class GitLabMCPProbe:
         return data
 
     def verify(
-        self, target: ExecutionTarget, owner_id: int | None, *, issue_iid: int | None = None
+        self,
+        target: ExecutionTarget,
+        owner_id: int | None,
+        *,
+        issue_iid: int | None = None,
+        issue_label: str = "ready-for-agent",
     ) -> dict:
         initialized = self.request(
             "initialize",
@@ -218,7 +223,9 @@ class GitLabMCPProbe:
             if (
                 _identifier(issue.get("iid")) != issue_iid
                 or _identifier(issue.get("project_id")) != target.project_id
-                or not issue_ready(issue, Identity(identity_id, "worker-preflight"))
+                or not issue_ready(
+                    issue, Identity(identity_id, "worker-preflight"), issue_label
+                )
                 or branch.get("name") != target.target_branch
                 or head != target.base_branch_sha
             ):

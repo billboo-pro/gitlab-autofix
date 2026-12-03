@@ -34,9 +34,10 @@ def policy_worker(
     grant_transform=None,
     seed_files=None,
     intake_sources=("manual", "webhook"),
+    policy=None,
 ):
     settings = replace(settings, dry_run=False)
-    data = policy_data()
+    data = policy if policy is not None else policy_data()
     if checks is not None:
         data["rules"][0]["checks"] = checks
     seed = tmp_path / "seed"
@@ -64,13 +65,14 @@ def policy_worker(
     git(tmp_path, "clone", "--bare", str(seed), str(remote), env=env)
     api = api_factory(remote, kind)
     event_kind = "issue_fix" if kind.startswith("issue_") else "mr_fix"
-    data["rules"][0].update(
-        {
-            "intake_sources": list(intake_sources),
-            "event_classes": [event_kind],
-            "target_classes": [kind],
-        }
-    )
+    if policy is None:
+        data["rules"][0].update(
+            {
+                "intake_sources": list(intake_sources),
+                "event_classes": [event_kind],
+                "target_classes": [kind],
+            }
+        )
     write_policy(settings, data)
     policies = StandingAutomationPolicies.load(settings, api.identity())
     config = configuration_digest(settings)

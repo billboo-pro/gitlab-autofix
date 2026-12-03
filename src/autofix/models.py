@@ -10,6 +10,9 @@ class Identity:
     username: str
 
 
+DEFAULT_ISSUE_LABEL = "ready-for-agent"
+
+
 @dataclass(frozen=True)
 class Project:
     id: int
@@ -18,6 +21,10 @@ class Project:
     clone_url: str = ""
     instructions: str = ""
     reviewer_user_ids: tuple[int, ...] = ()
+    # Optional project-specific automation identity. When absent the single
+    # configured GitLab owner remains authoritative (Banter V1 behavior).
+    automation_owner_id: int | None = None
+    issue_label: str = DEFAULT_ISSUE_LABEL
 
 
 @dataclass(frozen=True)

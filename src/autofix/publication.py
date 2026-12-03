@@ -92,9 +92,17 @@ def _infer_scope_from_files(changed_files: list[str] | tuple[str, ...]) -> str:
         elif len(parts) >= 2 and parts[0] == "packages" and SCOPE_TOKEN.fullmatch(parts[1].lower()):
             if parts[1].lower() not in {"testing", "test-assert"}:
                 scopes.append(parts[1].lower())
-        elif parts and parts[0] in {"docs", "scripts"}:
+        elif parts and parts[0] in {
+            "backend",
+            "frontend",
+            "otelcol",
+            "lidar",
+            "mobile",
+            "docs",
+            "scripts",
+        }:
             scopes.append(parts[0])
-    for preferred in ("web", "mobile", "api", "worker"):
+    for preferred in ("web", "mobile", "api", "worker", "backend", "frontend", "otelcol"):
         if preferred in scopes:
             return preferred
     return scopes[0] if scopes else ""
@@ -293,6 +301,9 @@ class PublicationVerifier:
         self._git = git_command or git
         self.secrets = secrets + ((api.token,) if getattr(api, "token", "") else ())
 
+    def _project_owner(self, project: Project) -> Identity:
+        return Identity(project.automation_owner_id or self.owner.id, self.owner.username)
+
     @staticmethod
     def _mr_head(mr: dict) -> str:
         return (mr.get("diff_refs") or {}).get("head_sha") or str(mr.get("sha", ""))
@@ -351,14 +362,18 @@ class PublicationVerifier:
                 raise RepairError("Worker publication requires an authorized prepared candidate")
             if target.branch == project.default_branch or target.branch == target.target_branch:
                 raise RepairError("Worker publication cannot deliver to a default/target branch")
-            if self.automation.requires_failed_jobs():
+            authorization_bound = getattr(checked, "authorization", None)
+            if target.kind == "pipeline_repair" and (
+                self.automation.requires_failed_jobs(project.id)
+                or bool(getattr(authorization_bound, "failed_jobs", ()))
+            ):
                 current = TargetResolver(self.api, self.owner).resolve(job, project).target
                 if current != target or current.pipeline_status != "failed":
                     raise RepairError("Failed pipeline authority changed before publication")
                 self.automation.require_failed_jobs(
                     job,
                     current,
-                    getattr(checked, "authorization", None),
+                    authorization_bound,
                     self.api.failed_jobs(project.id, job.event.pipeline_id),
                 )
             checked.assert_current(job, target, workspace, base)
@@ -366,7 +381,10 @@ class PublicationVerifier:
                 raise RepairError("Canceled before worker-controlled publication")
             if getattr(checked, "authorization", None) is not None:
                 current_owner = self.api.identity()
-                if type(current_owner.id) is not int or current_owner.id != self.owner.id:
+                if (
+                    type(current_owner.id) is not int
+                    or current_owner.id != self._project_owner(project).id
+                ):
                     raise RepairError("Automation Owner identity changed before publication")
             if target.create_mr:
                 if getattr(checked, "authorization", None) is None:
@@ -386,7 +404,7 @@ class PublicationVerifier:
             else:
                 mr = self.api.mr(project.id, target.mr_iid)
                 if (
-                    not eligible_mr(mr, project.id, self.owner.id)
+                    not eligible_mr(mr, project.id, self._project_owner(project).id)
                     or mr.get("iid") != target.mr_iid
                     or self._mr_head(mr) != base
                     or mr.get("source_branch") != target.branch
@@ -396,7 +414,9 @@ class PublicationVerifier:
                         "MR eligibility or branch authority changed before publication"
                     )
             if job.event.kind == "issue_fix" and not issue_ready(
-                self.api.issue(project.id, job.event.iid), self.owner
+                self.api.issue(project.id, job.event.iid),
+                self._project_owner(project),
+                project.issue_label,
             ):
                 raise RepairError("Originating issue eligibility changed before publication")
             if target.kind == "issue_existing":
@@ -478,7 +498,11 @@ class PublicationVerifier:
                             "preserved for reconciliation"
                         )
                     current_issue = self.api.issue(project.id, job.event.iid)
-                    if not issue_ready(current_issue, self.owner):
+                    if not issue_ready(
+                        current_issue,
+                        self._project_owner(project),
+                        project.issue_label,
+                    ):
                         raise RepairError(
                             "Issue authority changed after branch delivery; no MR created"
                         )
@@ -492,7 +516,10 @@ class PublicationVerifier:
                             "Target-base authority changed after branch delivery; no MR created"
                         )
                     current_owner = self.api.identity()
-                    if type(current_owner.id) is not int or current_owner.id != self.owner.id:
+                    if (
+                        type(current_owner.id) is not int
+                        or current_owner.id != self._project_owner(project).id
+                    ):
                         raise RepairError(
                             "Automation Owner changed after branch delivery; no MR created"
                         )
@@ -554,7 +581,7 @@ class PublicationVerifier:
                         or created.get("project_id") != project.id
                         or created.get("source_project_id") != project.id
                         or not isinstance(created.get("author"), dict)
-                        or created["author"].get("id") != self.owner.id
+                        or created["author"].get("id") != self._project_owner(project).id
                         or created.get("state") != "opened"
                         or created.get("source_branch") != target.branch
                         or created.get("target_branch") != target.target_branch
@@ -656,7 +683,11 @@ class PublicationVerifier:
             push["verified"] = True
 
             if job.event.kind == "issue_fix":
-                if not issue_ready(self.api.issue(project.id, job.event.iid), self.owner):
+                if not issue_ready(
+                    self.api.issue(project.id, job.event.iid),
+                    self._project_owner(project),
+                    project.issue_label,
+                ):
                     return PublicationResult(
                         "needs_human",
                         evidence,
@@ -681,7 +712,7 @@ class PublicationVerifier:
                 candidates = [
                     mr
                     for mr in unique.values()
-                    if eligible_mr(mr, project.id, self.owner.id)
+                    if eligible_mr(mr, project.id, self._project_owner(project).id)
                     and mr.get("source_branch") == target.branch
                     and mr.get("target_branch") == target.target_branch
                 ]
@@ -712,7 +743,7 @@ class PublicationVerifier:
                 }
             )
             if (
-                not eligible_mr(mr, project.id, self.owner.id)
+                not eligible_mr(mr, project.id, self._project_owner(project).id)
                 or mr.get("iid") != mr_iid
                 or mr.get("source_branch") != target.branch
                 or mr.get("target_branch") != target.target_branch

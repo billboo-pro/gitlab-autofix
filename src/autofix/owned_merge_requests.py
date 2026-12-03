@@ -6,6 +6,7 @@ import threading
 import time
 from datetime import datetime
 
+from autofix.config import project_owner_id
 from autofix.failure_class import classify_jobs
 from autofix.gitlab import GitLabError
 from autofix.monitoring_types import APIError, display_text, timestamp
@@ -49,7 +50,8 @@ class OwnedMergeRequests:
             cached = self._pages.get((project_id, page))
             if context is not None:
                 api, identity, epoch = context
-                token = (identity.id, epoch)
+                owner_id = project_owner_id(self.settings, project_id)
+                token = (identity.id, epoch, owner_id)
                 if cached and cached["token"] != token:
                     cached = None
                 if cached is None or self.clock() - cached["checked"] >= 30:
@@ -62,17 +64,17 @@ class OwnedMergeRequests:
                         try:
                             data = api.owned_merge_requests(
                                 project_id,
-                                identity.id,
+                                owner_id,
                                 page=page,
                                 deadline=self.clock() + 5,
                                 **extra,
                             )
                         except TypeError:
                             data = api.owned_merge_requests(
-                                project_id, identity.id, page=page, deadline=self.clock() + 5
+                                project_id, owner_id, page=page, deadline=self.clock() + 5
                             )
                         items = [
-                            self._project(row, project_id, identity.id) for row in data["items"]
+                            self._project(row, project_id, owner_id) for row in data["items"]
                         ]
                         if len(items) > PAGE_SIZE:
                             raise ValueError("Oversized metadata page")
@@ -82,12 +84,12 @@ class OwnedMergeRequests:
                         ):
                             raise ValueError("Invalid metadata continuation")
                         current = self.execution_context()
-                        if current is None or (current[1].id, current[2]) != token:
+                        if current is None or (current[1].id, current[2]) != token[:2]:
                             return self._reply(project_id, page, cached, stale=True)
                         cached = {
                             "token": token,
                             "checked": self.clock(),
-                            "owner_id": identity.id,
+                            "owner_id": owner_id,
                             "items": items,
                             "next_page": next_page,
                             "gitlab_observed_at": timestamp(now=True),
@@ -97,7 +99,7 @@ class OwnedMergeRequests:
                     except (GitLabError, KeyError, TypeError, ValueError, OSError):
                         cached = cached or {
                             "token": token,
-                            "owner_id": identity.id,
+                            "owner_id": owner_id,
                             "items": [],
                             "next_page": None,
                             "gitlab_observed_at": None,
@@ -120,7 +122,9 @@ class OwnedMergeRequests:
             "page": page,
             "page_size": PAGE_SIZE,
             "next_page": cached["next_page"] if cached else None,
-            "owner_id": cached["owner_id"] if cached else self.settings.user_id,
+            "owner_id": cached["owner_id"]
+            if cached
+            else project_owner_id(self.settings, project_id),
             "availability": "cached"
             if stale and observed
             else "available"

@@ -14,7 +14,7 @@ from test_release_artifacts import backend_artifacts, frontend_artifacts, owned_
 from autofix.automation import ActivationGrant, AutomationError, configuration_digest
 from autofix.automation_policies import StandingAutomationPolicies
 from autofix.controls import local_actor
-from autofix.models import Identity
+from autofix.models import Identity, Project
 from autofix.release_manifest import ReleaseManifest, artifact_inventory, release_configuration
 from autofix.release_qualification import ManualBanterQualification
 from autofix.runtime import Runtime
@@ -50,7 +50,9 @@ MANUAL_RULES = [
 ]
 
 
-def manual_qualification_fixture(settings, tmp_path, *, rules=None):
+def manual_qualification_fixture(
+    settings, tmp_path, *, rules=None, projects=None, policies=None
+):
     root = Path(__file__).resolve().parents[1]
     release = owned_directory(tmp_path / "release")
     contract = (root / "docs/v2-monitoring-openapi.json").read_bytes()
@@ -117,19 +119,24 @@ def manual_qualification_fixture(settings, tmp_path, *, rules=None):
         monitoring_origins=("http://localhost:5173", "http://127.0.0.1:5173"),
         monitoring_frontend_dir=release / "primary/frontend",
         release_manifest_file=release / "manifest.json",
+        **({"projects": projects} if projects is not None else {}),
     )
-    policies = owned_directory(settings.state_dir / "automation-policies")
-    write_owned(
-        policies / "banter.json",
-        {
-            "version": 1,
-            "id": "banter-manual",
-            "project_id": 123,
-            "project_path": "team/service",
-            "automation_owner_id": 7,
-            "rules": rules if rules is not None else MANUAL_RULES,
-        },
-    )
+    policies_dir = owned_directory(settings.state_dir / "automation-policies")
+    selected_policies = policies or [
+        (
+            "banter.json",
+            {
+                "version": 1,
+                "id": "banter-manual",
+                "project_id": 123,
+                "project_path": "team/service",
+                "automation_owner_id": 7,
+                "rules": rules if rules is not None else MANUAL_RULES,
+            },
+        )
+    ]
+    for name, data in selected_policies:
+        write_owned(policies_dir / name, data)
     catalog = StandingAutomationPolicies.load(configuration, Identity(7, "owner"))
     binding = {
         "release_id": hashlib.sha256((release / "manifest.json").read_bytes()).hexdigest(),
@@ -308,7 +315,7 @@ def test_enabled_manual_runtime_admits_issue_and_refuses_webhook_and_foreign_pro
         with pytest.raises(Exception) as refused:
             runtime.controls.apply(
                 "start",
-                {"project_id": 7971, "resource_type": "issue", "resource_iid": 45},
+                {"project_id": 9999, "resource_type": "issue", "resource_iid": 45},
                 key="manual-foreign-1",
                 actor=local_actor(),
             )
@@ -316,12 +323,123 @@ def test_enabled_manual_runtime_admits_issue_and_refuses_webhook_and_foreign_pro
 
         # A webhook for the unlisted project is ignored too.
         foreign = json.loads(json.dumps(pipeline_payload))
-        foreign["project"]["id"] = 7971
+        foreign["project"]["id"] = 9999
         assert runtime.intake.accept(foreign, "delivery-foreign")[0] is False
     finally:
         if factory.worker:
             factory.worker.release.set()
         runtime.stop()
+
+
+def test_radar_7971_is_admitted_alongside_banter_and_unlisted_projects_are_refused(
+    settings, store, tmp_path, pipeline_payload
+):
+    projects = {
+        123: Project(123, "team/service"),
+        7971: Project(7971, "devops/scripts/radar"),
+    }
+    policies = [
+        (
+            "banter.json",
+            {
+                "version": 1,
+                "id": "banter-manual",
+                "project_id": 123,
+                "project_path": "team/service",
+                "automation_owner_id": 7,
+                "rules": MANUAL_RULES,
+            },
+        ),
+        (
+            "radar.json",
+            {
+                "version": 1,
+                "id": "radar-manual",
+                "project_id": 7971,
+                "project_path": "devops/scripts/radar",
+                "automation_owner_id": 7,
+                "rules": MANUAL_RULES,
+            },
+        ),
+    ]
+    configuration, package, _request = manual_qualification_fixture(
+        settings, tmp_path, projects=projects, policies=policies
+    )
+    factory = FixtureExecutionFactory(blocked=True)
+    runtime = _runtime(configuration, package, factory)
+    try:
+        runtime.start()
+        assert _enable(runtime)["state"] == "enabled"
+
+        banter = runtime.controls.apply(
+            "start",
+            {"project_id": 123, "resource_type": "issue", "resource_iid": 45},
+            key="banter-issue-1",
+            actor=local_actor(),
+        )
+        assert banter.status == 202
+
+        radar = runtime.controls.apply(
+            "start",
+            {"project_id": 7971, "resource_type": "issue", "resource_iid": 313},
+            key="radar-issue-1",
+            actor=local_actor(),
+        )
+        assert radar.status == 202
+        assert {job["resource"] for job in store.status()["jobs"]} == {
+            "issue:123:45",
+            "issue:7971:313",
+        }
+
+        with pytest.raises(Exception) as refused:
+            runtime.controls.apply(
+                "start",
+                {"project_id": 9999, "resource_type": "issue", "resource_iid": 1},
+                key="unlisted-1",
+                actor=local_actor(),
+            )
+        assert getattr(refused.value, "code", "") == "project_not_allowed"
+
+        foreign = json.loads(json.dumps(pipeline_payload))
+        foreign["project"]["id"] = 9999
+        assert runtime.intake.accept(foreign, "delivery-unlisted")[0] is False
+    finally:
+        if factory.worker:
+            factory.worker.release.set()
+        runtime.stop()
+
+
+def test_radar_policy_uses_its_own_owner_and_issue_label(settings, tmp_path):
+    from autofix.config import project_issue_label, project_owner_id
+
+    projects = {
+        123: Project(123, "team/service"),
+        7971: Project(
+            7971,
+            "devops/scripts/radar",
+            automation_owner_id=2611,
+            issue_label="radar-ready",
+        ),
+    }
+    configured = replace(settings, user_id=7, projects=projects)
+    radar_policy = {
+        "version": 1,
+        "id": "radar-manual",
+        "project_id": 7971,
+        "project_path": "devops/scripts/radar",
+        "automation_owner_id": 2611,
+        "rules": MANUAL_RULES,
+    }
+    policies = owned_directory(settings.state_dir / "automation-policies")
+    write_owned(policies / "radar.json", radar_policy)
+
+    catalog = StandingAutomationPolicies.load(configured, Identity(7, "fixture-owner"))
+
+    assert project_owner_id(configured, 7971) == 2611
+    assert project_owner_id(configured, 123) == 7
+    assert project_issue_label(configured, 7971) == "radar-ready"
+    assert project_issue_label(configured, 123) == "ready-for-agent"
+    assert catalog.policies[0].owner_id == 2611
 
 
 def test_manual_start_is_idempotent_and_duplicate_admits_one_job(settings, store, tmp_path):

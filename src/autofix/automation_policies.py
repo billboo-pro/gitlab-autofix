@@ -11,8 +11,18 @@ from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
+from autofix.automation import is_deferred_ci_job, is_non_code_ci_job
+from autofix.config import project_owner_id
 from autofix.models import Identity, Job
-from autofix.repair_checks import RepairError, RepairProfile, RequiredCheck, relative_path
+from autofix.repair_checks import (
+    CHECK_KINDS,
+    GO_KINDS,
+    RepairError,
+    RepairProfile,
+    RequiredCheck,
+    check_path_supported,
+    relative_path,
+)
 from autofix.targets import ExecutionTarget
 
 FIELDS = {"version", "id", "project_id", "project_path", "automation_owner_id", "rules"}
@@ -29,13 +39,13 @@ RULE_FIELDS = {
     "human_gates",
     "delivery",
 }
-KINDS = {"unit", "web-unit", "pg", "browser", "e2e"}
+KINDS = CHECK_KINDS
 TARGETS = {"pipeline_repair", "pipeline_report", "issue_new", "issue_existing"}
 ID = re.compile(r"^[a-z0-9][a-z0-9._-]{0,63}$")
 
 
-def _object(value, fields):
-    if not isinstance(value, dict) or set(value) != fields:
+def _object(value, fields, *, optional=frozenset()):
+    if not isinstance(value, dict) or not fields <= set(value) <= (fields | set(optional)):
         raise RepairError("Standing policy has missing or unsupported fields")
 
 
@@ -71,10 +81,11 @@ class PolicyRule:
     checks: tuple[RequiredCheck, ...]
     human_gates: tuple[str, ...]
     delivery: str
+    failure_jobs: tuple[str, ...] = ()
 
     @classmethod
     def parse(cls, data):
-        _object(data, RULE_FIELDS)
+        _object(data, RULE_FIELDS, optional={"failure_jobs"})
         if not isinstance(data["id"], str) or not ID.fullmatch(data["id"]):
             raise RepairError("Standing rule identity is invalid")
         intake = _list(data["intake_sources"], 2, choices={"webhook", "manual"})
@@ -140,18 +151,16 @@ class PolicyRule:
                 raise RepairError(
                     "Standing check needs a positive case count and explicit create flag"
                 )
-            if item["kind"] == "browser":
-                if not path.endswith(".spec.cjs"):
-                    raise RepairError("Browser check must select its exact supported file")
-            elif item["kind"] == "e2e":
-                if not path.startswith("apps/web/e2e/") or not path.endswith(".spec.ts"):
-                    raise RepairError("E2E check must select an apps/web/e2e/*.spec.ts file")
-            elif not path.endswith((".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")):
-                raise RepairError("Check must select its exact supported test file")
-            if item["kind"] == "pg" and not path.endswith((".pg.test.ts", ".uat.test.ts")):
-                raise RepairError("PG check must select an explicit PG/UAT file")
-            if item["kind"] == "web-unit" and not path.startswith("apps/web/"):
-                raise RepairError("Web-unit check requires the supported apps/web runner layout")
+            if item["kind"] == "e2e" and (
+                not path.startswith("apps/web/e2e/") or not path.endswith(".spec.ts")
+            ):
+                raise RepairError("E2E check must select an apps/web/e2e/*.spec.ts file")
+            if not check_path_supported(item["kind"], path):
+                raise RepairError("Check must select its exact supported file or package")
+            if item["kind"] in GO_KINDS and item["create"]:
+                raise RepairError(
+                    "Standing Go package checks cannot create a directory deliverable"
+                )
             if item["create"] and not any(fnmatchcase(path, value) for value in changes):
                 raise RepairError("Required check creation exceeds standing changed-file scope")
             checks.append(
@@ -168,6 +177,21 @@ class PolicyRule:
         reporting = targets == ("pipeline_report",)
         if "pipeline_report" in targets and not reporting:
             raise RepairError("Reporting and coding rules must be separate")
+        failure_jobs: tuple[str, ...] = ()
+        if "failure_jobs" in data:
+            if reporting or "mr_fix" not in events or "pipeline_repair" not in targets:
+                raise RepairError("Standing failure_jobs applies only to failed-MR repair rules")
+            failure_jobs = _list(data["failure_jobs"], 32)
+            if any(
+                len(name) > 255
+                or any(ord(char) < 32 or ord(char) == 127 for char in name)
+                or is_non_code_ci_job(name)
+                or is_deferred_ci_job(name)
+                for name in failure_jobs
+            ):
+                raise RepairError(
+                    "Standing failure_jobs cannot authorize non-code or deferred CI jobs"
+                )
         if reporting:
             if checks or changes or data["delivery"] != "none":
                 raise RepairError("Reporting policy cannot authorize coding/publication")
@@ -187,16 +211,21 @@ class PolicyRule:
             tuple(checks),
             gates,
             data["delivery"],
+            failure_jobs,
         )
 
-    def matches(self, job, target, source):
-        return (
+    def matches(self, job, target, source, *, failed_jobs=None):
+        if not (
             source in self.intake_sources
             and job.event.kind in self.event_classes
             and target.kind in self.target_classes
             and any(fnmatchcase(target.branch, pattern) for pattern in self.source_branches)
             and any(fnmatchcase(target.target_branch, pattern) for pattern in self.target_branches)
-        )
+        ):
+            return False
+        if self.failure_jobs and target.kind == "pipeline_repair":
+            return bool(failed_jobs) and set(failed_jobs) <= set(self.failure_jobs)
+        return True
 
 
 @dataclass(frozen=True)
@@ -222,6 +251,7 @@ class RunAuthorization:
     intake_source: str
     verification: RepairProfile
     supplemental: RepairProfile | None = None
+    failed_jobs: tuple[str, ...] = ()
 
     def assert_current(self):
         current = StandingAutomationPolicies.load(self.catalog.settings, self.catalog.owner)
@@ -284,10 +314,11 @@ class StandingAutomationPolicies:
                 ):
                     raise RepairError("Standing policy project/owner identity is invalid")
                 project = settings.projects.get(data["project_id"])
+                configured_owner = project_owner_id(settings, data["project_id"]) or owner.id
                 if (
                     not project
                     or data["project_path"] != project.path
-                    or data["automation_owner_id"] != owner.id
+                    or data["automation_owner_id"] != configured_owner
                 ):
                     raise RepairError("Standing policy does not match configured project/owner")
                 if not isinstance(data["rules"], list) or not 1 <= len(data["rules"]) <= 32:
@@ -295,6 +326,20 @@ class StandingAutomationPolicies:
                 rules = tuple(PolicyRule.parse(value) for value in data["rules"])
                 if len({rule.id for rule in rules}) != len(rules):
                     raise RepairError("Standing rule identities are ambiguous")
+                repair_rules = [
+                    rule
+                    for rule in rules
+                    if "mr_fix" in rule.event_classes
+                    and "pipeline_repair" in rule.target_classes
+                    and rule.failure_jobs
+                ]
+                for index, first in enumerate(repair_rules):
+                    for second in repair_rules[index + 1 :]:
+                        if (
+                            set(first.intake_sources) & set(second.intake_sources)
+                            and set(first.failure_jobs) & set(second.failure_jobs)
+                        ):
+                            raise RepairError("Standing rule failure_jobs overlap")
             except (KeyError, ValueError, TypeError, UnicodeError) as exc:
                 raise RepairError("Malformed standing policy") from exc
             policies.append(
@@ -304,7 +349,7 @@ class StandingAutomationPolicies:
                     data["id"],
                     project.id,
                     project.path,
-                    owner.id,
+                    data["automation_owner_id"],
                     rules,
                 )
             )
@@ -314,15 +359,29 @@ class StandingAutomationPolicies:
             raise RepairError("Standing policy identities/projects are ambiguous")
         return cls(settings, owner, policies)
 
-    def authorize(self, job: Job, target: ExecutionTarget, *, intake_source):
+    def requires_failed_jobs(self, target: ExecutionTarget) -> bool:
+        if target.kind != "pipeline_repair":
+            return False
+        return any(
+            bool(rule.failure_jobs)
+            for policy in self.policies
+            if policy.project_id == target.project_id
+            for rule in policy.rules
+            if "pipeline_repair" in rule.target_classes
+        )
+
+    def authorize(
+        self, job: Job, target: ExecutionTarget, *, intake_source, failed_jobs=None
+    ):
         if job.event.project_id != target.project_id:
             raise RepairError("Execution target differs from the authorized project")
+        observed_failures = tuple(failed_jobs or ())
         matches = [
             (policy, rule)
             for policy in self.policies
             if policy.project_id == target.project_id
             for rule in policy.rules
-            if rule.matches(job, target, intake_source)
+            if rule.matches(job, target, intake_source, failed_jobs=observed_failures)
         ]
         if len(matches) != 1:
             raise RepairError("Standing policy coverage is missing or ambiguous")
@@ -394,18 +453,24 @@ class StandingAutomationPolicies:
             intake_source,
             verification,
             supplemental,
+            observed_failures if rule.failure_jobs else (),
         )
         bound.assert_current()
         return bound
 
     def coverage(self):
-        return tuple(
-            {
-                "project_id": policy.project_id,
-                "policy_id": policy.id,
-                "policy_sha256": policy.digest,
-                **json.loads(json.dumps(asdict(rule))),
-            }
-            for policy in self.policies
-            for rule in policy.rules
-        )
+        items = []
+        for policy in self.policies:
+            for rule in policy.rules:
+                serialized = json.loads(json.dumps(asdict(rule)))
+                if not rule.failure_jobs:
+                    serialized.pop("failure_jobs", None)
+                items.append(
+                    {
+                        "project_id": policy.project_id,
+                        "policy_id": policy.id,
+                        "policy_sha256": policy.digest,
+                        **serialized,
+                    }
+                )
+        return tuple(items)

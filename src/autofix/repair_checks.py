@@ -31,6 +31,36 @@ class RepairError(RuntimeError):
         self.evidence = evidence or {}
 
 
+# Approved executable check kinds. Python/uv/pytest, Expo/tsc and buildah remain
+# deliberately unsupported; a policy that selects them fails closed instead of
+# silently substituting another runner.
+UNIT_KINDS = frozenset({"unit", "web-unit"})
+GO_KINDS = frozenset({"go-vet", "go-build", "go-test"})
+CHECK_KINDS = UNIT_KINDS | GO_KINDS | frozenset({"pg", "browser", "e2e", "jest", "playwright"})
+TEST_EXTENSIONS = (".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")
+JEST_EXTENSIONS = (*TEST_EXTENSIONS, ".test.js", ".spec.js", ".test.jsx", ".spec.jsx")
+PLAYWRIGHT_EXTENSIONS = (".spec.ts", ".spec.tsx")
+
+
+def check_path_supported(kind: str, path: str) -> bool:
+    if kind in GO_KINDS:
+        return not any(char in path for char in "*?[]{}") and not path.endswith("/")
+    if kind == "browser":
+        return path.endswith(".spec.cjs")
+    if kind == "e2e":
+        return path.startswith("apps/web/e2e/") and path.endswith(".spec.ts")
+    if kind == "playwright":
+        return path.endswith(PLAYWRIGHT_EXTENSIONS)
+    if kind == "jest":
+        return path.endswith(JEST_EXTENSIONS)
+    if kind == "pg":
+        return path.endswith((".pg.test.ts", ".uat.test.ts"))
+    if kind == "web-unit":
+        return path.startswith("apps/web/") and path.endswith(TEST_EXTENSIONS)
+    return path.endswith(TEST_EXTENSIONS)
+
+
+
 def relative_path(value: str) -> str:
     if (
         not isinstance(value, str)
@@ -143,23 +173,19 @@ class RepairProfile:
             for check in data["checks"]:
                 kind, name = check["kind"], relative_path(check["path"])
                 minimum = check.get("minimum_cases", 1)
-                if kind not in {"pg", "unit", "web-unit", "browser", "e2e"} or (
-                    type(minimum) is not int or minimum < 1
-                ):
+                if kind not in CHECK_KINDS or (type(minimum) is not int or minimum < 1):
                     raise RepairError("Invalid required repair check")
-                if not name.endswith((".test.ts", ".spec.ts", ".test.tsx", ".spec.tsx")) and not (
-                    kind == "browser" and name.endswith(".spec.cjs")
-                ):
-                    raise RepairError("Select explicit required test files, not a suite glob")
                 if kind == "e2e" and (
                     not name.startswith("apps/web/e2e/") or not name.endswith(".spec.ts")
                 ):
                     raise RepairError("E2E requirements must select apps/web/e2e/*.spec.ts files")
-                if kind == "pg" and not name.endswith((".pg.test.ts", ".uat.test.ts")):
-                    raise RepairError("PG requirements must select explicit PG/UAT files")
+                if not check_path_supported(kind, name):
+                    raise RepairError("Select explicit required test files, not a suite glob")
                 create = check.get("create", False)
                 if type(create) is not bool:
                     raise RepairError("A required check's create flag must be a boolean")
+                if create and kind in GO_KINDS:
+                    raise RepairError("Go package checks cannot create a directory deliverable")
                 raw_when = check.get("required_if_changed", [])
                 if (
                     not isinstance(raw_when, list)
@@ -626,7 +652,8 @@ class RepairProfile:
             path = (workspace / check.path).resolve()
             if not path.is_relative_to(workspace.resolve()):
                 raise RepairError("A required check path escapes the authorized clone")
-            if path.is_file():
+            present = path.is_dir() if check.kind in GO_KINDS else path.is_file()
+            if present:
                 continue
             if not check.create:
                 missing.append(check.path)
@@ -753,6 +780,104 @@ class _CheckStop:
         return self.external.is_set() or self.expired.is_set()
 
 
+def _single_line(value, limit=1024):
+    if not isinstance(value, str) or len(value) > limit:
+        return ""
+    return value.strip()
+
+
+def require_go_version(output):
+    match = re.fullmatch(r"go version go1\.25\.(\d+) [^\s]+", _single_line(output))
+    if match is None:
+        raise RepairError(
+            "Required Go runner version is missing or unsupported; approved line is 1.25.x"
+        )
+    return "1.25." + match.group(1)
+
+
+def require_jest_version(output):
+    match = re.fullmatch(r"(\d+)\.(\d+)\.(\d+)", _single_line(output))
+    if match is None or int(match.group(1)) != 29:
+        raise RepairError(
+            "Required Jest runner version is missing or unsupported; approved line is 29.x"
+        )
+    return ".".join(match.groups())
+
+
+def require_playwright_version(output):
+    match = re.fullmatch(r"Version (1\.56\.(\d+))", _single_line(output))
+    if match is None:
+        raise RepairError(
+            "Required Playwright runner version is missing or unsupported; "
+            "approved line is 1.56.x"
+        )
+    return match.group(1)
+
+
+def go_test_cases(output):
+    """Count named Go test passes from `go test -json`; failures/skips are not proof."""
+    if not isinstance(output, str):
+        raise RepairError("Required Go test run returned no structured output")
+    passed = 0
+    for line in output.splitlines()[-100000:]:
+        try:
+            item = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(item, dict):
+            continue
+        action, name = item.get("Action"), item.get("Test")
+        if action in {"fail", "skip"} and isinstance(name, str) and name:
+            raise RepairError("Required Go check failed, skipped or was canceled")
+        if action == "pass" and isinstance(name, str) and name:
+            passed += 1
+    if passed == 0:
+        raise RepairError("Required Go check executed zero named test cases")
+    return passed
+
+
+def _playwright_files(value, found, depth=0):
+    if depth > 32:
+        raise RepairError("Required Playwright report exceeded its suite nesting bound")
+    if isinstance(value, dict):
+        name = value.get("file")
+        if isinstance(name, str) and name:
+            found.add(name)
+        for key in ("suites", "specs"):
+            if key in value:
+                _playwright_files(value[key], found, depth + 1)
+    elif isinstance(value, list):
+        for item in value[:10000]:
+            _playwright_files(item, found, depth + 1)
+
+
+def require_playwright_pass(summary, *, root, expected_path, minimum_cases):
+    if not isinstance(summary, dict) or not isinstance(summary.get("stats"), dict):
+        raise RepairError("Required Playwright check returned invalid structured evidence")
+    stats = summary["stats"]
+    expected = stats.get("expected")
+    if (
+        type(expected) is not int
+        or expected < minimum_cases
+        or stats.get("unexpected", 0)
+        or stats.get("skipped", 0)
+        or stats.get("flaky", 0)
+    ):
+        raise RepairError(
+            "Required Playwright check failed, skipped, flaked or executed too few cases"
+        )
+    found = set()
+    _playwright_files(summary.get("suites", []), found)
+    if not any(
+        (Path(root) / name).resolve() == Path(expected_path).resolve()
+        for name in found
+        if isinstance(name, str)
+    ):
+        raise RepairError("Required Playwright result belongs to a different test file")
+    return expected
+
+
+
 class RepairChecks:
     """Run explicitly authorized checks after the agent stops, then bind their evidence."""
 
@@ -819,7 +944,7 @@ class RepairChecks:
         if execution_runtime is not None:
             env.update(execution_runtime.check_environment(heap_mb=check_heap))
 
-        def run_command(argv, record, *, capture=False, extra_env=None):
+        def run_command(argv, record, *, capture=False, extra_env=None, cwd=None):
             nonlocal command_count
             if stop.is_set():
                 raise RepairError("Worker verification canceled before its required check")
@@ -843,7 +968,7 @@ class RepairChecks:
             try:
                 result = self.supervisor.run(
                     argv,
-                    cwd=workspace,
+                    cwd=cwd or workspace,
                     env=command_env,
                     marker=marker,
                     stop=signal,
@@ -1017,7 +1142,8 @@ class RepairChecks:
                     )
                     continue
                 path = (workspace / check.path).resolve()
-                if not path.is_relative_to(workspace.resolve()) or not path.is_file():
+                present = path.is_dir() if check.kind in GO_KINDS else path.is_file()
+                if not path.is_relative_to(workspace.resolve()) or not present:
                     raise RepairError(
                         "Required test file is missing or outside the authorized clone"
                     )
@@ -1029,6 +1155,8 @@ class RepairChecks:
                     if check.kind == "browser"
                     else out / f"e2e-{index}" / "playwright.json"
                     if check.kind == "e2e"
+                    else out / f"{check.kind}-{index}.json"
+                    if check.kind in GO_KINDS | {"jest", "playwright"}
                     else report
                 )
                 registered_sources.append(("check_result", result_path, len(records) - 1))
@@ -1099,6 +1227,175 @@ class RepairChecks:
                     count = require_browser_pass(
                         json.loads(content),
                         root=(workspace / "apps/web/e2e").resolve(),
+                        expected_path=path,
+                        minimum_cases=check.minimum_cases,
+                    )
+                    record.update({"passed": True, "executed_cases": count})
+                    continue
+                if check.kind in GO_KINDS:
+                    base_command = (
+                        execution_runtime.toolchain_command(check)
+                        if execution_runtime is not None
+                        else ["go"]
+                    )
+                    version_command = (*base_command, "version")
+                    if version_command not in runner_versions:
+                        probe = run_command(list(version_command), record, capture=True)
+                        if probe.returncode:
+                            raise RepairError("Required Go runner is unavailable")
+                        runner_versions[version_command] = require_go_version(
+                            getattr(probe, "output", "")
+                        )
+                    record["runner_version"] = runner_versions[version_command]
+                    selected = ["./..."]
+                    check_cwd = workspace / check.path if check.path != "." else workspace
+                    if check.kind == "go-test":
+                        probe = run_command(
+                            [*base_command, "test", "-json", *selected],
+                            record,
+                            capture=True,
+                            cwd=check_cwd,
+                        )
+                        output = getattr(probe, "output", "")
+                        result_path.touch(mode=0o600)
+                        result_path.write_text(redact(str(output), secrets))
+                        if probe.returncode:
+                            raise RepairError(
+                                "Required Go test check failed; diagnostics retained"
+                            )
+                        count = go_test_cases(output)
+                        if count < check.minimum_cases:
+                            raise RepairError(
+                                "Required Go test check executed too few named cases"
+                            )
+                        record.update({"passed": True, "executed_cases": count})
+                    else:
+                        command = "vet" if check.kind == "go-vet" else "build"
+                        build_argv = [*base_command, command]
+                        if command == "build":
+                            build_dir = out / f"go-build-{index}"
+                            build_dir.mkdir(mode=0o700, exist_ok=True)
+                            build_argv.extend(["-o", str(build_dir) + "/"])
+                        probe = run_command(
+                            [*build_argv, *selected],
+                            record,
+                            capture=command == "build",
+                            cwd=check_cwd,
+                        )
+                        code = probe.returncode if command == "build" else probe
+                        if (
+                            code
+                            and command == "build"
+                            and "no main packages to build" in getattr(probe, "output", "")
+                        ):
+                            # A library-only module cannot use -o; building without it
+                            # writes no executable when no main package exists.
+                            code = run_command(
+                                [*base_command, command, *selected],
+                                record,
+                                cwd=check_cwd,
+                            )
+                        result_path.touch(mode=0o600)
+                        result_path.write_text(f'{{"go": "{command}", "exit": {code}}}\n')
+                        if code:
+                            raise RepairError(
+                                f"Required Go {command} check failed; diagnostics retained"
+                            )
+                        record.update({"passed": True, "executed_cases": 1})
+                    continue
+                node_cwd, cli_path = workspace, "./" + check.path
+                if execution_runtime is not None and check.kind in {"jest", "playwright"}:
+                    directory = execution_runtime.toolchain_directory("node")
+                    if directory:
+                        node_cwd = workspace / directory
+                        try:
+                            cli_path = (
+                                "./"
+                                + PurePosixPath(check.path).relative_to(directory).as_posix()
+                            )
+                        except ValueError:
+                            raise RepairError(
+                                "Required Node check is outside the prepared project directory"
+                            ) from None
+                if check.kind == "jest":
+                    base_command = (
+                        execution_runtime.toolchain_command(check)
+                        if execution_runtime is not None
+                        else ["npm", "exec", "--no", "--", "jest"]
+                    )
+                    version_command = (*base_command, "--version")
+                    if version_command not in runner_versions:
+                        probe = run_command(list(version_command), record, capture=True)
+                        if probe.returncode:
+                            raise RepairError("Required Jest runner is unavailable")
+                        runner_versions[version_command] = require_jest_version(
+                            getattr(probe, "output", "")
+                        )
+                    record["runner_version"] = runner_versions[version_command]
+                    code = run_command(
+                        [
+                            *base_command,
+                            "--ci",
+                            "--runTestsByPath",
+                            cli_path,
+                            "--json",
+                            "--outputFile",
+                            str(result_path),
+                        ],
+                        record,
+                        cwd=node_cwd,
+                    )
+                    if (
+                        code
+                        or not result_path.is_file()
+                        or result_path.stat().st_size > 4 * 1024 * 1024
+                    ):
+                        raise RepairError("Required Jest check has no bounded structured result")
+                    content = redact(result_path.read_text(), secrets)
+                    result_path.write_text(content)
+                    data = json.loads(content)
+                    count = require_pass(
+                        data, expected_path=path, minimum_cases=check.minimum_cases
+                    )
+                    record.update({"passed": True, "executed_cases": count})
+                    continue
+                if check.kind == "playwright":
+                    base_command = (
+                        execution_runtime.toolchain_command(check)
+                        if execution_runtime is not None
+                        else ["npx", "playwright"]
+                    )
+                    version_command = (*base_command, "--version")
+                    if version_command not in runner_versions:
+                        probe = run_command(list(version_command), record, capture=True)
+                        if probe.returncode:
+                            raise RepairError("Required Playwright runner is unavailable")
+                        runner_versions[version_command] = require_playwright_version(
+                            getattr(probe, "output", "")
+                        )
+                    record["runner_version"] = runner_versions[version_command]
+                    probe = run_command(
+                        [
+                            *base_command,
+                            "test",
+                            cli_path,
+                            "--workers=1",
+                            "--reporter=json",
+                        ],
+                        record,
+                        capture=True,
+                        cwd=node_cwd,
+                    )
+                    output = getattr(probe, "output", "")
+                    result_path.touch(mode=0o600)
+                    result_path.write_text(redact(str(output), secrets))
+                    if probe.returncode:
+                        raise RepairError(
+                            "Required Playwright check failed; diagnostics retained"
+                        )
+                    count = require_playwright_pass(
+                        json.loads(result_path.read_text()),
+                        root=node_cwd,
                         expected_path=path,
                         minimum_cases=check.minimum_cases,
                     )

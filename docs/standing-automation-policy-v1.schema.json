@@ -50,13 +50,13 @@
       "additionalProperties": false,
       "required": ["kind", "path", "minimum_cases", "create"],
       "properties": {
-        "kind": {"enum": ["unit", "web-unit", "pg", "browser", "e2e"]},
+        "kind": {"enum": ["unit", "web-unit", "pg", "browser", "e2e", "go-vet", "go-build", "go-test", "jest", "playwright"]},
         "path": {
           "type": "string",
           "minLength": 1,
           "maxLength": 512,
           "pattern": "^(?![/-])(?!.*(?:^|/)\\.\\.?(?:/|$))[^\\\\*?\\[\\]{}\\u0000-\\u001f\\u007f]+$",
-          "description": "One exact relative owned check file, never a glob, command or URL. Runner-specific extension and meaningful-file checks are semantic requirements."
+          "description": "One exact relative owned check file, or an exact Go package directory, never a glob, command or URL. Runner-specific extension and meaningful-file checks are semantic requirements."
         },
         "minimum_cases": {"type": "integer", "minimum": 1, "maximum": 1000000},
         "create": {"type": "boolean"},
@@ -106,7 +106,12 @@
           "type": "array", "maxItems": 16, "uniqueItems": true,
           "items": {"type": "string", "minLength": 1, "maxLength": 800, "pattern": "\\S"}
         },
-        "delivery": {"enum": ["none", "worker_non_force_mr"]}
+        "delivery": {"enum": ["none", "worker_non_force_mr"]},
+        "failure_jobs": {
+          "type": "array", "minItems": 1, "maxItems": 32, "uniqueItems": true,
+          "items": {"type": "string", "minLength": 1, "maxLength": 255, "pattern": "^[^\\u0000-\\u001f\\u007f]*\\S[^\\u0000-\\u001f\\u007f]*$"},
+          "description": "Optional explicit code-attributable CI job names (including child-pipeline job names) authorized by a failed-MR repair rule."
+        }
       },
       "allOf": [
         {
@@ -117,7 +122,8 @@
               "allowed_changes": {"maxItems": 0},
               "checks": {"maxItems": 0},
               "delivery": {"const": "none"}
-            }
+            },
+            "not": {"required": ["failure_jobs"]}
           },
           "else": {
             "properties": {

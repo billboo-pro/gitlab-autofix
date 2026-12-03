@@ -10,7 +10,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 
-from autofix.models import Event, Job
+from autofix.models import DEFAULT_ISSUE_LABEL, Event, Job
 from autofix.monitoring_types import timestamp
 
 SCHEMA_KEY = "schema:automation:1"
@@ -59,7 +59,21 @@ def configuration_digest(settings):
         "gitlab_url": settings.gitlab_url,
         "owner_id": settings.user_id,
         "projects": [
-            {"id": project.id, "path": project.path, "default_branch": project.default_branch}
+            {
+                "id": project.id,
+                "path": project.path,
+                "default_branch": project.default_branch,
+                **(
+                    {"automation_owner_id": project.automation_owner_id}
+                    if project.automation_owner_id is not None
+                    else {}
+                ),
+                **(
+                    {"issue_label": project.issue_label}
+                    if project.issue_label != DEFAULT_ISSUE_LABEL
+                    else {}
+                ),
+            }
             for project in sorted(settings.projects.values(), key=lambda project: project.id)
         ],
         "dry_run": settings.dry_run,
@@ -105,6 +119,235 @@ class AutomationError(RuntimeError):
     def __init__(self, code, message):
         super().__init__(message)
         self.code = code
+
+
+NON_CODE_CI_JOBS = frozenset(
+    {
+        "ai-review:size-gate",
+        "ai-code-review",
+        "sast_check",
+        "semgrep-sast",
+        "trivy-fs-vuln",
+        "trivy-fs-secrets",
+        "secret_check",
+        "secret_detection",
+        "sonarqube-scan",
+        "build:prod",
+        "build:nonprod",
+    }
+)
+NON_CODE_CI_PREFIXES = ("ai-review:", "probe:", "buildahbuild:", "deploy:", "deploy-")
+DEFERRED_CI_JOBS = frozenset(
+    {"radar-otelcol-rum:build-smoke", "radar:test:integration"}
+)
+DEFERRED_CI_PREFIXES = ("radar-lidar:", "radar-mobile:", "radar-otelcol:")
+BRIDGE_SCRIPT_REASONS = frozenset(
+    {None, "script_failure", "unknown_failure", "downstream_pipeline_failed"}
+)
+
+
+def is_non_code_ci_job(name: str) -> bool:
+    return name in NON_CODE_CI_JOBS or name.startswith(NON_CODE_CI_PREFIXES)
+
+
+def is_deferred_ci_job(name: str) -> bool:
+    return name in DEFERRED_CI_JOBS or name.startswith(DEFERRED_CI_PREFIXES)
+
+
+def _valid_ci_job_name(name) -> bool:
+    return (
+        isinstance(name, str)
+        and 1 <= len(name) <= 255
+        and not any(ord(char) < 32 or ord(char) == 127 for char in name)
+    )
+
+
+def _disjoint_failure_jobs(entries) -> bool:
+    seen: set[str] = set()
+    for entry in entries:
+        jobs = entry.get("failure_jobs") or ()
+        if not jobs or seen & set(jobs):
+            return False
+        seen.update(jobs)
+    return bool(entries)
+
+
+@dataclass(frozen=True)
+class PipelineFailureAttribution:
+    code_jobs: tuple[str, ...]
+    non_code_jobs: tuple[str, ...] = ()
+    infra_jobs: tuple[str, ...] = ()
+    deferred_jobs: tuple[str, ...] = ()
+    child_pipelines: tuple[int, ...] = ()
+
+    @property
+    def repairable(self) -> bool:
+        return bool(
+            self.code_jobs
+            and not self.non_code_jobs
+            and not self.infra_jobs
+            and not self.deferred_jobs
+        )
+
+    def require_code_only(self) -> None:
+        if self.infra_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job failed on infrastructure rather than code ("
+                + ", ".join(self.infra_jobs)
+                + "); outside qualified code repair coverage",
+            )
+        if self.non_code_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job is a non-code gate or scanner ("
+                + ", ".join(self.non_code_jobs)
+                + "); outside qualified code repair coverage",
+            )
+        if self.deferred_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job requires a deferred toolchain capability ("
+                + ", ".join(self.deferred_jobs)
+                + "); outside qualified code repair coverage",
+            )
+        if not self.code_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job is outside qualified code repair coverage",
+            )
+
+
+def _validate_failed_row(row, *, pipeline_id, project_id, expected_sha):
+    if (
+        not isinstance(row, dict)
+        or row.get("status") != "failed"
+        or not _valid_ci_job_name(row.get("name"))
+    ):
+        raise AutomationError("unsupported_pipeline_failure", "Unknown CI failure metadata")
+    pipeline = row.get("pipeline") or {}
+    if (
+        not isinstance(pipeline, dict)
+        or pipeline.get("id") != pipeline_id
+        or (expected_sha and pipeline.get("sha") != expected_sha)
+        or pipeline.get("project_id", project_id) != project_id
+    ):
+        raise AutomationError("unsupported_pipeline_failure", "CI failure revision mismatch")
+
+
+def classify_pipeline_failures(
+    observations, *, project_id: int, pipeline_id: int, expected_sha: str = ""
+) -> PipelineFailureAttribution:
+    """Resolve parent and child CI failures and separate code defects from gates/infra."""
+    if not isinstance(observations, dict):
+        raise AutomationError("unsupported_pipeline_failure", "CI failure coverage is missing")
+    rows, bridges = observations.get("jobs"), observations.get("bridges")
+    if (
+        not isinstance(rows, list)
+        or len(rows) > 100
+        or not isinstance(bridges, list)
+        or len(bridges) > 16
+    ):
+        raise AutomationError(
+            "unsupported_pipeline_failure", "Unsupported or incomplete CI failure metadata"
+        )
+    leaf_rows: list[dict] = []
+    infra: list[str] = []
+    child_ids: list[int] = []
+    for row in rows:
+        _validate_failed_row(
+            row,
+            pipeline_id=pipeline_id,
+            project_id=project_id,
+            expected_sha=expected_sha,
+        )
+        if row.get("allow_failure") is not True:
+            leaf_rows.append(row)
+
+    children = observations.get("children")
+    for bridge in bridges:
+        _validate_failed_row(
+            bridge,
+            pipeline_id=pipeline_id,
+            project_id=project_id,
+            expected_sha=expected_sha,
+        )
+        if bridge.get("allow_failure") is True:
+            continue
+        reason = bridge.get("failure_reason")
+        if reason not in BRIDGE_SCRIPT_REASONS:
+            infra.append(bridge["name"])
+            continue
+        downstream = bridge.get("downstream_pipeline")
+        child_id = downstream.get("id") if isinstance(downstream, dict) else None
+        if (
+            not isinstance(downstream, dict)
+            or type(child_id) is not int
+            or child_id < 1
+            or child_id == pipeline_id
+            or downstream.get("project_id", project_id) != project_id
+            or downstream.get("status") not in (None, "failed")
+            or not isinstance(children, dict)
+            or str(child_id) not in children
+        ):
+            raise AutomationError(
+                "unsupported_pipeline_failure", "Unsupported or incomplete CI failure metadata"
+            )
+        child_sha = downstream.get("sha") or ""
+        if expected_sha and child_sha and child_sha != expected_sha:
+            raise AutomationError(
+                "unsupported_pipeline_failure", "CI failure revision mismatch"
+            )
+        child = children[str(child_id)]
+        if (
+            not isinstance(child, dict)
+            or not isinstance(child.get("jobs"), list)
+            or len(child["jobs"]) > 100
+            or not isinstance(child.get("bridges"), list)
+            or any(
+                not isinstance(nested, dict) or nested.get("allow_failure") is not True
+                for nested in child["bridges"]
+            )
+        ):
+            raise AutomationError(
+                "unsupported_pipeline_failure", "Unsupported or incomplete CI failure metadata"
+            )
+        child_failures = []
+        for child_row in child["jobs"]:
+            _validate_failed_row(
+                child_row,
+                pipeline_id=child_id,
+                project_id=project_id,
+                expected_sha=child_sha or expected_sha,
+            )
+            if child_row.get("allow_failure") is not True:
+                child_failures.append(child_row)
+        if not child_failures:
+            infra.append(bridge["name"])
+            continue
+        child_ids.append(child_id)
+        leaf_rows.extend(child_failures)
+
+    code_jobs: list[str] = []
+    non_code: list[str] = []
+    deferred: list[str] = []
+    for row in leaf_rows:
+        name = row["name"]
+        if row.get("failure_reason") not in (None, "script_failure"):
+            infra.append(name)
+        elif is_non_code_ci_job(name):
+            non_code.append(name)
+        elif is_deferred_ci_job(name):
+            deferred.append(name)
+        else:
+            code_jobs.append(name)
+    return PipelineFailureAttribution(
+        code_jobs=tuple(dict.fromkeys(code_jobs)),
+        non_code_jobs=tuple(dict.fromkeys(non_code)),
+        infra_jobs=tuple(dict.fromkeys(infra)),
+        deferred_jobs=tuple(dict.fromkeys(deferred)),
+        child_pipelines=tuple(dict.fromkeys(child_ids)),
+    )
 
 
 @dataclass(frozen=True)
@@ -192,7 +435,7 @@ class ActivationGrant:
             for entry in self.coverage:
                 if (
                     not isinstance(entry, dict)
-                    or set(entry) != fields
+                    or not fields <= set(entry) <= fields | {"failure_jobs"}
                     or entry["project_id"] not in self.projects
                     or not isinstance(entry["policy_sha256"], str)
                     or not HASH.fullmatch(entry["policy_sha256"])
@@ -539,7 +782,11 @@ class Automation:
                 fnmatchcase(target.target_branch, pattern) for pattern in entry["target_branches"]
             )
         ]
-        return len(matches) == 1
+        return len(matches) == 1 or (
+            target.kind == "pipeline_repair"
+            and len(matches) > 1
+            and _disjoint_failure_jobs(matches)
+        )
 
     def claim_identity(self, connection):
         if self.runtime_id is None or not self.work_enabled(connection):
@@ -555,10 +802,17 @@ class Automation:
             return f"{state['authorization_id']}:{scope.get('pipeline_epoch', 0)}"
         return state["authorization_id"]
 
-    def requires_failed_jobs(self):
+    def requires_failed_jobs(self, project_id: int | None = None):
         with self.store.snapshot() as connection:
-            return self.enabled(connection) and bool(
-                json.loads(self._state(connection)["scope"]).get("failure_jobs")
+            if not self.enabled(connection):
+                return False
+            scope = json.loads(self._state(connection)["scope"])
+            if scope.get("failure_jobs"):
+                return True
+            return any(
+                bool(entry.get("failure_jobs"))
+                for entry in scope.get("coverage", ())
+                if project_id is None or entry.get("project_id") == project_id
             )
 
     def require_failed_jobs(self, job, target, authorization, observations):
@@ -566,47 +820,46 @@ class Automation:
         with self.store.snapshot() as connection:
             self.require_execution(job, target, authorization=authorization, connection=connection)
             scope = json.loads(self._state(connection)["scope"])
-        if not scope.get("failure_jobs"):
-            return
-        mappings = [
-            entry
-            for entry in scope.get("failure_jobs", [])
-            if (entry["project_id"], entry["policy_id"], entry["rule_id"])
-            == (target.project_id, authorization.policy_id, authorization.rule_id)
-        ]
-        if len(mappings) != 1 or not isinstance(observations, dict):
-            raise AutomationError("unsupported_pipeline_failure", "CI failure coverage is missing")
-        rows, bridges = observations.get("jobs"), observations.get("bridges")
-        if (
-            not isinstance(rows, list)
-            or len(rows) > 100
-            or not isinstance(bridges, list)
-            or bridges
-        ):
-            raise AutomationError(
-                "unsupported_pipeline_failure", "Unsupported or incomplete CI failure metadata"
-            )
-        failures = []
-        for row in rows:
-            if not isinstance(row, dict) or row.get("status") != "failed":
-                raise AutomationError("unsupported_pipeline_failure", "Unknown CI failure metadata")
-            pipeline = row.get("pipeline") or {}
-            if (
-                not isinstance(pipeline, dict)
-                or pipeline.get("id") != job.event.pipeline_id
-                or (job.event.sha and pipeline.get("sha") != job.event.sha)
-                or pipeline.get("project_id", target.project_id) != target.project_id
-            ):
+        scope_jobs = None
+        if scope.get("failure_jobs"):
+            mappings = [
+                entry
+                for entry in scope.get("failure_jobs", [])
+                if authorization is not None
+                and (entry["project_id"], entry["policy_id"], entry["rule_id"])
+                == (target.project_id, authorization.policy_id, authorization.rule_id)
+            ]
+            if len(mappings) != 1:
                 raise AutomationError(
-                    "unsupported_pipeline_failure", "CI failure revision mismatch"
+                    "unsupported_pipeline_failure", "CI failure coverage is missing"
                 )
-            if row.get("allow_failure") is not True:
-                failures.append(row.get("name"))
-        if not failures or any(name not in mappings[0]["jobs"] for name in failures):
-            raise AutomationError(
-                "unsupported_pipeline_failure",
-                "Failed CI job is outside qualified code repair coverage",
-            )
+            scope_jobs = mappings[0]["jobs"]
+        rule_jobs = None
+        if authorization is not None:
+            rule_entries = [
+                entry
+                for entry in scope.get("coverage", ())
+                if (entry["project_id"], entry["policy_id"], entry["id"])
+                == (target.project_id, authorization.policy_id, authorization.rule_id)
+            ]
+            if len(rule_entries) == 1 and rule_entries[0].get("failure_jobs"):
+                rule_jobs = rule_entries[0]["failure_jobs"]
+        if scope_jobs is None and rule_jobs is None and observations is None:
+            return None
+        attribution = classify_pipeline_failures(
+            observations,
+            project_id=target.project_id,
+            pipeline_id=job.event.pipeline_id,
+            expected_sha=job.event.sha,
+        )
+        attribution.require_code_only()
+        for allowed in (scope_jobs, rule_jobs):
+            if allowed is not None and any(name not in allowed for name in attribution.code_jobs):
+                raise AutomationError(
+                    "unsupported_pipeline_failure",
+                    "Failed CI job is outside qualified code repair coverage",
+                )
+        return attribution
 
     def record_intent(self, connection, kind, identifier):
         state = self._state(connection)
@@ -683,7 +936,20 @@ class Automation:
                     for pattern in entry["target_branches"]
                 )
             ]
-            if len(allowed) != 1:
+            disjoint = (
+                target.kind == "pipeline_repair"
+                and len(allowed) > 1
+                and _disjoint_failure_jobs(allowed)
+            )
+            if disjoint and authorization is not None:
+                failed = getattr(authorization, "failed_jobs", ())
+                allowed = [
+                    entry
+                    for entry in allowed
+                    if failed and set(failed) <= set(entry.get("failure_jobs") or ())
+                ]
+                disjoint = False
+            if len(allowed) != 1 and not disjoint:
                 raise AutomationError(
                     "policy_not_covered",
                     "Project/rule-specific target authority is missing or ambiguous",

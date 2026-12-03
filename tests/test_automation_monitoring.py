@@ -63,9 +63,10 @@ def test_source_monitoring_contract_and_policy_schema_are_locally_valid():
     validate = runpy.run_path(str(root / "scripts/validate_monitoring_contract.py"))["validate"]
     assert validate()[0] == 23
     backend = (root / "docs/v2-monitoring-openapi.json").read_bytes()
-    frontend_root = Path(
-        os.environ.get("GITLAB_AUTOFIX_FRONTEND", root.parent / "gitlab-autofix-frontend")
-    )
+    default_frontend = root.parent / "gitlab-autofix-frontend-radar"
+    if not (default_frontend / "docs/v2-monitoring-openapi.json").is_file():
+        default_frontend = root.parent / "gitlab-autofix-frontend"
+    frontend_root = Path(os.environ.get("GITLAB_AUTOFIX_FRONTEND", default_frontend))
     frontend = (frontend_root / "docs/v2-monitoring-openapi.json").read_bytes()
     assert backend == frontend
     schema = json.loads((root / "docs/standing-automation-policy-v1.schema.json").read_text())

@@ -552,8 +552,9 @@ class Runner:
             )
             return probe.verify(
                 target,
-                self.settings.user_id,
+                project.automation_owner_id or self.settings.user_id,
                 **({"issue_iid": issue_iid} if target.create_mr else {}),
+                issue_label=project.issue_label,
             )
         finally:
             if probe:

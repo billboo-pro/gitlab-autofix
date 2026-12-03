@@ -60,6 +60,18 @@ def test_assignment_added_after_bot_creates_issue(issue_payload, identity):
     assert decide(issue_payload, identity, 123).transition
 
 
+def test_custom_project_label_is_respected_for_readiness_and_transition(issue_payload, identity):
+    assert not issue_ready(
+        {"state": "opened", "assignee_ids": [7], "labels": ["ready-for-agent"]},
+        identity,
+        "radar-ready",
+    )
+    issue_payload["object_attributes"]["labels"] = ["radar-ready"]
+    issue_payload["changes"] = {"labels": {"previous": ["triage"]}}
+    decision = decide(issue_payload, identity, 7971, "radar-ready")
+    assert decision.ready and decision.transition
+
+
 def test_closed_issue_is_not_ready(identity):
     assert not issue_ready(
         {"state": "closed", "assignee_ids": [7], "labels": ["ready-for-agent"]}, identity
