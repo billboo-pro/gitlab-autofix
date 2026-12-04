@@ -170,6 +170,8 @@ class Settings:
     # Selected model-provider credential, declared only for log/report redaction.
     # The provider itself is supplied through the inherited OpenCode configuration.
     provider_secret: str = field(default="", repr=False)
+    # Gateway API key passed only to the OpenCode subprocess for {env:MODEL_PROVIDER_API_KEY}.
+    provider_api_key: str = field(default="", repr=False)
     user_id: int | None = None
     dry_run: bool = True
     model: str = "litellm/tencent-kimi-k3.1-pro"
@@ -222,6 +224,7 @@ class Settings:
             self.gitlab_token,
             self.webhook_secret,
             self.provider_secret,
+            self.provider_api_key,
             self.test_postgres.password if self.test_postgres else "",
             *extra,
         )
@@ -277,6 +280,7 @@ class Settings:
             gitlab_token=get("GITLAB_TOKEN"),
             webhook_secret=get("WEBHOOK_SECRET"),
             provider_secret=get("MODEL_PROVIDER_SECRET"),
+            provider_api_key=get("MODEL_PROVIDER_API_KEY"),
             user_id=positive_int(user_id, "GITLAB_USER_ID") if user_id else None,
             dry_run=boolean(get("DRY_RUN", "true"), "DRY_RUN"),
             model=get("OPENCODE_MODEL", "litellm/tencent-kimi-k3.1-pro"),

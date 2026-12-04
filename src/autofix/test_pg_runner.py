@@ -86,7 +86,7 @@ def require_pass(summary, *, expected_path=None, minimum_cases=1):
     return total
 
 
-def command(argv, cwd, env, timeout):
+def command(argv, cwd, env, timeout, *, quiet_on_success=False):
     process = subprocess.Popen(
         argv,
         cwd=cwd,
@@ -115,14 +115,15 @@ def command(argv, cwd, env, timeout):
                     del output[: len(output) - 65536]
                     truncated = True
         process.wait(timeout=5)
-        text = output.decode(errors="replace")
-        if truncated:
-            # Discard a clipped line, including possible partial secrets.
-            text = text.partition("\n")[2]
-        for secret in (env["PGPASSWORD"], env["DATABASE_URL"]):
-            text = text.replace(secret, "<REDACTED>")
-        if text:
-            print(text, end="" if text.endswith("\n") else "\n", flush=True)
+        if not quiet_on_success or process.returncode != 0:
+            text = output.decode(errors="replace")
+            if truncated:
+                # Discard a clipped line, including possible partial secrets.
+                text = text.partition("\n")[2]
+            for secret in (env["PGPASSWORD"], env["DATABASE_URL"]):
+                text = text.replace(secret, "<REDACTED>")
+            if text:
+                print(text, end="" if text.endswith("\n") else "\n", flush=True)
         return process.returncode
     finally:
         selector.close()
@@ -179,8 +180,9 @@ def main():
     evidence = Path(tempfile.mkdtemp(prefix="autofix-pg-evidence-", dir=parent))
     records = []
     try:
-        if command(["pnpm", "migrate"], root, env, args.timeout):
+        if command(["pnpm", "migrate"], root, env, args.timeout, quiet_on_success=True):
             raise RuntimeError("Migration failed; required PostgreSQL checks were not run")
+        print("PASS: pnpm migrate", flush=True)
         total = 0
         for index, path in enumerate(paths, 1):
             report = evidence / f"vitest-{index}.json"
@@ -203,6 +205,7 @@ def main():
                 root,
                 env,
                 args.timeout,
+                quiet_on_success=True,
             )
             if not report.is_file() or report.stat().st_size > 4 * 1024 * 1024:
                 raise RuntimeError("Required PostgreSQL check has no bounded structured result")

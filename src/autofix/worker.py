@@ -14,7 +14,7 @@ from autofix.models import Identity, Job
 from autofix.observation import ExecutionObservation
 from autofix.publication import PublicationResult, PublicationVerifier
 from autofix.review_comments import collect_current_review
-from autofix.runner import Runner
+from autofix.runner import Runner, prepare_issue_briefing, prepare_mr_briefing
 from autofix.store import Store
 from autofix.targets import ExecutionTarget, TargetResolver
 from autofix.text import summary_text
@@ -188,6 +188,9 @@ class Worker:
                     secrets=self.settings.secrets,
                 )
                 report["current_review"] = review.evidence
+            prefetched_context = self._prefetch_context(
+                job, project, target, failed_observations=observations
+            )
             completed = self.runs.execute(
                 job,
                 target,
@@ -196,6 +199,7 @@ class Worker:
                 require_profile=True,
                 authorization=authorization,
                 **({"current_review": review} if review is not None else {}),
+                **({"prefetched_context": prefetched_context} if prefetched_context else {}),
             )
             report.update(completed.details)
             summary = completed.output.summary
@@ -253,6 +257,40 @@ class Worker:
             reason = summary_text(str(exc), 1500, self.settings.secrets)
             outcome = "canceled" if self._stopped(job) else "needs_human"
             self._finish(job, outcome, report, reason)
+
+    def _prefetch_context(
+        self, job: Job, project, target: ExecutionTarget, *, failed_observations=None
+    ) -> str:
+        """Best-effort worker pre-fetch of issue/MR context to save initial MCP round-trips."""
+        if self.offline:
+            return ""
+        try:
+            if job.event.kind == "issue_fix":
+                issue = self.api.issue(project.id, job.event.iid)
+                discussions = (
+                    self.api.issue_discussions(project.id, job.event.iid)
+                    if callable(getattr(self.api, "issue_discussions", None))
+                    else []
+                )
+                return prepare_issue_briefing(
+                    issue, discussions, secrets=self.settings.secrets
+                )
+            if target.mr_iid:
+                mr = self.api.mr(project.id, target.mr_iid)
+                failed = failed_observations
+                if (
+                    failed is None
+                    and job.event.pipeline_id
+                    and callable(getattr(self.api, "failed_jobs", None))
+                ):
+                    try:
+                        failed = self.api.failed_jobs(project.id, job.event.pipeline_id)
+                    except Exception:
+                        failed = None
+                return prepare_mr_briefing(mr, failed, secrets=self.settings.secrets)
+        except Exception:
+            log.warning("Could not pre-fetch GitLab context for job %s", job.id)
+        return ""
 
     def _stopped(self, job: Job) -> bool:
         return self.stop.is_set() or self.store.cancel_requested(job.id)

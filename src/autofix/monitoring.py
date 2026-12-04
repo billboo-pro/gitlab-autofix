@@ -4,6 +4,7 @@ import base64
 import hashlib
 import hmac
 import json
+import math
 import re
 import time
 from datetime import datetime
@@ -430,6 +431,7 @@ class MonitoringQueries:
                 }
             )["items"]
             item["job"] = jobs[0] if jobs else None
+            issue_budget = self.issue_budget(project_id, item["issue_iid"])
             held = not self.runtime or not self.runtime.automation.enabled()
             reason = (
                 "Automation is held."
@@ -440,6 +442,10 @@ class MonitoringQueries:
                 if result["stale"]
                 else "Issue is blocked by open prerequisites."
                 if item.get("blocker_status") == "blocked"
+                else "This issue already has active work."
+                if issue_budget["blocking_job_ids"]
+                else "The attempt budget is exhausted."
+                if issue_budget["remaining_attempts"] == 0
                 else None
             )
             if reason is None:
@@ -454,6 +460,7 @@ class MonitoringQueries:
                     f"fix/issue-{item['issue_iid']}",
                     self.settings.projects[project_id].default_branch,
                     "issue_new",
+                    issue_iid=item["issue_iid"],
                 )
                 if not self.runtime.automation.covers_target(event, target):
                     reason = "No qualified manual rule covers this issue."
@@ -529,6 +536,30 @@ class MonitoringQueries:
                 "active_jobs": [self._summary(row) for row in active[:100]],
                 "active_jobs_truncated": len(active) > 100,
                 "recent_jobs": [self._summary(row) for row in recent],
+                "observed_at": timestamp(now=True),
+            }
+
+    def issue_budget(self, project_id, issue_iid):
+        if project_id not in self.settings.projects or not integer_id(issue_iid):
+            raise APIError(
+                404, "project_not_found", "Choose a configured project and positive issue IID."
+            )
+        resource = f"issue:{project_id}:{issue_iid}"
+        with self.store.snapshot() as connection:
+            row = connection.execute(
+                "SELECT count FROM attempts WHERE resource=?", (resource,)
+            ).fetchone()
+            count = row[0] if row else 0
+            blocking = self.store.active_for_resource(connection, resource)
+            return {
+                "project_id": project_id,
+                "issue_iid": issue_iid,
+                "attempts_used": count,
+                "attempt_limit": self.settings.max_mr_attempts,
+                "remaining_attempts": max(0, self.settings.max_mr_attempts - count),
+                "can_reset": not blocking,
+                "blocking_job_ids": blocking[:100],
+                "blocking_jobs_truncated": len(blocking) > 100,
                 "observed_at": timestamp(now=True),
             }
 
@@ -796,6 +827,58 @@ class MonitoringQueries:
             ),
         }
 
+    def _usage(self, report):
+        raw = report.get("usage")
+        if not isinstance(raw, dict):
+            return None
+        int_fields = (
+            "steps_used",
+            "tokens_input",
+            "tokens_output",
+            "tokens_reasoning",
+            "tokens_cache_read",
+            "tokens_cache_write",
+            "peak_step_input_tokens",
+        )
+        counts = {}
+        for field in int_fields:
+            value = raw.get(field)
+            if type(value) is not int or value < 0:
+                if field == "peak_step_input_tokens" and value is None:
+                    counts[field] = 0
+                    continue
+                return None
+            counts[field] = value
+        status = raw.get("cost_status")
+        if status not in {"observed", "missing"}:
+            return None
+        raw_cost = raw.get("estimated_cost_usd")
+        if (
+            status == "observed"
+            and type(raw_cost) in {int, float}
+            and math.isfinite(raw_cost)
+            and raw_cost > 0
+        ):
+            cost = round(float(raw_cost), 6)
+        else:
+            status = "missing"
+            cost = None
+        raw_duration = raw.get("duration_seconds")
+        duration = (
+            round(float(raw_duration), 3)
+            if type(raw_duration) in {int, float}
+            and math.isfinite(raw_duration)
+            and raw_duration >= 0
+            else None
+        )
+        return {
+            **counts,
+            "estimated_cost_usd": cost,
+            "cost_status": status,
+            "model": self._text(raw.get("model"), 256) or None,
+            "duration_seconds": duration,
+        }
+
     def _summary(self, row):
         event = object_json(row["event"])
         report = object_json(row["result"])
@@ -878,6 +961,7 @@ class MonitoringQueries:
             "external_review_pending": bool(
                 status == "published" and report.get("external_review_pending") is True
             ),
+            "usage": self._usage(report),
         }
 
     def job(self, job_id):

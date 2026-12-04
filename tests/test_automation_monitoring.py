@@ -104,3 +104,76 @@ def test_source_monitoring_contract_and_policy_schema_are_locally_valid():
     validator.validate(policy)
     policy["rules"][0]["checks"] = []
     assert list(validator.iter_errors(policy))
+
+
+def test_monitoring_queries_expose_observed_and_missing_usage_with_contract_validation(
+    settings, store
+):
+    from automation_helpers import active_store
+
+    from autofix.models import Event
+    from autofix.monitoring import MonitoringQueries
+
+    with active_store(store) as active:
+        active.enqueue(Event("issue_fix", 123, 10, branch="fix/issue-10"), "usage-observed")
+        job_obs = active.claim()
+        active.finish(
+            job_obs,
+            "published",
+            {
+                "usage": {
+                    "steps_used": 66,
+                    "tokens_input": 12000,
+                    "tokens_output": 18000,
+                    "tokens_reasoning": 5000,
+                    "tokens_cache_read": 4200000,
+                    "tokens_cache_write": 250000,
+                    "peak_step_input_tokens": 203238,
+                    "estimated_cost_usd": 3.1577,
+                    "cost_status": "observed",
+                    "model": "litellm/tencent-kimi-k3.1-pro",
+                    "duration_seconds": 1420.5,
+                }
+            },
+        )
+        active.enqueue(Event("issue_fix", 123, 11, branch="fix/issue-11"), "usage-missing")
+        job_miss = active.claim()
+        active.finish(
+            job_miss,
+            "needs_human",
+            {
+                "requires_human_review": True,
+                "usage": {
+                    "steps_used": 1,
+                    "tokens_input": 100,
+                    "tokens_output": 20,
+                    "tokens_reasoning": 0,
+                    "tokens_cache_read": 0,
+                    "tokens_cache_write": 0,
+                    "peak_step_input_tokens": 100,
+                    "estimated_cost_usd": 0.0,
+                    "cost_status": "observed",
+                    "model": "litellm/unpriced",
+                    "duration_seconds": 4.2,
+                },
+            },
+        )
+        active.enqueue(Event("issue_fix", 123, 12, branch="fix/issue-12"), "usage-legacy")
+        job_legacy = active.claim()
+        active.finish(job_legacy, "dry_run", {"reason": "dry run"})
+
+        queries = MonitoringQueries(settings, active)
+        page = queries.jobs()
+        assert_contract("JobPage", page)
+        by_id = {item["id"]: item for item in page["items"]}
+        assert by_id[job_obs.id]["usage"]["estimated_cost_usd"] == 3.1577
+        assert by_id[job_obs.id]["usage"]["cost_status"] == "observed"
+        assert by_id[job_obs.id]["usage"]["peak_step_input_tokens"] == 203238
+        # $0.00 must be downgraded to missing rather than reported as free.
+        assert by_id[job_miss.id]["usage"]["cost_status"] == "missing"
+        assert by_id[job_miss.id]["usage"]["estimated_cost_usd"] is None
+        assert by_id[job_legacy.id]["usage"] is None
+
+        detail = queries.job(job_obs.id)
+        assert_contract("JobDetail", detail)
+        assert detail["job"]["usage"] == by_id[job_obs.id]["usage"]

@@ -288,6 +288,62 @@ def _validate_manifest(artifacts_dir: Path) -> None:
         raise RuntimeError("Evidence pack exceeds maximum of 16 media files")
 
 
+def _redact_evidence_text(text: str) -> str:
+    return text.replace(ADMIN_PASSWORD, "<REDACTED>").replace(BOOTSTRAP_TOKEN, "<REDACTED>")
+
+
+def _tail_log(log_path: Path, max_lines: int = 80, max_chars: int = 12000) -> str:
+    try:
+        content = log_path.read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return ""
+    lines = content.splitlines()
+    tail = "\n".join(lines[-max_lines:])
+    if len(tail) > max_chars:
+        tail = tail[-max_chars:]
+    return _redact_evidence_text(tail)
+
+
+def _run_quiet(
+    argv: list[str],
+    *,
+    cwd: Path,
+    log_path: Path,
+    label: str,
+    timeout: int,
+    env: dict[str, str] | None = None,
+    check: bool = True,
+    tail_lines: int = 80,
+) -> subprocess.CompletedProcess:
+    """Run a noisy build/compose command, logging output to a file with a concise summary."""
+    log_path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
+    fd = os.open(log_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        result = subprocess.run(
+            argv,
+            cwd=cwd,
+            env=env,
+            stdout=handle,
+            stderr=subprocess.STDOUT,
+            timeout=timeout,
+            check=False,
+        )
+    if result.returncode == 0:
+        print(f"[evidence] {label} ok (log: {log_path.name})", flush=True)
+        return result
+    tail = _tail_log(log_path, max_lines=tail_lines)
+    print(
+        f"[evidence] {label} failed (exit {result.returncode}); last {tail_lines} lines "
+        f"(full log: {log_path}):",
+        flush=True,
+    )
+    if tail:
+        print(tail, flush=True)
+    if check:
+        raise subprocess.CalledProcessError(result.returncode, argv)
+    return result
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Owned Banter Compose Level-5 evidence runner")
     parser.add_argument("--config", type=Path, required=True)
@@ -337,9 +393,11 @@ def main() -> int:
         base_cmd = _compose_cmd(project_name, workspace, override_path)
         compose_started = True
         print(f"[evidence] Booting isolated Compose stack {project_name}...", flush=True)
-        up = subprocess.run(
+        up = _run_quiet(
             [*base_cmd, "up", "-d", "--build", "api"],
             cwd=workspace,
+            log_path=evidence_root / "compose-up.log",
+            label="docker compose up --build",
             timeout=900,
             check=False,
         )
@@ -373,18 +431,20 @@ def main() -> int:
                 "NODE_OPTIONS": "--max-old-space-size=3072",
                 "npm_config_verify_deps_before_run": "false",
             }
-            subprocess.run(
+            _run_quiet(
                 ["pnpm", "exec", "tsc", "--build"],
                 cwd=workspace,
                 env=build_env,
-                check=True,
+                log_path=evidence_root / "host-tsc.log",
+                label="host tsc --build",
                 timeout=600,
             )
-            subprocess.run(
+            _run_quiet(
                 ["pnpm", "--filter", "@banter/web", "exec", "vite", "build"],
                 cwd=workspace,
                 env=build_env,
-                check=True,
+                log_path=evidence_root / "host-vite-build.log",
+                label="host vite build",
                 timeout=600,
             )
             _write_override(
@@ -394,7 +454,13 @@ def main() -> int:
                 mailpit_image=mailpit_image,
                 host_dist_workspace=workspace,
             )
-            subprocess.run([*base_cmd, "up", "-d", "api"], cwd=workspace, timeout=300, check=True)
+            _run_quiet(
+                [*base_cmd, "up", "-d", "api"],
+                cwd=workspace,
+                log_path=evidence_root / "compose-up-fallback.log",
+                label="docker compose up (cached image)",
+                timeout=300,
+            )
 
         _wait_api_healthy(api_port)
         pg_port = _host_port(base_cmd, workspace, "postgres", 5432)
@@ -414,7 +480,7 @@ def main() -> int:
                     else f"seed:{args.seed}",
                 ]
             )
-            subprocess.run(
+            _run_quiet(
                 seed_cmd,
                 cwd=workspace,
                 env={
@@ -424,7 +490,8 @@ def main() -> int:
                     "SEED_S2_USER_PASSWORD": ADMIN_PASSWORD,
                     "npm_config_verify_deps_before_run": "false",
                 },
-                check=True,
+                log_path=evidence_root / "seed.log",
+                label=f"seed ({args.seed})",
                 timeout=300,
             )
         elif not args.no_bootstrap:
@@ -438,6 +505,11 @@ def main() -> int:
             "AUTOFIX_EVIDENCE_ADMIN_EMAIL": ADMIN_EMAIL,
             "AUTOFIX_EVIDENCE_ADMIN_PASSWORD": ADMIN_PASSWORD,
             "AUTOFIX_EVIDENCE_DIR": str(artifacts_dir),
+            **(
+                {"AUTOFIX_EVIDENCE_HELPERS": str(cfg["js_helper_path"])}
+                if cfg.get("js_helper_path")
+                else {}
+            ),
             "PLAYWRIGHT_LOCAL_WORKERS": "1",
             "PLAYWRIGHT_SKIP_BROWSER_GC": "1",
             "npm_config_verify_deps_before_run": "false",
@@ -461,6 +533,7 @@ def main() -> int:
                     "local",
                 ],
                 cwd=workspace,
+                capture_output=True,
                 timeout=300,
                 check=False,
             )

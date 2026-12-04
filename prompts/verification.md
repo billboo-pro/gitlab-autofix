@@ -50,6 +50,9 @@ Bounded execution:
   owned test resources, leave the operator's server alone, and disclose teardown failures.
 - Honor the dependency lockfile. No subagents, background workers, nested OpenCode runs,
   extra pipelines, or waiting for future CI events.
+- Batch independent read-only searches (`read`, `grep`, `glob`) in parallel and prefer concise
+  test reporters (`--reporter=dot` for passing Vitest runs; full output only when diagnosing a
+  failure) while preserving full red-before-green regression proof and all required checks.
 
 In the final result, summarize the actual checks, executed/skipped scope, remaining review
 or acceptance gaps, and why a repeated finding is fixed rather than merely renamed or bounded.

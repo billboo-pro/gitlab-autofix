@@ -395,6 +395,24 @@
         "description": "Acknowledged means a recorded seen mark, not blocker resolution, CI review, approval or proof someone never read an older report.",
         "properties": {"requires_human_review": {"type": ["boolean", "null"]}, "acknowledged": {"type": "boolean"}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
       },
+      "UsageSummary": {
+        "type": "object", "additionalProperties": false,
+        "required": ["steps_used", "tokens_input", "tokens_output", "tokens_reasoning", "tokens_cache_read", "tokens_cache_write", "peak_step_input_tokens", "estimated_cost_usd", "cost_status", "model", "duration_seconds"],
+        "description": "Observed OpenCode token and spend telemetry aggregated from step_finish events. Absent pricing or missing step usage reports cost_status='missing' with estimated_cost_usd=null rather than $0.00.",
+        "properties": {
+          "steps_used": {"type": "integer", "minimum": 0},
+          "tokens_input": {"type": "integer", "minimum": 0},
+          "tokens_output": {"type": "integer", "minimum": 0},
+          "tokens_reasoning": {"type": "integer", "minimum": 0},
+          "tokens_cache_read": {"type": "integer", "minimum": 0},
+          "tokens_cache_write": {"type": "integer", "minimum": 0},
+          "peak_step_input_tokens": {"type": "integer", "minimum": 0},
+          "estimated_cost_usd": {"type": ["number", "null"], "minimum": 0},
+          "cost_status": {"type": "string", "enum": ["observed", "missing"]},
+          "model": {"type": ["string", "null"], "maxLength": 256},
+          "duration_seconds": {"type": ["number", "null"], "minimum": 0}
+        }
+      },
       "JobSummary": {
         "type": "object", "additionalProperties": false,
         "required": ["id", "project_id", "resource", "trigger", "lifecycle", "outcome", "execution_mode", "created_at", "started_at", "finished_at", "context", "progress", "attention", "cancel_requested", "can_cancel"],
@@ -406,7 +424,8 @@
           "created_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "started_at": {"$ref": "#/components/schemas/NullableTimestamp", "description": "Worker claim/preparation start, not necessarily agent-process launch"}, "finished_at": {"$ref": "#/components/schemas/NullableTimestamp"},
           "context": {"anyOf": [{"$ref": "#/components/schemas/ObservedContext"}, {"type": "null"}]}, "progress": {"$ref": "#/components/schemas/Progress"}, "attention": {"$ref": "#/components/schemas/Attention"},
           "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"},
-          "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation and external re-review is still required."}
+          "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation and external re-review is still required."},
+          "usage": {"anyOf": [{"$ref": "#/components/schemas/UsageSummary"}, {"type": "null"}], "description": "Observed OpenCode token and spend telemetry when an agent run executed; null for legacy, queued, dry-run or pre-agent jobs."}
         }
       },
       "JobPage": {

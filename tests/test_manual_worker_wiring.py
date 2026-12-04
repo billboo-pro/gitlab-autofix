@@ -62,7 +62,7 @@ def test_manual_ready_issue_publishes_one_new_unambiguous_mr(settings, store, tm
         assert len(fixture.api.created) == 1
         commit = report["publication"]["commit"]
         assert fixture.api.branch(123, "fix/issue-10")["commit"]["id"] == commit
-        assert store.status()["attempts"] == {}
+        assert store.status()["attempts"] == {"issue:123:10": 1}
 
 
 def test_manual_ready_issue_reuses_one_owned_existing_mr_without_duplicating(settings, store, tmp_path):

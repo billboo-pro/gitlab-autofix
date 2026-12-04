@@ -185,6 +185,7 @@ class AgentRuns:
         require_profile: bool = False,
         current_review: ReviewBriefing | None = None,
         authorization=None,
+        prefetched_context: str = "",
     ) -> CompletedRun:
         marker = f"autofix-{uuid.uuid4().hex}"
         resources = _Resources(marker, self.supervisor)
@@ -317,16 +318,24 @@ class AgentRuns:
                 capability += evidence_lease.prepare(workspace)
             if signal.is_set():
                 raise RunStopped("Canceled during test capability preparation")
-            if target.repair_resource:
+            budget_resource = target.budget_resource(
+                job.event.iid if job.event.kind == "issue_fix" else None
+            )
+            if budget_resource:
                 self.store.automation.require_execution(job, target)
-                details["previous_repairs"] = self.store.history(target.repair_resource, job.id)
+                details["previous_repairs"] = self.store.history(budget_resource, job.id)
                 attempt = self.store.reserve_attempt(
-                    target.repair_resource, self.settings.max_mr_attempts, job=job
+                    budget_resource, self.settings.max_mr_attempts, job=job
                 )
                 if attempt is None:
-                    raise RunRejected("MR repair attempt budget exhausted")
+                    label = "Issue" if budget_resource.startswith("issue:") else "MR"
+                    raise RunRejected(f"{label} repair attempt budget exhausted")
                 details.update(
-                    {"repair_attempt": attempt, "repair_limit": self.settings.max_mr_attempts}
+                    {
+                        "repair_attempt": attempt,
+                        "repair_limit": self.settings.max_mr_attempts,
+                        "budget_resource": budget_resource,
+                    }
                 )
             prompt = self.runner.prompt_for(
                 job,
@@ -336,6 +345,7 @@ class AgentRuns:
                 previous_repairs=details.get("previous_repairs", []),
                 **({"current_review": current_review} if current_review is not None else {}),
                 **({"execution_runtime": execution_runtime} if execution_runtime else {}),
+                **({"prefetched_context": prefetched_context} if prefetched_context else {}),
                 **(
                     {"managed_publication": True, "repair_context": profile.briefing}
                     if profile
@@ -356,6 +366,7 @@ class AgentRuns:
                 on_start=resources.attach,
                 on_exit=resources.stop_processes if profile else resources.close,
                 observation=self.observation,
+                target_kind=target.kind,
                 **({"test_capability": lease} if lease else {}),
                 **({"managed_publication": True} if profile else {}),
                 **({"execution_runtime": execution_runtime} if execution_runtime else {}),
@@ -374,6 +385,7 @@ class AgentRuns:
                     },
                     "log_path": str(output.log_path),
                     "peak_memory_mb": output.peak_mb,
+                    **({"usage": output.usage} if output.usage is not None else {}),
                 }
             )
             if profile and output.summary.outcome == "published":
@@ -395,6 +407,8 @@ class AgentRuns:
                         raise RunRejected(f"Invalid Compose evidence pack: {exc}") from exc
                     if evidence_lease.helper_path:
                         evidence_lease.helper_path.unlink(missing_ok=True)
+                    if evidence_lease.js_helper_path:
+                        evidence_lease.js_helper_path.unlink(missing_ok=True)
                     if evidence_pack is not None:
                         manifest_bytes = (
                             evidence_lease.artifacts_dir / "manifest.json"

@@ -68,7 +68,7 @@ def test_cancellation_after_preparation_keeps_candidate_claim_and_charged_budget
         assert not fixture.api.created
         if kind == "issue_new":
             assert not fixture.api.branch_exists(123, "fix/issue-10")
-            assert store.status()["attempts"] == {}
+            assert store.status()["attempts"] == {"issue:123:10": 1}
         else:
             assert fixture.api.branch(123, "fix/example")["commit"]["id"] == fixture.api.initial
             assert store.status()["attempts"] == {"mr:123:45": 1}
@@ -430,7 +430,7 @@ def test_issue_redelivery_never_creates_another_job_branch_or_mr(
         assert store.report(job.id) == report
         assert len(store.status()["jobs"]) == 1
         assert len(fixture.api.created) == (1 if kind == "issue_new" else 0)
-        assert store.status()["attempts"] == ({} if kind == "issue_new" else {"mr:123:45": 1})
+        assert store.status()["attempts"] == ({"issue:123:10": 1} if kind == "issue_new" else {"mr:123:45": 1})
 
 
 def test_resolved_shared_branch_waits_without_charging_or_changing_request_ownership(

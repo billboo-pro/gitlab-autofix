@@ -23,6 +23,7 @@ class ExecutionTarget:
     pipeline_current: bool | None = None
     base_branch_sha: str = ""
     source_branch_exists: bool | None = None
+    issue_iid: int | None = None
 
     @property
     def report_only(self) -> bool:
@@ -36,6 +37,15 @@ class ExecutionTarget:
     def repair_resource(self) -> str | None:
         if self.mr_iid and not self.report_only:
             return f"mr:{self.project_id}:{self.mr_iid}"
+        if self.kind == "issue_new" and self.issue_iid:
+            return f"issue:{self.project_id}:{self.issue_iid}"
+        return None
+
+    def budget_resource(self, issue_iid: int | None = None) -> str | None:
+        if self.repair_resource:
+            return self.repair_resource
+        if self.kind == "issue_new" and issue_iid:
+            return f"issue:{self.project_id}:{issue_iid}"
         return None
 
     @property
@@ -175,5 +185,6 @@ class TargetResolver:
                 "issue_new",
                 base_branch_sha=base,
                 source_branch_exists=False,
+                issue_iid=event.iid,
             )
         )

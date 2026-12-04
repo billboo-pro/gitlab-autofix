@@ -189,7 +189,7 @@ def test_competing_issue_mr_after_push_preserves_partial_delivery_for_reconcilia
         assert not fixture.api.created
         assert store.automation.enabled() is False
         assert store.automation.snapshot()["reconciliation_required"] is True
-        assert store.status()["attempts"] == ({} if kind == "issue_new" else {"mr:123:45": 1})
+        assert store.status()["attempts"] == ({"issue:123:10": 1} if kind == "issue_new" else {"mr:123:45": 1})
 
 
 def test_owner_identity_changed_after_checks_cannot_publish_under_old_authority(
@@ -245,7 +245,7 @@ def test_new_branch_appearing_after_absence_read_cannot_be_reused_by_push(
         assert report["publication"]["push"]["verified"] is False
         assert fixture.api.branch(123, "fix/issue-10")["commit"]["id"] == fixture.api.initial
         assert not fixture.api.created
-        assert store.status()["attempts"] == {}
+        assert store.status()["attempts"] == {"issue:123:10": 1}
         assert store.automation.snapshot()["reconciliation_required"] is True
 
 
@@ -390,7 +390,7 @@ def test_unknown_mr_creation_preserves_branch_and_never_retries_the_write(
         )
         assert fixture.api.create_attempts == 1
         assert len(fixture.api.created) == int(accepted)
-        assert store.status()["attempts"] == {}
+        assert store.status()["attempts"] == {"issue:123:10": 1}
         assert store.automation.enabled() is False
         assert store.automation.snapshot()["reconciliation_required"] is True
         fixture.worker.process(job, 1)
@@ -564,7 +564,7 @@ def test_lost_push_response_preserves_real_delivery_and_blocks_retry(
         )
         assert transport.push_attempts == 1
         assert not fixture.api.created
-        assert store.status()["attempts"] == ({} if kind == "issue_new" else {"mr:123:45": 1})
+        assert store.status()["attempts"] == ({"issue:123:10": 1} if kind == "issue_new" else {"mr:123:45": 1})
         assert store.automation.enabled() is False
         assert store.automation.snapshot()["reconciliation_required"] is True
         fixture.worker.process(job, 1)

@@ -336,3 +336,167 @@ def test_existing_mr_mcp_refuses_foreign_closed_or_advanced_authority(change):
     target = ExecutionTarget(123, "fix/example", "main", "pipeline_repair", "a" * 40, 45)
     with pytest.raises(MCPError, match="MR authority"):
         probe.verify(target, 7)
+
+
+def test_repo_opencode_config_bounds_steps_and_assigns_flash_compaction(settings):
+    data = json.loads((settings.root / "config/opencode.json").read_text())
+    assert data["agents"]["build"]["steps"] == 135
+    assert data["agents"]["compaction"]["model"] == "litellm/tencent-minimax-m3.1-flash"
+    assert data["compaction"]["auto"] is True
+
+    # Even if a custom config omits agents.build.steps, Runner._config supplies a 135-step bound.
+    minimal = json.loads((settings.root / "config/opencode.json").read_text())
+    minimal.pop("agents", None)
+    custom = settings.state_dir / "minimal-opencode.json"
+    custom.write_text(json.dumps(minimal))
+    rendered = Runner(replace(settings, opencode_config=custom))._config(
+        "autofix-step-bound", settings.projects[123], managed_publication=True
+    )
+    try:
+        loaded = json.loads(rendered.read_text())
+        assert loaded["agents"]["build"]["steps"] == 135
+    finally:
+        rendered.unlink(missing_ok=True)
+
+
+def test_configuration_digest_tracks_steps_and_compaction_without_hashing_api_keys(
+    settings, tmp_path
+):
+    from autofix.automation import configuration_digest
+
+    base_config = json.loads((settings.root / "config/opencode.json").read_text())
+    base_config["providers"] = {
+        "litellm": {"settings": {"apiKey": "secret-alpha"}}
+    }
+    p1 = tmp_path / "c1.json"
+    p1.write_text(json.dumps(base_config))
+    d1 = configuration_digest(replace(settings, opencode_config=p1))
+
+    # Changing a provider secret must NOT alter configuration_digest.
+    secret_changed = deepcopy(base_config)
+    secret_changed["providers"]["litellm"]["settings"]["apiKey"] = "secret-beta"
+    p2 = tmp_path / "c2.json"
+    p2.write_text(json.dumps(secret_changed))
+    assert configuration_digest(replace(settings, opencode_config=p2)) == d1
+
+    # Changing build steps or compaction model MUST alter configuration_digest.
+    steps_changed = deepcopy(base_config)
+    steps_changed["agents"]["build"]["steps"] = 100
+    p3 = tmp_path / "c3.json"
+    p3.write_text(json.dumps(steps_changed))
+    assert configuration_digest(replace(settings, opencode_config=p3)) != d1
+
+    compaction_changed = deepcopy(base_config)
+    compaction_changed["agents"]["compaction"]["model"] = "litellm/other-flash"
+    p4 = tmp_path / "c4.json"
+    p4.write_text(json.dumps(compaction_changed))
+    assert configuration_digest(replace(settings, opencode_config=p4)) != d1
+
+
+def test_provider_api_key_is_passed_only_to_opencode_and_redacted(settings, monkeypatch):
+    from autofix.workspaces import safe_environment
+
+    secret = "sk-fixture-gateway-key-1234567890"
+    monkeypatch.setenv("MODEL_PROVIDER_API_KEY", secret)
+    assert "MODEL_PROVIDER_API_KEY" not in safe_environment()
+
+    cfg = replace(settings, provider_api_key=secret)
+    assert secret in cfg.secrets
+    job = Job(1, "fixture", Event("mr_fix", 123, 45, 900))
+    seen = {}
+
+    class Authority:
+        def require_execution(self, _job):
+            pass
+
+        def effect(self, _job, _kind):
+            return nullcontext()
+
+    class Capture:
+        def run(self, _command, **kwargs):
+            seen["env"] = dict(kwargs["env"])
+            seen["secrets"] = kwargs["secrets"]
+            return ProcessResult(0, '<autofix_result>{"outcome":"prepared"}</autofix_result>', 0)
+
+    Runner(cfg, automation=Authority()).run(
+        job,
+        cfg.projects[123],
+        cfg.workspace_dir,
+        "prompt",
+        "autofix-key-test",
+        threading.Event(),
+        managed_publication=True,
+        supervisor=Capture(),
+    )
+    assert seen["env"]["MODEL_PROVIDER_API_KEY"] == secret
+    assert secret in seen["secrets"]
+
+
+def test_mcp_toolsets_are_narrowed_per_job_while_preflight_keeps_core_authority_reads(
+    settings, monkeypatch
+):
+    preflight_seen = {}
+
+    class ProbeCapture:
+        def __init__(self, server, *_args):
+            preflight_seen["env"] = dict(server["environment"])
+
+        def verify(self, _target, _owner, **_kwargs):
+            return {"verified": True}
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr("autofix.runner.GitLabMCPProbe", ProbeCapture)
+    target_new = ExecutionTarget(
+        123, "fix/issue-10", "main", "issue_new", base_branch_sha="a" * 40, source_branch_exists=False
+    )
+    Runner(settings).preflight(
+        settings.projects[123], target_new, settings.workspace_dir, "autofix-" + "d" * 32, object(), issue_iid=10
+    )
+    # Preflight needs whoami + get_issue + get_branch + get_merge_request from core.
+    assert preflight_seen["env"]["GITLAB_TOOLSETS"] == "core"
+
+    class Authority:
+        def require_execution(self, _job):
+            pass
+
+        def effect(self, _job, _kind):
+            return nullcontext()
+
+    def run_and_capture(event, target_kind):
+        seen_cfg = {}
+
+        class Capture:
+            def run(self, _command, **kwargs):
+                seen_cfg["data"] = json.loads(
+                    (settings.state_dir / "runtime" / "autofix-ts-test.json").read_text()
+                )
+                return ProcessResult(0, '<autofix_result>{"outcome":"prepared"}</autofix_result>', 0)
+
+        Runner(settings, automation=Authority()).run(
+            Job(1, "fixture", event),
+            settings.projects[123],
+            settings.workspace_dir,
+            "prompt",
+            "autofix-ts-test",
+            threading.Event(),
+            managed_publication=True,
+            supervisor=Capture(),
+            target_kind=target_kind,
+        )
+        return seen_cfg["data"]["mcp"]["servers"]["gitlab"]["environment"]
+
+    issue_new_env = run_and_capture(Event("issue_fix", 123, 10, branch="fix/issue-10"), "issue_new")
+    assert issue_new_env["GITLAB_TOOLSETS"] == "issues"
+    assert "GITLAB_TOOLS" not in issue_new_env
+
+    issue_existing_env = run_and_capture(
+        Event("issue_fix", 123, 10, branch="fix/issue-10"), "issue_existing"
+    )
+    assert issue_existing_env["GITLAB_TOOLSETS"] == "issues"
+    assert "get_merge_request" in issue_existing_env["GITLAB_TOOLS"]
+
+    mr_env = run_and_capture(Event("mr_fix", 123, 45, 900, branch="fix/example"), "pipeline_repair")
+    assert mr_env["GITLAB_TOOLSETS"] == "merge_requests,pipelines"
+    assert "get_issue" in mr_env["GITLAB_TOOLS"]

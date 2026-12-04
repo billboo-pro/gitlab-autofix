@@ -142,10 +142,18 @@ class OperatorControls:
             "hold": {"runtime_id"},
             "pipeline_switch": {"runtime_id", "enabled", "epoch"},
         }
+        allowed_keys = (
+            [{"project_id", "mr_iid"}, {"project_id", "issue_iid"}]
+            if kind == "reset_budget"
+            else ([expected[kind]] if kind in expected else [])
+        )
+        matched_keys = next(
+            (keys for keys in allowed_keys if isinstance(data, dict) and set(data) == keys),
+            None,
+        )
         if (
             kind not in expected
-            or not isinstance(data, dict)
-            or set(data) != expected[kind]
+            or matched_keys is None
             or (
                 kind == "start"
                 and (
@@ -155,7 +163,7 @@ class OperatorControls:
             )
             or any(
                 type(data.get(name)) is not int or not 1 <= data[name] < 2**63
-                for name in expected.get(kind, set())
+                for name in matched_keys
                 - {"resource_type", "runtime_id", "enabled", "epoch"}
             )
         ):
@@ -194,11 +202,18 @@ class OperatorControls:
         if kind == "start":
             resource = dict(data)
         elif kind == "reset_budget":
-            resource = {
-                "project_id": data["project_id"],
-                "resource_type": "merge_request",
-                "resource_iid": data["mr_iid"],
-            }
+            if "issue_iid" in data:
+                resource = {
+                    "project_id": data["project_id"],
+                    "resource_type": "issue",
+                    "resource_iid": data["issue_iid"],
+                }
+            else:
+                resource = {
+                    "project_id": data["project_id"],
+                    "resource_type": "merge_request",
+                    "resource_iid": data["mr_iid"],
+                }
         elif kind not in {"hold", "pipeline_switch"}:
             job = connection.execute(
                 "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
@@ -1005,7 +1020,13 @@ class OperatorControls:
                         202,
                     )
             elif kind == "reset_budget":
-                resource = f"mr:{data['project_id']}:{data['mr_iid']}"
+                is_issue = "issue_iid" in data
+                resource = (
+                    f"issue:{data['project_id']}:{data['issue_iid']}"
+                    if is_issue
+                    else f"mr:{data['project_id']}:{data['mr_iid']}"
+                )
+                label = "Issue" if is_issue else "MR"
                 busy = self.store.active_for_resource(connection, resource)
                 if busy:
                     payload = self._reject(
@@ -1015,7 +1036,7 @@ class OperatorControls:
                         APIError(
                             409,
                             "target_busy",
-                            "Known MR work is queued or running; the budget was not reset.",
+                            f"Known {label} work is queued or running; the budget was not reset.",
                             related_job_ids=busy,
                         ),
                     )
@@ -1027,7 +1048,7 @@ class OperatorControls:
                     connection.execute("DELETE FROM attempts WHERE resource=?", (resource,))
                     result = action_result(
                         "budget_reset" if before else "already_zero",
-                        "MR budget reset; no job was launched.",
+                        f"{label} budget reset; no job was launched.",
                         attempts_before=before,
                         attempts_after=0,
                         applied_at=timestamp(now=True),

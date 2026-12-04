@@ -2,13 +2,24 @@
   "$schema": "https://opencode.ai/config.json",
   "snapshots": false,
   "warming": false,
+  "compaction": {
+    "auto": true
+  },
+  "agents": {
+    "build": {
+      "steps": 135
+    },
+    "compaction": {
+      "model": "litellm/tencent-minimax-m3.1-flash"
+    }
+  },
   "mcp": {
     "servers": {
       "gitlab": {
         "type": "local",
         "command": ["npx", "-y", "@zereight/mcp-gitlab@2.3.7"],
         "environment": {
-          "GITLAB_TOOLSETS": "core,issues,merge_requests,pipelines",
+          "GITLAB_TOOLSETS": "issues,merge_requests,pipelines",
           "GITLAB_DENIED_TOOLS_REGEX": "^(delete_.*|merge_merge_request|approve_merge_request|unapprove_merge_request|rebase_merge_request|execute_graphql|gitlab_api_request|.*_variables|.*_variable|.*pipeline_trigger.*|.*webhook.*)$"
         },
         "timeout": {"startup": 45000, "catalog": 30000, "execution": 120000}

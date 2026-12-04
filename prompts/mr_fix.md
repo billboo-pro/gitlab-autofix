@@ -56,6 +56,12 @@ This laptop has limited RAM:
   CI and relevant non-DB checks, then report needs_human rather than push an unverified fix.
 - Install dependencies only as needed; honor the lockfile (pnpm install --frozen-lockfile).
 
+Execution efficiency (without compromising quality or verification):
+- Batch independent `read`, `grep`, and `glob` calls in parallel within a single turn rather than one file per turn.
+- Plan changes per file and apply consolidated edits instead of many tiny sequential edits to the same file.
+- Use concise test reporters (`--reporter=dot` or `--reporter=basic` for Vitest; `pnpm -s`) unless diagnosing a specific failure; avoid dumping huge passing build logs into context.
+- Never drop red-before-green regression tests or skip any required check.
+
 $publication_steps
 Never force push, push to $default_branch, merge/approve a MR, delete branches, resolve review
 threads automatically, or close an issue. Do not read credential files or .env files.

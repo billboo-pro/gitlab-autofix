@@ -99,3 +99,27 @@ def test_managed_prompt_allows_local_candidate_preservation_but_never_push(setti
     assert "needs_human before any commit or push" not in prompt
     assert "finding -> approved invariant -> regression/evidence -> disposition" in prompt
     assert "zero required approvers" in prompt
+
+
+@pytest.mark.parametrize("kind", ["mr_fix", "issue_fix"])
+def test_coding_prompts_include_batching_and_concise_reporter_guidance(settings, kind):
+    prompt = render(settings, kind)
+    assert "Execution efficiency" in prompt
+    assert "Batch independent" in prompt
+    assert "--reporter=dot" in prompt
+    assert "Never drop red-before-green" in prompt
+
+
+def test_example_projects_toml_provides_banter_and_radar_repo_maps(settings):
+    from autofix.config import load_projects
+
+    projects = load_projects(settings.root / "config/projects.example.toml")
+    assert {7718, 7971} <= set(projects)
+    assert "apps/web/src/shell/halus2" in projects[7718].instructions
+    assert "packages/persistence/src" in projects[7718].instructions
+    assert "pgx/v5" in projects[7971].instructions
+
+    job = Job(1, "fixture", Event("issue_fix", 7718, 10, branch="fix/issue-10"))
+    rendered = Runner(settings).prompt(job, projects[7718], settings.workspace_dir, base="a" * 40)
+    assert "apps/web/src/shell/halus2" in rendered
+    assert "optimistic locking / CAS" in rendered

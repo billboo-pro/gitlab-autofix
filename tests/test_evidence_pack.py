@@ -306,3 +306,79 @@ def test_packaged_runner_loads_wheel_prompts_over_stale_root_checkout(
 
     cfg = replace(settings, root=stale_root)
     assert Runner(cfg)._prompt_source("issue_fix.md") == "PACKAGED_WHEEL_PROMPT"
+
+
+def test_evidence_runner_run_quiet_logs_to_file_and_tails_redacted_errors(tmp_path, capsys):
+    import subprocess
+    import sys
+
+    from autofix.evidence_runner import ADMIN_PASSWORD, _run_quiet
+
+    ok_log = tmp_path / "ok.log"
+    _run_quiet(
+        [sys.executable, "-c", "print('noisy layer ' * 200)"],
+        cwd=tmp_path,
+        log_path=ok_log,
+        label="quiet build",
+        timeout=10,
+    )
+    out = capsys.readouterr().out
+    assert "[evidence] quiet build ok (log: ok.log)" in out
+    assert "noisy layer" not in out
+    assert "noisy layer" in ok_log.read_text()
+
+    fail_log = tmp_path / "fail.log"
+    with pytest.raises(subprocess.CalledProcessError):
+        _run_quiet(
+            [
+                sys.executable,
+                "-c",
+                f"import sys; print('line1'); print('secret={ADMIN_PASSWORD}'); sys.exit(1)",
+            ],
+            cwd=tmp_path,
+            log_path=fail_log,
+            label="failing build",
+            timeout=10,
+            tail_lines=10,
+        )
+    err_out = capsys.readouterr().out
+    assert "[evidence] failing build failed (exit 1)" in err_out
+    assert "<REDACTED>" in err_out
+    assert ADMIN_PASSWORD not in err_out
+
+
+def test_evidence_lease_installs_and_cleans_reusable_js_helpers(git_repo, tmp_path):
+    import shutil
+    import subprocess
+
+    repo_path, _ = git_repo
+    lease = EvidenceLease(marker=MARKER_A, temp_root=tmp_path)
+    instructions = lease.prepare(repo_path)
+    try:
+        assert lease.js_helper_path is not None and lease.js_helper_path.is_file()
+        assert lease.js_helper_path.name == f"{MARKER_A}-evidence-helpers.mjs"
+        for fn in ("signInWithOtp", "apiJson", "convertWebmToMp4", "writeManifest"):
+            assert fn in instructions
+
+        node = shutil.which("node")
+        if node:
+            (lease.artifacts_dir / "shot.png").write_bytes(VALID_PNG)
+            script = (
+                f"import * as h from {json.dumps(str(lease.js_helper_path.resolve()))};"
+                "if (typeof h.signInWithOtp !== 'function' || typeof h.apiJson !== 'function' || "
+                "typeof h.convertWebmToMp4 !== 'function' || typeof h.writeManifest !== 'function') "
+                "throw new Error('missing export');"
+                f"h.writeManifest({json.dumps(str(lease.artifacts_dir))}, 's8', "
+                "[{ claim: 'UI renders', files: ['shot.png'], record: 'ok' }]);"
+            )
+            res = subprocess.run([node, "--input-type=module", "-e", script], capture_output=True, text=True, timeout=15)
+            assert res.returncode == 0, res.stderr
+            pack = lease.collect()
+            assert pack is not None
+            assert pack.seed == "s8"
+            assert pack.claims[0].claim == "UI renders"
+            assert "shot.png" in pack.files
+    finally:
+        helper_path = lease.js_helper_path
+        lease.close()
+        assert helper_path is not None and not helper_path.exists()

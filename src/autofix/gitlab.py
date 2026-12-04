@@ -363,6 +363,14 @@ class GitLab:
     def issue(self, project_id: int, iid: int) -> dict:
         return self.get(f"projects/{project_id}/issues/{iid}")
 
+    def issue_discussions(self, project_id: int, iid: int) -> list[dict]:
+        rows = self.get(
+            f"projects/{project_id}/issues/{iid}/discussions",
+            per_page=100,
+            page=1,
+        )
+        return rows if isinstance(rows, list) else []
+
     def issue_open_mrs(self, project_id: int, iid: int) -> list[dict]:
         return [
             mr

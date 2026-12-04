@@ -1,18 +1,52 @@
 # Copy to projects.toml (gitignored). The app verifies this id/path against GitLab.
 [[projects]]
-id = 123
-path = "team/service"
+id = 7718
+path = "devops/scripts/banter"
 default_branch = "main"
 # Optional: numeric IDs of the trusted CI review commenter, not its CI job name.
-# reviewer_user_ids = [42]
+reviewer_user_ids = [3807]
 # Optional: a project-specific Automation Owner and ready-issue label. When the
 # owner is omitted the single configured GitLab owner remains authoritative.
 # automation_owner_id = 2611
 # issue_label = "ready-for-agent"
 # Optional: otherwise GitLab's ssh_url_to_repo is used. Never embed a token here.
-# clone_url = "git@gitlab.example.com:team/service.git"
-# Project-specific agent rules, not application code:
+# clone_url = "git@gitlab.example.com:devops/scripts/banter.git"
+# Project-specific agent rules, repo map, and recurring review checklist:
 instructions = """
 Do not change docker-compose files unless the issue explicitly requires it.
 Do not weaken CI checks, tests, security rules or review gates to make a pipeline green.
+
+Banter repo map (read directly instead of broad discovery scans):
+- API HTTP routes & schemas: apps/api/src/routes/
+- Application use cases & services: packages/application/src/
+- Persistence repositories & SQL migrations: packages/persistence/src/, packages/persistence/migrations/
+- Domain models & shared contracts: packages/domain/src/, packages/contracts/src/
+- Web Halus2 shell & UI components: apps/web/src/shell/halus2/
+- Web i18n strings (Indonesian & English): apps/web/src/strings/id/, apps/web/src/strings/en/
+- Composed Level-5 E2E specs & Mailpit OTP lane: apps/web/e2e-composed/
+- PostgreSQL test & seed helpers: packages/testing/src/
+
+Recurring ai-code-review HIGH pitfalls to avoid on first pass:
+1. Concurrent PATCH/config/scope edits: guard against lost updates with optimistic locking / CAS (e.g. version or conditional WHERE) and test concurrent writes.
+2. Seed & PG tests: always isolate with disposable child databases/fixtures rather than mutating shared DATABASE_URL state across tests or leaving dirty rows.
+3. Fan-out & notifications: re-read or snapshot authoritative state at send/enqueue time (never rely on stale pre-mutation state for membership, permissions, or mute/preference checks).
+4. Tenant & authorization boundaries: enforce tenant/role/membership checks inside SQL queries and use cases, not only in UI or route guards, and cover cross-tenant/unauthorized denial tests.
+5. Error & empty states in UI: cover both id/en i18n keys, preserve keyboard/a11y semantics, and verify real API error handling rather than only happy-path mocks.
+"""
+
+[[projects]]
+id = 7971
+path = "devops/scripts/radar"
+default_branch = "main"
+reviewer_user_ids = [4013]
+instructions = """
+Follow Radar AGENTS.md: keep Go clean architecture (raw pgx/v5 SQL, no ORM, no l3ao/ imports, no AWS SDK) and keep the Next.js BFF layer in frontend/.
+Do not change docker-compose, Dockerfile, or .gitlab-ci.yml files unless the issue explicitly requires it.
+Do not weaken CI checks, tests, security rules or review gates to make a pipeline green.
+Run only focused Go package tests or targeted Jest spec files plus mandatory Required Checks; never run full-monorepo suites locally.
+
+Radar repo map & review checklist:
+- Go services/packages: cmd/, internal/ (handlers, usecases/services, repositories using raw pgx/v5 SQL with parameterized queries).
+- Next.js BFF & UI: frontend/src/ (app/pages, API routes/BFF adapters, components, __tests__).
+- Recurring pitfalls: always parameterize SQL (never string-interpolate identifiers/filters), validate tenant/RBAC ownership on every endpoint, propagate context.Context cleanly into pgx calls, and keep BFF response shapes aligned with Go handler contracts.
 """

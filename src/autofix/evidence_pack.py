@@ -59,6 +59,7 @@ class EvidenceLease:
         self.status_path = base_tmp / "autofix-evidence-stack-status.json"
         self.compose_project = f"autofix-ev-{marker[-12:]}"
         self.helper_path: Path | None = None
+        self.js_helper_path: Path | None = None
         self.runner_module_path: Path | None = None
         self.workspace: Path | None = None
         self.closed = False
@@ -84,6 +85,15 @@ class EvidenceLease:
             handle.write(runner_body)
         self.runner_module_path = runner_file
 
+        js_helper_body = files("autofix").joinpath("evidence_helpers.mjs").read_text()
+        js_helper_path = git_dir / f"{self.marker}-evidence-helpers.mjs"
+        if js_helper_path.exists() or js_helper_path.is_symlink():
+            raise EvidencePackError("Refusing to overwrite an existing evidence JS helper")
+        fd_j = os.open(js_helper_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o500)
+        with os.fdopen(fd_j, "w") as handle:
+            handle.write(js_helper_body)
+        self.js_helper_path = js_helper_path
+
         cfg_file = self.root / "config.json"
         cfg_data = {
             "marker": self.marker,
@@ -94,6 +104,7 @@ class EvidenceLease:
             "minio_image": self.minio_image,
             "mailpit_image": self.mailpit_image,
             "compose_project": self.compose_project,
+            "js_helper_path": str(js_helper_path.resolve()),
         }
         fd_c = os.open(cfg_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with os.fdopen(fd_c, "w") as handle:
@@ -127,6 +138,14 @@ class EvidenceLease:
             "  The wrapper serializes via a host lock (waiting if occupied), boots an isolated "
             "Banter Compose stack on a free loopback port, bootstraps Initial Admin "
             "(or runs --seed), and tears down (`down -v --rmi local`) automatically.\n"
+            f"- Pre-tested ESM helper available at .git/{js_helper_path.name} "
+            "(also in process.env.AUTOFIX_EVIDENCE_HELPERS) exporting:\n"
+            "  * signInWithOtp(page, { baseUrl, mailpitUrl, email, password }) -> { bearer }\n"
+            "  * apiJson(page, bearer, method, path, opts)\n"
+            "  * convertWebmToMp4(webmPath, mp4Path, { startSec, maxDurationSec })\n"
+            "  * writeManifest(evidenceDir, seed, claims)\n"
+            "  Prefer importing these helpers instead of rewriting OTP/Mailpit/ffmpeg/manifest "
+            "boilerplate from scratch.\n"
             "- Inside your Playwright/Node script (`@playwright/test` from apps/web), read:\n"
             "  * AUTOFIX_EVIDENCE_BASE_URL (SPA + /api/v1 + /ws)\n"
             "  * AUTOFIX_EVIDENCE_MAILPIT_URL (read OTP via GET /api/v1/messages after login)\n"
@@ -249,4 +268,6 @@ class EvidenceLease:
         finally:
             if self.helper_path:
                 self.helper_path.unlink(missing_ok=True)
+            if self.js_helper_path:
+                self.js_helper_path.unlink(missing_ok=True)
             shutil.rmtree(self.root, ignore_errors=True)

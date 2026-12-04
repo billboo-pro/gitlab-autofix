@@ -608,3 +608,54 @@ def test_manual_banter_qualification_supports_two_worker_slots_and_refuses_three
         "unsupported_activation_mode",
         "evidence_identity_mismatch",
     }
+
+
+def test_issue_new_attempt_budget_blocks_exhausted_relaunch_and_allows_explicit_reset(
+    settings, store, tmp_path
+):
+    from general_automation_helpers import claim_manual, policy_worker
+
+    from autofix.controls import OperatorControls
+    from autofix.targets import ExecutionTarget
+
+    limited = replace(settings, max_mr_attempts=2)
+    with policy_worker(limited, store, tmp_path, kind="issue_new") as fixture:
+        target = ExecutionTarget(
+            123,
+            "fix/issue-10",
+            "main",
+            "issue_new",
+            base_branch_sha="a" * 40,
+            source_branch_exists=False,
+            issue_iid=10,
+        )
+        assert target.repair_resource == "issue:123:10"
+        assert store.reserve_attempt("issue:123:10", 2) == 1
+        assert store.reserve_attempt("issue:123:10", 2) == 2
+
+        job = claim_manual(fixture, key="manual-exhausted-issue")
+        fixture.worker.process(job, 1)
+        report = store.report(job.id)
+        assert report["outcome"] == "needs_human"
+        assert "Issue repair attempt budget exhausted" in report["reason"]
+        assert store.status()["attempts"] == {"issue:123:10": 2}
+
+        # Explicit operator reset clears the issue budget cleanly so a retry can proceed.
+        controls = OperatorControls(limited, store)
+        reset = controls.apply(
+            "reset_budget",
+            {"project_id": 123, "issue_iid": 10},
+            key="reset-issue-10",
+            actor=local_actor(),
+        )
+        assert reset.status == 200
+        assert reset.body["result"]["effect"] == "budget_reset"
+        assert reset.body["result"]["attempts_before"] == 2
+        assert reset.body["result"]["attempts_after"] == 0
+        assert store.status()["attempts"] == {}
+
+        retry = claim_manual(fixture, key="manual-retried-issue")
+        fixture.worker.process(retry, 1)
+        retry_report = store.report(retry.id)
+        assert retry_report["outcome"] == "published"
+        assert store.status()["attempts"] == {"issue:123:10": 1}

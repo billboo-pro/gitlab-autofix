@@ -159,6 +159,7 @@ class MonitoringRetention:
                     "issue_iid",
                     "branch",
                     "report_only",
+                    "usage",
                 }
                 for row in reports:
                     report = {

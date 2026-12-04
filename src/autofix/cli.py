@@ -64,10 +64,17 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--once", action="store_true", help="Execute only this MR with the receiver stopped"
     )
-    reset = commands.add_parser("reset-attempts", help="Reset a reviewed MR's repair budget")
+    reset = commands.add_parser("reset-attempts", help="Reset a reviewed MR or issue repair budget")
     reset.add_argument("iid", type=int)
     reset.add_argument(
-        "--maintenance-ref", help="Exact owner-approved held MR budget reset; claims/history remain"
+        "--kind",
+        choices=("mr", "issue"),
+        default="mr",
+        help="Target kind whose attempt budget to reset (default: mr)",
+    )
+    reset.add_argument(
+        "--maintenance-ref",
+        help="Exact owner-approved held budget reset; claims/history remain",
     )
     reset.add_argument("--project", type=int)
     reset.add_argument("--idempotency-key")
@@ -524,17 +531,22 @@ def dispatch(settings: Settings, args) -> None:
         project = project_for(settings, args.project)
         controls = OperatorControls(settings, store)
         values = {"key": args.idempotency_key or str(uuid.uuid4())}
+        budget_payload = (
+            {"project_id": project.id, "issue_iid": args.iid}
+            if args.kind == "issue"
+            else {"project_id": project.id, "mr_iid": args.iid}
+        )
         if args.maintenance_ref:
             reply = controls.apply_maintenance(
                 "reset_budget",
-                {"project_id": project.id, "mr_iid": args.iid},
+                budget_payload,
                 approval_ref=args.maintenance_ref,
                 **values,
             )
         else:
             reply = controls.apply(
                 "reset_budget",
-                {"project_id": project.id, "mr_iid": args.iid},
+                budget_payload,
                 actor=local_actor(),
                 **values,
             )

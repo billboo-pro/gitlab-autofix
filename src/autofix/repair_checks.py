@@ -138,7 +138,7 @@ class RepairProfile:
 
     @classmethod
     def load(cls, settings: Settings, target: ExecutionTarget):
-        if not target.repair_resource:
+        if not target.mr_iid or target.report_only:
             return None
         directory = settings.state_dir / "repair-profiles"
         path = directory / f"{target.project_id}-{target.mr_iid}.json"

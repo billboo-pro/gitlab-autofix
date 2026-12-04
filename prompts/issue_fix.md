@@ -44,6 +44,12 @@ This laptop has limited RAM:
 - Honor the dependency lockfile (pnpm install --frozen-lockfile) if installation is needed.
 - Do not read .env files or credentials. Never print tokens, keys or environment dumps.
 
+Execution efficiency (without compromising quality or verification):
+- Batch independent `read`, `grep`, and `glob` calls in parallel within a single turn rather than one file per turn.
+- Plan changes per file and apply consolidated edits instead of many tiny sequential edits to the same file.
+- Use concise test reporters (`--reporter=dot` or `--reporter=basic` for Vitest; `pnpm -s`) unless diagnosing a specific failure; avoid dumping huge passing build logs into context.
+- Never drop red-before-green regression tests or skip any required check.
+
 Make a focused Conventional Commit on the supplied branch and leave a clean local tree.
 Report prepared only for that local candidate. The worker rechecks fresh issue/MR/branch
 authority, independent checks and teardown before non-force delivery. Remote GitLab writes

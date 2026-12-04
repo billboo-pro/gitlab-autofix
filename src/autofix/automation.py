@@ -53,6 +53,43 @@ HASH = re.compile(r"^[a-f0-9]{64}$")
 REFERENCE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,127}$")
 
 
+def _opencode_control_settings(settings) -> dict:
+    """Extract only non-secret OpenCode execution-control settings for config digesting."""
+    source = getattr(settings, "opencode_config", None) or (settings.root / "config/opencode.json")
+    try:
+        content = json.loads(source.read_text())
+    except (OSError, ValueError, AttributeError):
+        return {}
+    if not isinstance(content, dict):
+        return {}
+    controls = {}
+    agents = content.get("agents")
+    if isinstance(agents, dict):
+        build = agents.get("build")
+        if isinstance(build, dict) and type(build.get("steps")) is int and build["steps"] > 0:
+            controls["build_steps"] = build["steps"]
+        compaction_agent = agents.get("compaction")
+        if isinstance(compaction_agent, dict) and isinstance(compaction_agent.get("model"), str):
+            controls["compaction_model"] = compaction_agent["model"]
+    compaction = content.get("compaction")
+    if isinstance(compaction, dict):
+        allowed = {}
+        if type(compaction.get("auto")) is bool:
+            allowed["auto"] = compaction["auto"]
+        if type(compaction.get("background")) is bool:
+            allowed["background"] = compaction["background"]
+        if isinstance(compaction.get("buffer"), (str, int, float)) and not isinstance(
+            compaction.get("buffer"), bool
+        ):
+            allowed["buffer"] = compaction["buffer"]
+        keep = compaction.get("keep")
+        if isinstance(keep, dict) and type(keep.get("tokens")) is int and keep["tokens"] >= 0:
+            allowed["keep"] = {"tokens": keep["tokens"]}
+        if allowed:
+            controls["compaction"] = allowed
+    return controls
+
+
 def configuration_digest(settings):
     """Execution-control identity only; never retain/hash credentials or raw state."""
     values = {
@@ -104,6 +141,9 @@ def configuration_digest(settings):
         }
     if getattr(settings, "compose_evidence_projects", None):
         values["compose_evidence_projects"] = sorted(settings.compose_evidence_projects)
+    opencode_controls = _opencode_control_settings(settings)
+    if opencode_controls:
+        values["opencode_controls"] = opencode_controls
     return hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
 
 
