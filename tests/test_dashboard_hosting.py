@@ -415,7 +415,7 @@ def test_dashboard_exposes_only_validated_public_build_identity_and_serves_froze
     client = create_dashboard_app(configuration, monitoring).test_client()
     metadata = client.get("/build-info.json", base_url=LOCAL)
     assert metadata.status_code == 200 and metadata.is_json
-    expected = "sha256-f84d3b0309a5a12266d8ded1ac58803ffb2725c3a392297662b75e8d696ba28f"
+    expected = "sha256-a6d70c5562a56570c9fa6bdcf5489cab1d6e86e5f0f0b98072b87ba5aa0c2991"
     assert metadata.json["build_id"] == expected
     assert metadata.json["adapter"] == "backend"
     assert client.get("/", base_url=LOCAL).headers["X-Autofix-Build-ID"] == expected

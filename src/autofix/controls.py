@@ -17,6 +17,7 @@ from dataclasses import dataclass
 
 from autofix.automation import AutomationError
 from autofix.browser_auth import BrowserAuthentication, BrowserSession
+from autofix.candidate_replay import CandidateReplayError, inspect_preserved_candidate
 from autofix.config import project_issue_label, project_owner_id
 from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
 from autofix.models import Event, Identity, Job
@@ -137,16 +138,23 @@ class OperatorControls:
         expected = {
             "start": {"project_id", "resource_type", "resource_iid"},
             "reset_budget": {"project_id", "mr_iid"},
+            "replay_candidate": {"job_id"},
             "cancel": {"job_id"},
             "acknowledge": {"job_id"},
             "hold": {"runtime_id"},
             "pipeline_switch": {"runtime_id", "enabled", "epoch"},
         }
-        allowed_keys = (
-            [{"project_id", "mr_iid"}, {"project_id", "issue_iid"}]
-            if kind == "reset_budget"
-            else ([expected[kind]] if kind in expected else [])
-        )
+        if kind == "reset_budget":
+            allowed_keys = [{"project_id", "mr_iid"}, {"project_id", "issue_iid"}]
+        elif kind == "start":
+            allowed_keys = [
+                {"project_id", "resource_type", "resource_iid"},
+                {"project_id", "resource_type", "resource_iid", "resume_from_job_id"},
+            ]
+        elif kind in expected:
+            allowed_keys = [expected[kind]]
+        else:
+            allowed_keys = []
         matched_keys = next(
             (keys for keys in allowed_keys if isinstance(data, dict) and set(data) == keys),
             None,
@@ -200,7 +208,11 @@ class OperatorControls:
     def _insert(self, connection, action_id, kind, data, actor, *, audience="local"):
         resource, job_id = None, None
         if kind == "start":
-            resource = dict(data)
+            resource = {
+                "project_id": data["project_id"],
+                "resource_type": data["resource_type"],
+                "resource_iid": data["resource_iid"],
+            }
         elif kind == "reset_budget":
             if "issue_iid" in data:
                 resource = {
@@ -974,6 +986,85 @@ class OperatorControls:
                         "no_op" if old is not None else "applied",
                         200,
                     )
+            elif kind == "replay_candidate":
+                row = connection.execute(
+                    "SELECT * FROM jobs WHERE id=?", (data["job_id"],)
+                ).fetchone()
+                if row is None:
+                    payload = self._reject(
+                        connection,
+                        action_id,
+                        key_hash,
+                        APIError(404, "job_not_found", "Unknown automation job."),
+                    )
+                else:
+                    try:
+                        candidate = inspect_preserved_candidate(
+                            self.settings, dict(row), require_clean=True
+                        )
+                    except CandidateReplayError as exc:
+                        payload = self._reject(
+                            connection,
+                            action_id,
+                            key_hash,
+                            APIError(409, "replay_unavailable", str(exc)),
+                        )
+                    else:
+                        replay_event = Event(
+                            kind=candidate.event.kind,
+                            project_id=candidate.event.project_id,
+                            iid=candidate.event.iid,
+                            pipeline_id=candidate.event.pipeline_id,
+                            sha=candidate.event.sha,
+                            branch=candidate.event.branch,
+                            pipeline_status=candidate.event.pipeline_status,
+                            replay_from_job_id=candidate.job_id,
+                        )
+                        busy = self.store.active_for_resource(connection, replay_event.resource)
+                        if busy:
+                            payload = self._reject(
+                                connection,
+                                action_id,
+                                key_hash,
+                                APIError(
+                                    409,
+                                    "target_busy",
+                                    "Known work for this resource is already queued or running.",
+                                    related_job_ids=busy,
+                                ),
+                            )
+                        elif not self.store.automation.admits(connection, replay_event):
+                            payload = self._reject(
+                                connection,
+                                action_id,
+                                key_hash,
+                                APIError(
+                                    409,
+                                    "policy_not_covered",
+                                    "Standing policy does not cover this work.",
+                                ),
+                            )
+                        else:
+                            job_key = f"manual:replay:{candidate.job_id}:{action_id}"
+                            self.store._enqueue(connection, replay_event, job_key)
+                            new_job_id = connection.execute(
+                                "SELECT id FROM jobs WHERE dedupe_key=?", (job_key,)
+                            ).fetchone()[0]
+                            connection.execute(
+                                "UPDATE job_observations SET origin='manual',action_id=? "
+                                "WHERE job_id=?",
+                                (action_id, new_job_id),
+                            )
+                            result = action_result(
+                                "queued",
+                                f"Preserved candidate replay from job #{candidate.job_id} queued "
+                                "(worker checks & delivery only; $0 LLM cost).",
+                                job_id=new_job_id,
+                                applied_at=timestamp(now=True),
+                            )
+                            payload = self._save(
+                                connection, action_id, key_hash, result, "applied", 202
+                            )
             elif kind == "cancel":
                 row = connection.execute(
                     "SELECT * FROM jobs WHERE id=?", (data["job_id"],)
@@ -1073,8 +1164,39 @@ class OperatorControls:
                     ),
                 )
             else:
+                resume_error = None
+                if "resume_from_job_id" in data:
+                    src = connection.execute(
+                        "SELECT * FROM jobs WHERE id=?", (data["resume_from_job_id"],)
+                    ).fetchone()
+                    try:
+                        candidate = inspect_preserved_candidate(
+                            self.settings, dict(src) if src else None, require_clean=False
+                        )
+                    except CandidateReplayError as exc:
+                        resume_error = APIError(409, "resume_unavailable", str(exc))
+                    else:
+                        if candidate.event.resource != event.resource:
+                            resume_error = APIError(
+                                409,
+                                "resume_unavailable",
+                                "Preserved source job belongs to a different resource.",
+                            )
+                        else:
+                            event = Event(
+                                kind=event.kind,
+                                project_id=event.project_id,
+                                iid=event.iid,
+                                pipeline_id=event.pipeline_id,
+                                sha=event.sha,
+                                branch=event.branch,
+                                pipeline_status=event.pipeline_status,
+                                resume_from_job_id=candidate.job_id,
+                            )
                 busy = self._busy(connection, data)
-                if busy:
+                if resume_error is not None:
+                    payload = self._reject(connection, action_id, key_hash, resume_error)
+                elif busy:
                     payload = self._reject(
                         connection,
                         action_id,

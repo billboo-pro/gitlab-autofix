@@ -62,8 +62,19 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--project", type=int)
     run.add_argument("--idempotency-key")
     run.add_argument(
+        "--resume-from-job",
+        type=int,
+        help="Resume a preserved needs_human/canceled job workspace with a bounded 60-step run",
+    )
+    run.add_argument(
         "--once", action="store_true", help="Execute only this MR with the receiver stopped"
     )
+    replay = commands.add_parser(
+        "replay-candidate",
+        help="Verify and publish a preserved needs_human/canceled candidate commit ($0 LLM cost)",
+    )
+    replay.add_argument("--job-id", type=int, required=True)
+    replay.add_argument("--idempotency-key")
     reset = commands.add_parser("reset-attempts", help="Reset a reviewed MR or issue repair budget")
     reset.add_argument("iid", type=int)
     reset.add_argument(
@@ -551,11 +562,31 @@ def dispatch(settings: Settings, args) -> None:
                 **values,
             )
         print(f"Action {reply.body['action_id']}: {reply.body['result']['message']}")
+    elif args.command == "replay-candidate":
+        if args.job_id < 1:
+            raise ConfigError("Job ID must be positive")
+        if not service_running(settings):
+            raise ConfigError("Replay requires the existing service to be running")
+        controls = OperatorControls(settings, store)
+        reply = controls.apply(
+            "replay_candidate",
+            {"job_id": args.job_id},
+            key=args.idempotency_key or str(uuid.uuid4()),
+            actor=local_actor(),
+        )
+        print(
+            f"Action {reply.body['action_id']}: job {reply.body['job_id']} queued "
+            f"({reply.body['result']['message']})"
+        )
     elif args.command == "run":
         if args.iid < 1:
             raise ConfigError("IID must be positive")
         if args.once and args.kind != "mr":
             raise ConfigError("--once is restricted to supervised MR runs")
+        if args.once and args.resume_from_job is not None:
+            raise ConfigError("--resume-from-job is for queue-only starts, not --once execution")
+        if args.resume_from_job is not None and args.resume_from_job < 1:
+            raise ConfigError("--resume-from-job must be a positive job ID")
         project = project_for(settings, args.project)
         if not args.once:
             if not service_running(settings):
@@ -563,13 +594,16 @@ def dispatch(settings: Settings, args) -> None:
             controls = OperatorControls(
                 settings, store, api_for(settings) if args.kind == "mr" else None
             )
+            payload = {
+                "project_id": project.id,
+                "resource_type": "issue" if args.kind == "issue" else "merge_request",
+                "resource_iid": args.iid,
+            }
+            if args.resume_from_job is not None:
+                payload["resume_from_job_id"] = args.resume_from_job
             reply = controls.apply(
                 "start",
-                {
-                    "project_id": project.id,
-                    "resource_type": "issue" if args.kind == "issue" else "merge_request",
-                    "resource_iid": args.iid,
-                },
+                payload,
                 key=args.idempotency_key or str(uuid.uuid4()),
                 actor=local_actor(),
             )

@@ -10,6 +10,7 @@ import time
 from datetime import datetime
 from urllib.parse import urlsplit
 
+from autofix.candidate_replay import CandidateReplayError, inspect_preserved_candidate
 from autofix.config import project_owner_id
 from autofix.evidence import EXTENSIONS, MAX_ARTIFACT_BYTES, ArtifactContent, open_owned
 from autofix.models import Event
@@ -614,6 +615,7 @@ class MonitoringQueries:
                 "kind": {
                     "start",
                     "cancel",
+                    "replay_candidate",
                     "reset_budget",
                     "acknowledge",
                     "hold",
@@ -958,11 +960,21 @@ class MonitoringQueries:
             },
             "cancel_requested": bool(row["cancel_requested"]),
             "can_cancel": lifecycle in {"queued", "running"} and not row["cancel_requested"],
+            "can_replay": self._can_replay(row, lifecycle),
             "external_review_pending": bool(
                 status == "published" and report.get("external_review_pending") is True
             ),
             "usage": self._usage(report),
         }
+
+    def _can_replay(self, row, lifecycle: str) -> bool:
+        if lifecycle != "finished" or row["status"] not in {"needs_human", "canceled"}:
+            return False
+        try:
+            inspect_preserved_candidate(self.settings, dict(row), require_clean=True)
+            return True
+        except CandidateReplayError:
+            return False
 
     def job(self, job_id):
         if not integer_id(job_id):

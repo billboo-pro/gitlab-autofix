@@ -317,6 +317,11 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
         empty_body()
         return control("cancel", {"job_id": job_id})
 
+    @app.post(PREFIX + "/jobs/<int:job_id>/replay-candidate")
+    def replay_candidate(job_id):
+        empty_body()
+        return control("replay_candidate", {"job_id": job_id})
+
     @app.put(PREFIX + "/jobs/<int:job_id>/acknowledgment")
     def acknowledge_job(job_id):
         empty_body()
@@ -362,6 +367,7 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
                 "hold_automation",
                 "set_pipeline_switch",
                 "cancel_job",
+                "replay_candidate",
                 "acknowledge_job",
                 "reset_attempt_budget",
             }

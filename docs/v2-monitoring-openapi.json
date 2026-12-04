@@ -129,6 +129,16 @@
         "responses": {"202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/jobs/{job_id}/replay-candidate": {
+      "parameters": [{"$ref": "#/components/parameters/JobId"}],
+      "post": {
+        "operationId": "replay_candidate", "tags": ["Jobs"], "summary": "Queue $0 LLM verification and publication of a preserved candidate commit",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Replays a clean preserved commit from a finished needs_human or canceled job without invoking the LLM. The worker copies the commit into a fresh owned workspace, rechecks authority and Required Checks independently, and delivers via PublicationVerifier. Already-published, dirty, missing or busy targets return 409.",
+        "requestBody": {"$ref": "#/components/requestBodies/Empty"},
+        "responses": {"202": {"$ref": "#/components/responses/ControlAccepted"}, "404": {"$ref": "#/components/responses/Error"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/jobs/{job_id}/acknowledgment": {
       "parameters": [{"$ref": "#/components/parameters/JobId"}],
       "put": {
@@ -268,7 +278,7 @@
       "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
       "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
       "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
-      "ActionKind": {"type": "string", "enum": ["start", "cancel", "reset_budget", "acknowledge", "hold", "pipeline_switch", "unknown"]},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "replay_candidate", "reset_budget", "acknowledge", "hold", "pipeline_switch", "unknown"]},
       "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
       "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes. Operational access uses authentication_required (401) for revoked/disabled/wrong-audience sessions. Principal-owned control conflicts use idempotency_actor_conflict or idempotency_owner_unavailable (409); untrusted private ingress uses ingress_not_allowed (403). These are not an exhaustive enum."},
       "Resource": {
@@ -286,7 +296,7 @@
       "StartInput": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
         "description": "Requested Resource only. Does not specify the resolved Execution Target or override backend authorization.",
-        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}}
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}, "resume_from_job_id": {"$ref": "#/components/schemas/IntegerId", "description": "Optional preserved needs_human/canceled job ID for the same resource to seed a bounded 60-step follow-up run."}}
       },
       "LoginInput": {
         "type": "object", "additionalProperties": false, "required": ["username", "password"],
@@ -424,6 +434,7 @@
           "created_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "started_at": {"$ref": "#/components/schemas/NullableTimestamp", "description": "Worker claim/preparation start, not necessarily agent-process launch"}, "finished_at": {"$ref": "#/components/schemas/NullableTimestamp"},
           "context": {"anyOf": [{"$ref": "#/components/schemas/ObservedContext"}, {"type": "null"}]}, "progress": {"$ref": "#/components/schemas/Progress"}, "attention": {"$ref": "#/components/schemas/Attention"},
           "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"},
+          "can_replay": {"type": "boolean", "description": "Observed affordance only when a clean preserved candidate commit is present for $0 LLM replay; the command rechecks atomically."},
           "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation and external re-review is still required."},
           "usage": {"anyOf": [{"$ref": "#/components/schemas/UsageSummary"}, {"type": "null"}], "description": "Observed OpenCode token and spend telemetry when an agent run executed; null for legacy, queued, dry-run or pre-agent jobs."}
         }

@@ -36,6 +36,8 @@ class Event:
     sha: str = ""
     branch: str = ""
     pipeline_status: str = ""
+    replay_from_job_id: int | None = None
+    resume_from_job_id: int | None = None
 
     def __post_init__(self) -> None:
         if self.pipeline_id and not self.pipeline_status:
@@ -57,7 +59,12 @@ class Event:
         return f"pipeline:{self.project_id}:{self.pipeline_id}"
 
     def to_dict(self) -> dict:
-        return asdict(self)
+        data = asdict(self)
+        if data.get("replay_from_job_id") is None:
+            data.pop("replay_from_job_id", None)
+        if data.get("resume_from_job_id") is None:
+            data.pop("resume_from_job_id", None)
+        return data
 
 
 @dataclass(frozen=True)

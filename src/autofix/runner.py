@@ -628,6 +628,7 @@ class Runner:
         execution_runtime=None,
         toolsets: str | None = None,
         individual_tools: str | None = None,
+        max_steps: int | None = None,
     ) -> Path:
         source = self.settings.opencode_config or self.settings.root / "config/opencode.json"
         try:
@@ -638,7 +639,10 @@ class Runner:
         if isinstance(agents, dict):
             build_agent = agents.setdefault("build", {})
             if isinstance(build_agent, dict):
-                build_agent.setdefault("steps", 135)
+                if type(max_steps) is int and max_steps > 0:
+                    build_agent["steps"] = max_steps
+                else:
+                    build_agent.setdefault("steps", 135)
         server = content["mcp"]["servers"]["gitlab"]
         if execution_runtime is not None:
             prepared = execution_runtime.mcp_server()
@@ -726,6 +730,7 @@ class Runner:
         observation=None,
         execution_runtime=None,
         target_kind: str | None = None,
+        max_steps: int | None = None,
     ) -> RunResult:
         if self.automation is None:
             raise AgentError("Automation Hold: agent launch has no current execution authority")
@@ -741,6 +746,7 @@ class Runner:
             execution_runtime=execution_runtime,
             toolsets=toolsets,
             individual_tools=individual_tools,
+            max_steps=max_steps,
         )
         log_path = self.settings.state_dir / "logs" / f"job-{job.id}-{uuid.uuid4().hex[:8]}.log"
         env = safe_environment()

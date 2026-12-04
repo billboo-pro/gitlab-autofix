@@ -1043,6 +1043,11 @@ class Store:
             row = connection.execute("SELECT result FROM jobs WHERE id=?", (job_id,)).fetchone()
             return decode_report(row["result"]) if row else None
 
+    def job_row(self, job_id: int) -> dict | None:
+        with self.snapshot() as connection:
+            row = connection.execute("SELECT * FROM jobs WHERE id=?", (job_id,)).fetchone()
+            return dict(row) if row else None
+
     def history(self, resource: str, before: int) -> list[dict]:
         with self.connect() as connection:
             rows = connection.execute(

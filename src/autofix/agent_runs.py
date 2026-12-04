@@ -8,6 +8,13 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 from autofix.automation import AutomationError
+from autofix.candidate_replay import (
+    RESUME_MAX_STEPS,
+    CandidateReplayError,
+    inspect_preserved_candidate,
+    materialize_preserved_candidate,
+    synthesized_claim,
+)
 from autofix.config import Settings
 from autofix.evidence_pack import EvidenceLease, EvidencePackError
 from autofix.models import Job
@@ -233,6 +240,33 @@ class AgentRuns:
                 details.update(
                     {"managed_publication": True, "repair_profile_sha256": profile.digest}
                 )
+            replay_id = job.event.replay_from_job_id
+            resume_id = job.event.resume_from_job_id
+            if replay_id is not None and resume_id is not None:
+                raise RunRejected("Job cannot specify both replay and resume")
+            preserved = None
+            materialized = None
+            if replay_id is not None or resume_id is not None:
+                if replay_id is not None and (target.report_only or not profile):
+                    raise RunRejected(
+                        "Candidate replay requires worker-controlled coding verification"
+                    )
+                source_id = replay_id if replay_id is not None else resume_id
+                try:
+                    preserved = inspect_preserved_candidate(
+                        self.settings,
+                        self.store.job_row(source_id),
+                        require_clean=replay_id is not None,
+                    )
+                except CandidateReplayError as exc:
+                    raise RunRejected(str(exc)) from exc
+                if (
+                    preserved.event.project_id != target.project_id
+                    or preserved.event.resource != job.event.resource
+                ):
+                    raise RunRejected(
+                        "Preserved candidate job does not match this project or resource"
+                    )
             if not target.report_only:
                 self.store.record_observation(
                     job.id, publication_method="worker_managed" if profile else "agent_legacy"
@@ -261,6 +295,23 @@ class AgentRuns:
                     if handoff:
                         details["repair_handoff"] = handoff
                     profile.preflight_files(workspace)
+                if preserved is not None:
+                    try:
+                        materialized = materialize_preserved_candidate(
+                            preserved,
+                            workspace,
+                            base,
+                            allow_dirty=resume_id is not None,
+                        )
+                    except CandidateReplayError as exc:
+                        raise RunRejected(str(exc)) from exc
+                    if replay_id is not None:
+                        details["replayed_from_job_id"] = preserved.job_id
+                        details["replay_candidate"] = materialized
+                    else:
+                        details["resumed_from_job_id"] = preserved.job_id
+                        details["resume_candidate"] = materialized
+                        details["resume_max_steps"] = RESUME_MAX_STEPS
                 execution_runtime = self.verification_runtimes.prepare(
                     project, profile, workspace, marker
                 )
@@ -287,90 +338,109 @@ class AgentRuns:
                 details["worker_mcp_access"] = proof
             lease = None
             capability = ""
-            if not target.report_only and (not profile or profile.needs_postgres):
-                lease = self.test_databases.acquire(target.project_id, marker, signal)
-                if lease:
-                    resources.attach_database(lease)
-                    capability = lease.prepare(
-                        workspace,
-                        self.settings.vitest_workers,
-                        **({"browser": True} if profile and profile.has_browser else {}),
-                    )
-                    details["test_capability"] = lease.evidence
-                elif profile and profile.needs_postgres:
-                    raise RunRejected(
-                        "Required PostgreSQL test capability is unavailable; no agent launched"
-                    )
             evidence_lease = None
-            if not target.report_only and target.project_id in getattr(
-                self.settings, "compose_evidence_projects", ()
-            ):
-                evidence_lease = EvidenceLease(
-                    marker=marker,
-                    minio_image=getattr(
-                        self.settings, "compose_minio_image", "elestio/minio:latest"
+            if replay_id is not None:
+                # $0 LLM replay: skip agent launch and run independent worker checks + delivery.
+                replay_log = self.settings.state_dir / "logs" / f"job-{job.id}-replay.log"
+                summary = synthesized_claim(preserved, target.branch)
+                output = RunResult(summary, 0, replay_log, usage=None)
+            else:
+                if not target.report_only and (not profile or profile.needs_postgres):
+                    lease = self.test_databases.acquire(target.project_id, marker, signal)
+                    if lease:
+                        resources.attach_database(lease)
+                        capability = lease.prepare(
+                            workspace,
+                            self.settings.vitest_workers,
+                            **({"browser": True} if profile and profile.has_browser else {}),
+                        )
+                        details["test_capability"] = lease.evidence
+                    elif profile and profile.needs_postgres:
+                        raise RunRejected(
+                            "Required PostgreSQL test capability is unavailable; no agent launched"
+                        )
+                if not target.report_only and target.project_id in getattr(
+                    self.settings, "compose_evidence_projects", ()
+                ):
+                    evidence_lease = EvidenceLease(
+                        marker=marker,
+                        minio_image=getattr(
+                            self.settings, "compose_minio_image", "elestio/minio:latest"
+                        ),
+                        mailpit_image=getattr(
+                            self.settings, "compose_mailpit_image", "axllent/mailpit:v1.21.8"
+                        ),
+                    )
+                    resources.attach_evidence(evidence_lease)
+                    capability += evidence_lease.prepare(workspace)
+                if signal.is_set():
+                    raise RunStopped("Canceled during test capability preparation")
+                budget_resource = target.budget_resource(
+                    job.event.iid if job.event.kind == "issue_fix" else None
+                )
+                if budget_resource:
+                    self.store.automation.require_execution(job, target)
+                    details["previous_repairs"] = self.store.history(budget_resource, job.id)
+                    attempt = self.store.reserve_attempt(
+                        budget_resource, self.settings.max_mr_attempts, job=job
+                    )
+                    if attempt is None:
+                        label = "Issue" if budget_resource.startswith("issue:") else "MR"
+                        raise RunRejected(f"{label} repair attempt budget exhausted")
+                    details.update(
+                        {
+                            "repair_attempt": attempt,
+                            "repair_limit": self.settings.max_mr_attempts,
+                            "budget_resource": budget_resource,
+                        }
+                    )
+                prompt = self.runner.prompt_for(
+                    job,
+                    target,
+                    workspace,
+                    base=base,
+                    previous_repairs=details.get("previous_repairs", []),
+                    **({"current_review": current_review} if current_review is not None else {}),
+                    **({"execution_runtime": execution_runtime} if execution_runtime else {}),
+                    **({"prefetched_context": prefetched_context} if prefetched_context else {}),
+                    **(
+                        {"managed_publication": True, "repair_context": profile.briefing}
+                        if profile
+                        else {}
                     ),
-                    mailpit_image=getattr(
-                        self.settings, "compose_mailpit_image", "axllent/mailpit:v1.21.8"
-                    ),
                 )
-                resources.attach_evidence(evidence_lease)
-                capability += evidence_lease.prepare(workspace)
-            if signal.is_set():
-                raise RunStopped("Canceled during test capability preparation")
-            budget_resource = target.budget_resource(
-                job.event.iid if job.event.kind == "issue_fix" else None
-            )
-            if budget_resource:
-                self.store.automation.require_execution(job, target)
-                details["previous_repairs"] = self.store.history(budget_resource, job.id)
-                attempt = self.store.reserve_attempt(
-                    budget_resource, self.settings.max_mr_attempts, job=job
+                if resume_id is not None and preserved is not None and materialized is not None:
+                    resume_note = (
+                        f"RESUMED RUN (from preserved job #{preserved.job_id}, bounded to "
+                        f"{RESUME_MAX_STEPS} steps):\n"
+                        f"Preserved candidate work is already checked out on branch "
+                        f"{target.branch} at commit {preserved.commit[:12]} "
+                        f"(uncommitted_diff_applied={materialized['applied_dirty_diff']}).\n"
+                        f"Start by inspecting `git status`, `git log -n 5 --oneline`, and "
+                        f"`git diff {base}..HEAD` instead of restarting from scratch. "
+                        "Complete remaining fixes/verification cleanly and report prepared.\n\n"
+                    )
+                    prompt = resume_note + prompt
+                if capability:
+                    prompt = capability + "\n" + prompt
+                output = self.runner.run(
+                    job,
+                    project,
+                    workspace,
+                    prompt,
+                    marker,
+                    signal,
+                    report_only=target.report_only,
+                    supervisor=self.supervisor,
+                    on_start=resources.attach,
+                    on_exit=resources.stop_processes if profile else resources.close,
+                    observation=self.observation,
+                    target_kind=target.kind,
+                    **({"max_steps": RESUME_MAX_STEPS} if resume_id is not None else {}),
+                    **({"test_capability": lease} if lease else {}),
+                    **({"managed_publication": True} if profile else {}),
+                    **({"execution_runtime": execution_runtime} if execution_runtime else {}),
                 )
-                if attempt is None:
-                    label = "Issue" if budget_resource.startswith("issue:") else "MR"
-                    raise RunRejected(f"{label} repair attempt budget exhausted")
-                details.update(
-                    {
-                        "repair_attempt": attempt,
-                        "repair_limit": self.settings.max_mr_attempts,
-                        "budget_resource": budget_resource,
-                    }
-                )
-            prompt = self.runner.prompt_for(
-                job,
-                target,
-                workspace,
-                base=base,
-                previous_repairs=details.get("previous_repairs", []),
-                **({"current_review": current_review} if current_review is not None else {}),
-                **({"execution_runtime": execution_runtime} if execution_runtime else {}),
-                **({"prefetched_context": prefetched_context} if prefetched_context else {}),
-                **(
-                    {"managed_publication": True, "repair_context": profile.briefing}
-                    if profile
-                    else {}
-                ),
-            )
-            if capability:
-                prompt = capability + "\n" + prompt
-            output = self.runner.run(
-                job,
-                project,
-                workspace,
-                prompt,
-                marker,
-                signal,
-                report_only=target.report_only,
-                supervisor=self.supervisor,
-                on_start=resources.attach,
-                on_exit=resources.stop_processes if profile else resources.close,
-                observation=self.observation,
-                target_kind=target.kind,
-                **({"test_capability": lease} if lease else {}),
-                **({"managed_publication": True} if profile else {}),
-                **({"execution_runtime": execution_runtime} if execution_runtime else {}),
-            )
             details.update(
                 {
                     **{
