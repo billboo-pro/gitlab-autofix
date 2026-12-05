@@ -842,6 +842,10 @@ class VerificationLease:
 
             def node_command(kind, path, *arguments):
                 selected = self._toolchain_binary(SimpleNamespace(kind=kind, path=path))
+                # model_environment() prepends the prepared toolchain bin directories to PATH.
+                # Using bare executable names keeps private state_dir paths out of agent shell
+                # commands so OpenCode's state_dir shell-deny boundary stays strict.
+                executable = Path(selected[0]).name
                 relative = (
                     PurePosixPath(path).relative_to(node_directory).as_posix()
                     if node_directory
@@ -851,19 +855,20 @@ class VerificationLease:
                     "(cd "
                     + (node_directory or ".")
                     + " && "
-                    + " ".join([*selected, *arguments, "./" + relative])
+                    + " ".join([executable, *arguments, "./" + relative])
                     + ")"
                 )
 
             for kind, path in sorted(self.checks):
                 if kind.startswith("go-"):
                     selected = self._toolchain_binary(SimpleNamespace(kind=kind, path=path))
+                    executable = Path(selected[0]).name
                     operation = {
                         "go-vet": "vet",
                         "go-build": "build",
                         "go-test": "test -json",
                     }[kind]
-                    command = " ".join([*selected, operation, "./..."])
+                    command = " ".join([executable, operation, "./..."])
                     commands.append("(cd " + path + " && " + command + ")")
                 elif kind == "jest":
                     commands.append(
@@ -872,9 +877,9 @@ class VerificationLease:
                 elif kind == "playwright":
                     commands.append(node_command(kind, path, "test"))
             return (
-                "The app supplied prepared verification toolchains. Do not install "
-                "dependencies or bootstrap package managers. No check pass is preclaimed. "
-                "Use only the approved focused commands from the clone root: "
+                "The app supplied prepared verification toolchains on PATH (go, jest, playwright). "
+                "Do not install dependencies or bootstrap package managers. No check pass is "
+                "preclaimed. Use only the approved focused commands from the clone root: "
                 + "; ".join(commands)
                 + ". The worker independently reruns required checks with a fresh owned "
                 "runtime after agent teardown."

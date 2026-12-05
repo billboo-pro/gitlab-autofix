@@ -814,8 +814,33 @@ def test_model_environment_supplies_go_and_node_and_instructions_do_not_swap_wor
 
     # Reading instructions before launching the agent must NOT rotate the worker node_modules view.
     instructions = lease.instructions
-    assert "go test -json ./..." in instructions
-    assert "--runTestsByPath ./src/app.test.tsx" in instructions
+    assert "(cd backend && go test -json ./...)" in instructions
+    assert "(cd frontend && jest --ci --runTestsByPath ./src/app.test.tsx)" in instructions
+    # Agent shell commands must not embed state_dir paths blocked by OpenCode's shell deny policy.
+    assert str(configured.state_dir) not in instructions
+    from fnmatch import fnmatchcase
+
+    from autofix.runner import Runner
+
+    cfg_path = Runner(configured)._config(
+        "autofix-radar-policy-check", configured.projects[123], managed_publication=True
+    )
+    try:
+        profile_cfg = json.loads(cfg_path.read_text())
+    finally:
+        cfg_path.unlink(missing_ok=True)
+    shell_denials = [
+        item["resource"].removeprefix("shell:")
+        for item in profile_cfg["policies"]
+        if item["action"] == "tool.use"
+        and item["effect"] == "deny"
+        and item["resource"].startswith("shell:")
+    ]
+    for cmd in (
+        "(cd backend && go test -json ./...)",
+        "(cd frontend && jest --ci --runTestsByPath ./src/app.test.tsx)",
+    ):
+        assert not any(fnmatchcase(cmd, pat) for pat in shell_denials), f"Policy blocked: {cmd}"
     assert lease.node_worker is None
     assert modules.stat().st_ino == agent_inode
 
