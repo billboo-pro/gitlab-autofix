@@ -228,7 +228,7 @@ wheels = [
 
 [[package]]
 name = "gitlab-autofix"
-version = "1.0.0rc24"
+version = "1.0.0rc25"
 source = { editable = "." }
 dependencies = [
     { name = "flask" },
