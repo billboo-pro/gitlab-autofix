@@ -99,7 +99,11 @@ class Worker:
                 )
             observations = None
             attribution = None
+            admitted_jobs = None
             need_failures = False
+            allow_review = bool(
+                getattr(self.settings, "review_remediation", False) and project.reviewer_user_ids
+            )
             if target.kind == "pipeline_repair":
                 need_failures = self.store.automation.requires_failed_jobs(
                     project.id
@@ -114,7 +118,7 @@ class Worker:
                         pipeline_id=job.event.pipeline_id,
                         expected_sha=job.event.sha,
                     )
-                    attribution.require_code_only()
+                    admitted_jobs = attribution.require_admitted_failures(allow_review=allow_review)
                     report["failure_attribution"] = asdict(attribution)
                 elif not self.offline and callable(getattr(self.api, "failed_jobs", None)):
                     assessment = classify_pipeline(self.api, project.id, job.event.pipeline_id)
@@ -129,7 +133,7 @@ class Worker:
                 job,
                 target,
                 intake_source=self.store.execution_intake(job.id),
-                failed_jobs=attribution.code_jobs if attribution else None,
+                failed_jobs=admitted_jobs,
             )
             if not self.store.bind_target(job, target):
                 if self._stopped(job):
@@ -142,6 +146,7 @@ class Worker:
                     target,
                     authorization,
                     observations,
+                    allow_review=allow_review,
                 )
             report.update(
                 {"report_only": target.report_only, "pipeline_current": target.pipeline_current}

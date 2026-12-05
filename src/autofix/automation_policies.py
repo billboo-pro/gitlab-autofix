@@ -11,7 +11,11 @@ from dataclasses import asdict, dataclass, replace
 from fnmatch import fnmatchcase
 from pathlib import Path, PurePosixPath
 
-from autofix.automation import is_deferred_ci_job, is_non_code_ci_job
+from autofix.automation import (
+    REVIEW_GATE_JOBS,
+    is_deferred_ci_job,
+    is_non_code_ci_job,
+)
 from autofix.config import project_owner_id
 from autofix.models import Identity, Job
 from autofix.repair_checks import (
@@ -182,13 +186,14 @@ class PolicyRule:
             if reporting or "mr_fix" not in events or "pipeline_repair" not in targets:
                 raise RepairError("Standing failure_jobs applies only to failed-MR repair rules")
             failure_jobs = _list(data["failure_jobs"], 32)
+            has_review_gate = any(name in REVIEW_GATE_JOBS for name in failure_jobs)
             if any(
                 len(name) > 255
                 or any(ord(char) < 32 or ord(char) == 127 for char in name)
-                or is_non_code_ci_job(name)
+                or (is_non_code_ci_job(name) and name not in REVIEW_GATE_JOBS)
                 or is_deferred_ci_job(name)
                 for name in failure_jobs
-            ):
+            ) or (has_review_gate and set(failure_jobs) != set(REVIEW_GATE_JOBS)):
                 raise RepairError(
                     "Standing failure_jobs cannot authorize non-code or deferred CI jobs"
                 )

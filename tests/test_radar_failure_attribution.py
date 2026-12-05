@@ -702,3 +702,37 @@ def test_banter_7718_and_radar_7971_policy_templates_coexist_under_rc19(settings
         ("frontend/**",),
         ("frontend/**",),
     ]
+
+    radar_review = catalog.authorize(
+        Job(2, "review", Event("mr_fix", 7971, 864, 870617, SHA, "fix/issue-300", "failed")),
+        ExecutionTarget(
+            7971,
+            "fix/issue-300",
+            "main",
+            "pipeline_repair",
+            SHA,
+            864,
+            "failed",
+            True,
+        ),
+        intake_source="manual",
+        failed_jobs=("ai-code-review",),
+    )
+    assert radar_review.rule_id == "mr-review-remediation"
+
+
+def test_review_remediation_opt_in_admits_ai_code_review_while_refusing_other_non_code_gates():
+    review_obs = {"jobs": [_job_row("ai-code-review")], "bridges": []}
+    attr = classify_pipeline_failures(review_obs, project_id=7971, pipeline_id=853179, expected_sha=SHA)
+    assert attr.require_admitted_failures(allow_review=True) == ("ai-code-review",)
+    with pytest.raises(AutomationError):
+        attr.require_admitted_failures(allow_review=False)
+
+    # Size-gate and scanners remain refused even with allow_review=True.
+    for blocked in ("ai-review:size-gate", "sast_check", "secret_detection"):
+        obs = {"jobs": [_job_row("ai-code-review"), _job_row(blocked)], "bridges": []}
+        blocked_attr = classify_pipeline_failures(obs, project_id=7971, pipeline_id=853179, expected_sha=SHA)
+        with pytest.raises(AutomationError) as exc:
+            blocked_attr.require_admitted_failures(allow_review=True)
+        assert exc.value.code == "unsupported_pipeline_failure"
+        assert blocked in str(exc.value)

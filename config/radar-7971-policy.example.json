@@ -104,6 +104,49 @@
         "radar-frontend:build-smoke",
         "radar-frontend:test:unit"
       ]
+    },
+    {
+      "id": "mr-review-remediation",
+      "intake_sources": ["manual"],
+      "event_classes": ["mr_fix"],
+      "target_classes": ["pipeline_repair"],
+      "target_branches": ["main"],
+      "source_branches": ["feat/*", "fix/*"],
+      "scope": "Operator-confirmed Radar ai-code-review CRITICAL/HIGH remediation within backend/frontend/docs. Docker, CI and environment files remain prohibited by the worker candidate guard.",
+      "allowed_changes": ["backend/**", "frontend/**", "docs/**"],
+      "checks": [
+        {
+          "kind": "go-vet",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 1,
+          "create": false,
+          "required_if_changed": ["backend/**"]
+        },
+        {
+          "kind": "go-test",
+          "path": "backend/services/radar/evaluator",
+          "minimum_cases": 10,
+          "create": false,
+          "required_if_changed": ["backend/**"]
+        },
+        {
+          "kind": "jest",
+          "path": "frontend/test/components/radar/shell/radar-shell-utils.test.ts",
+          "minimum_cases": 5,
+          "create": false,
+          "required_if_changed": ["frontend/**"]
+        },
+        {
+          "kind": "jest",
+          "path": "frontend/test/hooks/useListFilters.test.tsx",
+          "minimum_cases": 4,
+          "create": false,
+          "required_if_changed": ["frontend/**"]
+        }
+      ],
+      "human_gates": [],
+      "delivery": "worker_non_force_mr",
+      "failure_jobs": ["ai-code-review"]
     }
   ]
 }

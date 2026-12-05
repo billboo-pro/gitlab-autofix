@@ -161,6 +161,7 @@ class AutomationError(RuntimeError):
         self.code = code
 
 
+REVIEW_GATE_JOBS = frozenset({"ai-code-review"})
 NON_CODE_CI_JOBS = frozenset(
     {
         "ai-review:size-gate",
@@ -256,6 +257,42 @@ class PipelineFailureAttribution:
                 "unsupported_pipeline_failure",
                 "Failed CI job is outside qualified code repair coverage",
             )
+
+    def require_admitted_failures(self, *, allow_review: bool = False) -> tuple[str, ...]:
+        """Return admitted failed job names; allow ai-code-review only when explicitly enabled."""
+        if not allow_review:
+            self.require_code_only()
+            return self.code_jobs
+        if self.infra_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job failed on infrastructure rather than code ("
+                + ", ".join(self.infra_jobs)
+                + "); outside qualified code repair coverage",
+            )
+        review_jobs = tuple(name for name in self.non_code_jobs if name in REVIEW_GATE_JOBS)
+        other_non_code = tuple(name for name in self.non_code_jobs if name not in REVIEW_GATE_JOBS)
+        if other_non_code:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job is a non-code gate or scanner ("
+                + ", ".join(other_non_code)
+                + "); outside qualified code repair coverage",
+            )
+        if self.deferred_jobs:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job requires a deferred toolchain capability ("
+                + ", ".join(self.deferred_jobs)
+                + "); outside qualified code repair coverage",
+            )
+        admitted = self.code_jobs + review_jobs
+        if not admitted:
+            raise AutomationError(
+                "unsupported_pipeline_failure",
+                "Failed CI job is outside qualified code repair coverage",
+            )
+        return admitted
 
 
 def _validate_failed_row(row, *, pipeline_id, project_id, expected_sha):
@@ -855,7 +892,9 @@ class Automation:
                 if project_id is None or entry.get("project_id") == project_id
             )
 
-    def require_failed_jobs(self, job, target, authorization, observations):
+    def require_failed_jobs(
+        self, job, target, authorization, observations, *, allow_review: bool = False
+    ):
         """Missing/unknown CI failure classes never turn into unchecked agent launches."""
         with self.store.snapshot() as connection:
             self.require_execution(job, target, authorization=authorization, connection=connection)
@@ -892,9 +931,9 @@ class Automation:
             pipeline_id=job.event.pipeline_id,
             expected_sha=job.event.sha,
         )
-        attribution.require_code_only()
+        admitted = attribution.require_admitted_failures(allow_review=allow_review)
         for allowed in (scope_jobs, rule_jobs):
-            if allowed is not None and any(name not in allowed for name in attribution.code_jobs):
+            if allowed is not None and any(name not in allowed for name in admitted):
                 raise AutomationError(
                     "unsupported_pipeline_failure",
                     "Failed CI job is outside qualified code repair coverage",
