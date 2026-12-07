@@ -149,6 +149,8 @@ def materialize_preserved_candidate(
         )
     except WorkspaceError as exc:
         raise CandidateReplayError("Could not fetch preserved commit into fresh workspace") from exc
+    rebased = False
+    effective_commit = candidate.commit
     try:
         git(
             workspace,
@@ -159,21 +161,91 @@ def materialize_preserved_candidate(
             env=env,
             quiet=True,
         )
-    except WorkspaceError as exc:
-        raise CandidateReplayError(
-            "Preserved candidate is not based on the current authorized head; "
-            "branch may have advanced"
-        ) from exc
+        ancestor = True
+    except WorkspaceError:
+        ancestor = False
 
-    if candidate.commit != base:
+    if ancestor:
+        if candidate.commit != base:
+            try:
+                git(workspace, "merge", "--ff-only", candidate.commit, env=env, quiet=True)
+            except WorkspaceError as exc:
+                raise CandidateReplayError(
+                    "Could not fast-forward fresh workspace to candidate"
+                ) from exc
+        elif not allow_dirty:
+            raise CandidateReplayError(
+                "Preserved candidate has no commits ahead of authorized base"
+            )
+    else:
+        # For unpublished new-issue branches (issue_new), allow a clean conflict-free
+        # cherry-pick onto an advanced target branch (e.g. main moved while awaiting replay).
+        # Existing MR branches must never silently rebase over new remote commits.
+        target = candidate.report.get("execution_target")
+        orig_base = (
+            target.get("base_branch_sha", "")
+            if isinstance(target, dict) and target.get("kind") == "issue_new"
+            else ""
+        )
+        if not isinstance(orig_base, str) or not _SHA40.fullmatch(orig_base):
+            raise CandidateReplayError(
+                "Preserved candidate is not based on the current authorized head; "
+                "branch may have advanced"
+            )
         try:
-            git(workspace, "merge", "--ff-only", candidate.commit, env=env, quiet=True)
+            git(
+                workspace,
+                "merge-base",
+                "--is-ancestor",
+                orig_base,
+                candidate.commit,
+                env=env,
+                quiet=True,
+            )
         except WorkspaceError as exc:
             raise CandidateReplayError(
-                "Could not fast-forward fresh workspace to candidate"
+                "Preserved candidate is not based on the current authorized head; "
+                "branch may have advanced"
             ) from exc
-    elif not allow_dirty:
-        raise CandidateReplayError("Preserved candidate has no commits ahead of authorized base")
+        if candidate.commit == orig_base:
+            if not allow_dirty:
+                raise CandidateReplayError(
+                    "Preserved candidate has no commits ahead of authorized base"
+                )
+            effective_commit = base
+        else:
+            author_name = (
+                git(workspace, "log", "-1", "--format=%an", candidate.commit, env=env, quiet=True)
+                or "Autofix"
+            )
+            author_email = (
+                git(workspace, "log", "-1", "--format=%ae", candidate.commit, env=env, quiet=True)
+                or "autofix@local.invalid"
+            )
+            cp_env = {
+                **env,
+                "GIT_COMMITTER_NAME": author_name,
+                "GIT_COMMITTER_EMAIL": author_email,
+            }
+            try:
+                git(
+                    workspace,
+                    "cherry-pick",
+                    f"{orig_base}..{candidate.commit}",
+                    env=cp_env,
+                    quiet=True,
+                )
+            except WorkspaceError as exc:
+                try:
+                    git(workspace, "cherry-pick", "--abort", env=cp_env, quiet=True)
+                except WorkspaceError:
+                    pass
+                raise CandidateReplayError(
+                    "Preserved candidate conflicts with current authorized base; "
+                    "branch advanced"
+                ) from exc
+            effective_commit = git(workspace, "rev-parse", "HEAD", env=env, quiet=True)
+            rebased = True
 
     applied_dirty = False
     if allow_dirty and candidate.dirty:
@@ -200,14 +272,18 @@ def materialize_preserved_candidate(
             applied_dirty = True
     return {
         "source_job_id": candidate.job_id,
-        "candidate_commit": candidate.commit,
+        "candidate_commit": effective_commit,
+        "rebased_onto_base": rebased,
         "applied_dirty_diff": applied_dirty,
     }
 
 
-def synthesized_claim(candidate: PreservedCandidate, branch: str) -> AgentResult:
+def synthesized_claim(
+    candidate: PreservedCandidate, branch: str, *, commit: str | None = None
+) -> AgentResult:
     """Project preserved job narrative into an AgentResult for $0 replay publication."""
     report = candidate.report
+    resolved_commit = commit or candidate.commit
     attempted = report.get("attempted_solutions")
     solutions = (
         tuple(item for item in attempted[:10] if isinstance(item, str))
@@ -223,13 +299,13 @@ def synthesized_claim(candidate: PreservedCandidate, branch: str) -> AgentResult
         discussions=str(report.get("discussions") or ""),
         fix_applied=str(
             report.get("fix_applied")
-            or f"Verified and published preserved commit {candidate.commit[:12]}"
+            or f"Verified and published preserved commit {resolved_commit[:12]}"
         ),
         verification=str(
             report.get("verification")
             or f"Replayed from job #{candidate.job_id}; worker checks authoritative"
         ),
         branch=branch,
-        commit=candidate.commit,
+        commit=resolved_commit,
         attempted_solutions=solutions,
     )

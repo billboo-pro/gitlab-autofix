@@ -54,44 +54,85 @@ def assistant_text(output: str) -> str:
     return "\n".join(parts) if json_seen else output
 
 
-def parse_result(output: str, secrets: tuple[str, ...] = ()) -> AgentResult:
-    matches = re.findall(
-        r"<autofix_result>\s*(.*?)\s*</autofix_result>", assistant_text(output), flags=re.DOTALL
+_VALID_OUTCOMES = frozenset(
+    {"published", "prepared", "reported", "needs_human", "not_a_code_issue"}
+)
+_SUMMARY_FIELDS = ("root_cause", "discussions", "fix_applied", "verification", "branch", "commit")
+
+
+def _build_agent_result(result: object, secrets: tuple[str, ...]) -> AgentResult:
+    if not isinstance(result, dict) or result.get("outcome") not in _VALID_OUTCOMES:
+        raise ValueError("invalid outcome")
+    fields = {}
+    for field in _SUMMARY_FIELDS:
+        value = result.get(field, "")
+        if not isinstance(value, str):
+            raise ValueError(f"invalid {field}")
+        fields[field] = summary_text(value, 1500, secrets)
+    solutions = result.get("attempted_solutions", [])
+    if not isinstance(solutions, list) or any(not isinstance(item, str) for item in solutions):
+        raise ValueError("invalid attempted_solutions")
+    fields["attempted_solutions"] = tuple(
+        summary_text(item, 1500, secrets) for item in solutions[:10]
     )
-    if not matches:
-        raise AgentError("Agent finished but its structured summary is missing")
-    try:
-        result = json.loads(matches[-1])
-        if not isinstance(result, dict) or result["outcome"] not in {
-            "published",
-            "prepared",
-            "reported",
-            "needs_human",
-            "not_a_code_issue",
-        }:
-            raise ValueError("invalid outcome")
-        fields = {}
-        for field in (
-            "root_cause",
-            "discussions",
-            "fix_applied",
-            "verification",
-            "branch",
-            "commit",
+    return AgentResult(outcome=result["outcome"], **fields)
+
+
+def parse_result(output: str, secrets: tuple[str, ...] = ()) -> AgentResult:
+    text = assistant_text(output)
+    matches = re.findall(r"<autofix_result>\s*(.*?)\s*</autofix_result>", text, flags=re.DOTALL)
+    if matches:
+        try:
+            return _build_agent_result(json.loads(matches[-1]), secrets)
+        except (KeyError, ValueError, TypeError) as exc:
+            raise AgentError("Agent finished but its structured summary is invalid") from exc
+    # Safe fallback for models that emit the structured summary in a ```json code fence
+    # instead of <autofix_result> tags (still restricted to assistant_text, never tool echoes).
+    fenced = re.findall(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    for raw in reversed(fenced):
+        try:
+            candidate = json.loads(raw)
+        except ValueError:
+            continue
+        if (
+            isinstance(candidate, dict)
+            and candidate.get("outcome") in _VALID_OUTCOMES
+            and any(field in candidate for field in _SUMMARY_FIELDS)
         ):
-            value = result.get(field, "")
-            if not isinstance(value, str):
-                raise ValueError(f"invalid {field}")
-            fields[field] = summary_text(value, 1500, secrets)
-        solutions = result.get("attempted_solutions", [])
-        if not isinstance(solutions, list) or any(not isinstance(item, str) for item in solutions):
-            raise ValueError("invalid attempted_solutions")
-        fields["attempted_solutions"] = tuple(
-            summary_text(item, 1500, secrets) for item in solutions[:10]
-        )
-        return AgentResult(outcome=result["outcome"], **fields)
-    except (KeyError, ValueError, TypeError) as exc:
-        raise AgentError("Agent finished but its structured summary is invalid") from exc
+            try:
+                return _build_agent_result(candidate, secrets)
+            except (KeyError, ValueError, TypeError) as exc:
+                raise AgentError("Agent finished but its structured summary is invalid") from exc
+    raise AgentError("Agent finished but its structured summary is missing")
+
+
+def opencode_error_summary(output: str, secrets: tuple[str, ...] = ()) -> str:
+    """Extract a bounded, redacted summary from the last OpenCode type=='error' JSONL event."""
+    last_error = None
+    for line in output.splitlines():
+        if '"error"' not in line:
+            continue
+        try:
+            event = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(event, dict) and event.get("type") == "error":
+            last_error = event.get("error")
+    if last_error is None:
+        return ""
+    if isinstance(last_error, dict):
+        err_type = last_error.get("type")
+        status = last_error.get("status")
+        message = last_error.get("message")
+        parts = []
+        if isinstance(err_type, str) and err_type and err_type != "unknown":
+            parts.append(err_type)
+        if type(status) is int:
+            parts.append(f"HTTP {status}")
+        prefix = f"{' '.join(parts)}: " if parts else ""
+        detail = message if isinstance(message, str) and message else json.dumps(last_error)
+        return summary_text(prefix + detail, 400, secrets)
+    return summary_text(str(last_error), 400, secrets)
 
 
 @dataclass(frozen=True)
@@ -678,6 +719,13 @@ class Runner:
                 server["environment"]["GITLAB_TOOLS"] = individual_tools
             else:
                 server["environment"].pop("GITLAB_TOOLS", None)
+        for tool_name in ("question", "subagent", "websearch", "webfetch"):
+            content.setdefault("permissions", []).append(
+                {"action": tool_name, "resource": "*", "effect": "deny"}
+            )
+            content.setdefault("policies", []).append(
+                {"action": "tool.use", "resource": f"{tool_name}:*", "effect": "deny"}
+            )
         for boundary in (
             self.settings.root,
             self.settings.state_dir,
@@ -879,6 +927,12 @@ class Runner:
             if result.cancelled:
                 raise AgentError("Agent stopped because the service is shutting down")
             if result.returncode:
+                error_detail = opencode_error_summary(result.output, secrets)
+                if error_detail:
+                    raise AgentError(
+                        f"OpenCode exited with code {result.returncode}: {error_detail}",
+                        {"opencode_error": error_detail},
+                    )
                 raise AgentError(
                     f"OpenCode exited with code {result.returncode}; inspect the private job log"
                 )

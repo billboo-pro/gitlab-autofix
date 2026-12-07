@@ -342,7 +342,11 @@ class AgentRuns:
             if replay_id is not None:
                 # $0 LLM replay: skip agent launch and run independent worker checks + delivery.
                 replay_log = self.settings.state_dir / "logs" / f"job-{job.id}-replay.log"
-                summary = synthesized_claim(preserved, target.branch)
+                summary = synthesized_claim(
+                    preserved,
+                    target.branch,
+                    commit=(materialized or {}).get("candidate_commit"),
+                )
                 output = RunResult(summary, 0, replay_log, usage=None)
             else:
                 if not target.report_only and (not profile or profile.needs_postgres):

@@ -258,3 +258,57 @@ def test_cli_parses_replay_candidate_and_resume_from_job():
     assert a1.command == "replay-candidate" and a1.job_id == 42
     a2 = p.parse_args(["run", "issue", "10", "--resume-from-job", "42"])
     assert a2.command == "run" and a2.kind == "issue" and a2.iid == 10 and a2.resume_from_job == 42
+
+
+def test_issue_new_replay_cleanly_cherry_picks_when_main_advances(settings, store, tmp_path):
+    """When main advances with an unrelated commit after a failed issue_new job,
+    $0 replay cleanly cherry-picks the preserved commit onto new main and publishes."""
+    with policy_worker(settings, store, tmp_path, kind="issue_new") as fixture:
+        original_deliver = fixture.worker.publication.deliver
+        fixture.worker.publication.deliver = lambda *_a, **_kw: (_ for _ in ()).throw(
+            RuntimeError("Transient failure before publish")
+        )
+        first = claim_manual(fixture, key="orig-before-main-advance")
+        fixture.worker.process(first, 1)
+        assert store.report(first.id)["outcome"] == "needs_human"
+
+        # Advance main on remote with an unrelated commit.
+        adv = tmp_path / "advance-main"
+        env = {
+            **safe_environment(),
+            "GIT_AUTHOR_NAME": "Other",
+            "GIT_AUTHOR_EMAIL": "other@example.com",
+            "GIT_COMMITTER_NAME": "Other",
+            "GIT_COMMITTER_EMAIL": "other@example.com",
+        }
+        git(tmp_path, "clone", str(fixture.api.remote), str(adv), env=env)
+        (adv / "README.md").write_text("unrelated main advance\n")
+        git(adv, "add", "README.md", env=env)
+        git(adv, "commit", "-m", "docs: advance main", env=env)
+        new_main = git(adv, "rev-parse", "HEAD", env=env)
+        git(adv, "push", "origin", "main", env=env)
+
+        # Now replay with LLM forbidden — cherry-picks cleanly onto new_main and publishes!
+        fixture.worker.publication.deliver = original_deliver
+        fixture.runs.runner.run = lambda *_a, **_kw: (_ for _ in ()).throw(
+            AssertionError("LLM must not run during $0 replay")
+        )
+        controls = OperatorControls(fixture.settings, store, fixture.api)
+        receipt = controls.apply(
+            "replay_candidate",
+            {"job_id": first.id},
+            key="replay-after-main-advance",
+            actor=local_actor(),
+        )
+        assert receipt.status == 202
+        job2 = store.claim()
+        assert job2 is not None and job2.id == receipt.body["job_id"]
+        fixture.worker.process(job2, 1)
+        report2 = store.report(job2.id)
+        assert report2["outcome"] == "published", report2.get("reason")
+        assert report2["replay_candidate"]["rebased_onto_base"] is True
+        published_commit = report2["publication"]["commit"]
+        assert (
+            git(fixture.api.remote, "rev-parse", f"{published_commit}^", env=safe_environment())
+            == new_main
+        )
