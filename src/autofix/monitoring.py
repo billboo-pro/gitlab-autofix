@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from autofix.candidate_replay import CandidateReplayError, inspect_preserved_candidate
 from autofix.config import project_owner_id
 from autofix.evidence import EXTENSIONS, MAX_ARTIFACT_BYTES, ArtifactContent, open_owned
-from autofix.models import Event
+from autofix.models import ALLOWED_TARGET_BRANCHES, Event
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.targets import ExecutionTarget
 
@@ -963,6 +963,9 @@ class MonitoringQueries:
                 "pipeline_status": self._text(event.get("pipeline_status"), 64) or None,
                 "pipeline_sha": self._text(event.get("sha"), 128) or None,
                 "branch": self._text(event.get("branch"), 2048) or None,
+                "target_branch": event.get("target_branch")
+                if event.get("target_branch") in ALLOWED_TARGET_BRANCHES
+                else None,
                 "receipt_id": row["receipt_id"],
                 "action_id": row["action_id"],
             },

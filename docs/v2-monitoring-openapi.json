@@ -339,11 +339,16 @@
         "description": "Assigned fixing model, independent of whether inference executed. Inherited replay can retain unknown attribution. Historical observed models have no synthesized queue timestamp.",
         "properties": {"model": {"anyOf": [{"$ref": "#/components/schemas/ModelReference"}, {"type": "null"}]}, "name": {"type": ["string", "null"], "maxLength": 256}, "source": {"type": "string", "enum": ["default", "explicit", "inherited", "observed"]}, "source_job_id": {"$ref": "#/components/schemas/NullableId"}, "selected_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
       },
+      "TargetBranch": {
+        "type": "string",
+        "enum": ["main", "staging"],
+        "description": "Requested MR target branch for issue work (default: main). Rejected for merge_request starts."
+      },
       "StartInput": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
-        "description": "Requested Resource and optional fresh-job fixing model. Does not specify the resolved Execution Target or override backend authorization. Continuations inherit their source model and refuse any model override.",
-        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}, "model": {"$ref": "#/components/schemas/ModelReference"}, "resume_from_job_id": {"$ref": "#/components/schemas/IntegerId", "description": "Optional preserved needs_human/canceled job ID for the same resource to seed a bounded 60-step follow-up run with its original fixing model."}},
-        "allOf": [{"not": {"required": ["model", "resume_from_job_id"]}}]
+        "description": "Requested Resource, optional fresh-job fixing model and optional issue target branch (main or staging). Does not specify the resolved Execution Target or override backend authorization. Continuations inherit their source model and target branch and refuse overrides.",
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}, "model": {"$ref": "#/components/schemas/ModelReference"}, "target_branch": {"$ref": "#/components/schemas/TargetBranch"}, "resume_from_job_id": {"$ref": "#/components/schemas/IntegerId", "description": "Optional preserved needs_human/canceled job ID for the same resource to seed a bounded 60-step follow-up run with its original fixing model."}},
+        "allOf": [{"not": {"required": ["model", "resume_from_job_id"]}}, {"not": {"required": ["target_branch", "resume_from_job_id"]}}]
       },
       "LoginInput": {
         "type": "object", "additionalProperties": false, "required": ["username", "password"],
@@ -435,7 +440,7 @@
       "Trigger": {
         "type": "object", "additionalProperties": false, "required": ["origin", "kind", "pipeline_id", "pipeline_status", "pipeline_sha", "branch", "receipt_id", "action_id"],
         "description": "Normalized original trigger, not the raw webhook or resolved work revision",
-        "properties": {"origin": {"type": "string", "enum": ["webhook", "manual", "unknown"]}, "kind": {"type": "string", "enum": ["issue", "pipeline", "unknown"]}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"}, "pipeline_status": {"type": ["string", "null"], "maxLength": 64}, "pipeline_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "receipt_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}, "action_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}}
+        "properties": {"origin": {"type": "string", "enum": ["webhook", "manual", "unknown"]}, "kind": {"type": "string", "enum": ["issue", "pipeline", "unknown"]}, "pipeline_id": {"$ref": "#/components/schemas/NullableId"}, "pipeline_status": {"type": ["string", "null"], "maxLength": 64}, "pipeline_sha": {"$ref": "#/components/schemas/NullableRevision"}, "branch": {"type": ["string", "null"], "maxLength": 2048}, "target_branch": {"anyOf": [{"$ref": "#/components/schemas/TargetBranch"}, {"type": "null"}]}, "receipt_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}, "action_id": {"anyOf": [{"$ref": "#/components/schemas/OpaqueId"}, {"type": "null"}]}}
       },
       "ExecutionTarget": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "merge_request_iid", "source_branch", "target_branch", "source_revision", "work_kind", "observed_at"],

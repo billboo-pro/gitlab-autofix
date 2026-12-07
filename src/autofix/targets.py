@@ -4,7 +4,7 @@ import re
 from dataclasses import asdict, dataclass
 from typing import Literal
 
-from autofix.gitlab import GitLab
+from autofix.gitlab import GitLab, GitLabError
 from autofix.models import Identity, Job, Project
 from autofix.rules import issue_ready
 
@@ -156,11 +156,20 @@ class TargetResolver:
                 return TargetDecision(
                     outcome="needs_human", reason="The selected existing MR is no longer eligible"
                 )
+            mr_target = mr.get("target_branch", project.default_branch)
+            if event.target_branch and mr_target != event.target_branch:
+                return TargetDecision(
+                    outcome="needs_human",
+                    reason=(
+                        f"Existing open MR !{mr['iid']} targets '{mr_target}', "
+                        f"not requested '{event.target_branch}'"
+                    ),
+                )
             return TargetDecision(
                 ExecutionTarget(
                     project.id,
                     mr["source_branch"],
-                    mr.get("target_branch", project.default_branch),
+                    mr_target,
                     "issue_existing",
                     (mr.get("diff_refs") or {}).get("head_sha") or mr.get("sha", ""),
                     int(mr["iid"]),
@@ -171,7 +180,16 @@ class TargetResolver:
                 outcome="needs_human",
                 reason="Issue branch exists without an unambiguous eligible MR; refusing overwrite",
             )
-        base = self.api.branch(project.id, project.default_branch).get("commit", {}).get("id", "")
+        desired_target = event.target_branch or project.default_branch
+        try:
+            base = self.api.branch(project.id, desired_target).get("commit", {}).get("id", "")
+        except GitLabError as exc:
+            if exc.status == 404:
+                return TargetDecision(
+                    outcome="needs_human",
+                    reason=f"Requested target branch '{desired_target}' does not exist in GitLab",
+                )
+            raise
         if not isinstance(base, str) or not re.fullmatch(r"[a-f0-9]{40}", base):
             return TargetDecision(
                 outcome="needs_human",
@@ -181,7 +199,7 @@ class TargetResolver:
             ExecutionTarget(
                 project.id,
                 event.branch,
-                project.default_branch,
+                desired_target,
                 "issue_new",
                 base_branch_sha=base,
                 source_branch_exists=False,

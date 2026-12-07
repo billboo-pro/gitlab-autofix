@@ -76,7 +76,9 @@ class Worker:
                 target = ExecutionTarget(
                     project.id,
                     job.event.branch,
-                    project.default_branch,
+                    (job.event.target_branch or project.default_branch)
+                    if job.event.kind == "issue_fix"
+                    else project.default_branch,
                     "issue_new"
                     if job.event.kind == "issue_fix"
                     else (

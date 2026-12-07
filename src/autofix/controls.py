@@ -20,8 +20,9 @@ from autofix.browser_auth import BrowserAuthentication, BrowserSession
 from autofix.candidate_replay import CandidateReplayError, inspect_preserved_candidate
 from autofix.config import project_issue_label, project_owner_id
 from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
+from autofix.gitlab import GitLabError
 from autofix.model_selection import model_reference
-from autofix.models import Event, Identity, Job
+from autofix.models import ALLOWED_TARGET_BRANCHES, Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope, tagged_pids
 from autofix.ready_issues import ReadyIssues
@@ -155,6 +156,8 @@ class OperatorControls:
                 for extra in (
                     set(),
                     {"model"},
+                    {"target_branch"},
+                    {"model", "target_branch"},
                     {"resume_from_job_id"},
                     {"model", "resume_from_job_id"},
                 )
@@ -180,10 +183,34 @@ class OperatorControls:
             or any(
                 type(data.get(name)) is not int or not 1 <= data[name] < 2**63
                 for name in matched_keys
-                - {"resource_type", "runtime_id", "enabled", "epoch", "model", "revision"}
+                - {
+                    "resource_type",
+                    "runtime_id",
+                    "enabled",
+                    "epoch",
+                    "model",
+                    "revision",
+                    "target_branch",
+                }
             )
         ):
             raise APIError(422, "invalid_fields", "Supply only configured resource identifiers.")
+        if "target_branch" in data:
+            if data.get("resource_type") != "issue":
+                raise APIError(
+                    422,
+                    "invalid_fields",
+                    "Target branch selection is only supported for issues, not merge requests.",
+                )
+            if (
+                not isinstance(data["target_branch"], str)
+                or data["target_branch"] not in ALLOWED_TARGET_BRANCHES
+            ):
+                raise APIError(
+                    422,
+                    "invalid_fields",
+                    "Choose a supported target branch: main or staging.",
+                )
         if "model" in data:
             model_reference(data["model"])
         if kind == "set_default_model":
@@ -428,7 +455,56 @@ class OperatorControls:
                             "issue_blocked",
                             "The issue is blocked by open prerequisites.",
                         )
-            return Event("issue_fix", project_id, iid, branch=f"fix/issue-{iid}")
+            target_branch = data.get("target_branch") or ""
+            if (
+                target_branch
+                and self.api is not None
+                and callable(getattr(self.api, "branch", None))
+            ):
+                try:
+                    self.api.branch(project_id, target_branch)
+                except GitLabError as exc:
+                    if exc.status == 404:
+                        raise APIError(
+                            409,
+                            "target_branch_not_found",
+                            f"Target branch '{target_branch}' does not exist in GitLab.",
+                        ) from None
+                    raise APIError(
+                        503,
+                        "dependency_unavailable",
+                        "Target branch availability is temporarily unavailable.",
+                    ) from None
+                except Exception:
+                    raise APIError(
+                        503,
+                        "dependency_unavailable",
+                        "Target branch availability is temporarily unavailable.",
+                    ) from None
+            event = Event(
+                "issue_fix",
+                project_id,
+                iid,
+                branch=f"fix/issue-{iid}",
+                target_branch=target_branch,
+            )
+            if target_branch:
+                from autofix.targets import ExecutionTarget
+
+                preview = ExecutionTarget(
+                    project_id,
+                    event.branch,
+                    target_branch,
+                    "issue_new",
+                    issue_iid=iid,
+                )
+                if not self.store.automation.covers_target(event, preview):
+                    raise APIError(
+                        409,
+                        "policy_not_covered",
+                        f"Standing policy does not allow target branch '{target_branch}'.",
+                    )
+            return event
         if self.api is None:
             raise APIError(
                 503, "dependency_unavailable", "MR pipeline selection is temporarily unavailable."
@@ -1068,6 +1144,7 @@ class OperatorControls:
                             sha=candidate.event.sha,
                             branch=candidate.event.branch,
                             pipeline_status=candidate.event.pipeline_status,
+                            target_branch=candidate.event.target_branch,
                             replay_from_job_id=candidate.job_id,
                         )
                         busy = self.store.active_for_resource(connection, replay_event.resource)
@@ -1241,6 +1318,7 @@ class OperatorControls:
                                 sha=event.sha,
                                 branch=event.branch,
                                 pipeline_status=event.pipeline_status,
+                                target_branch=candidate.event.target_branch,
                                 resume_from_job_id=candidate.job_id,
                             )
                 busy = self._busy(connection, data)

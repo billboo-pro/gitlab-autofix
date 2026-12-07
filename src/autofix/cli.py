@@ -62,6 +62,11 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument("--project", type=int)
     run.add_argument("--idempotency-key")
     run.add_argument(
+        "--target-branch",
+        choices=("main", "staging"),
+        help="Target MR branch for issue runs (main or staging; default: main)",
+    )
+    run.add_argument(
         "--resume-from-job",
         type=int,
         help="Resume a preserved needs_human/canceled job workspace with a bounded 60-step run",
@@ -631,6 +636,12 @@ def dispatch(settings: Settings, args) -> None:
             raise ConfigError("--once is restricted to supervised MR runs")
         if args.once and args.resume_from_job is not None:
             raise ConfigError("--resume-from-job is for queue-only starts, not --once execution")
+        if args.target_branch is not None and args.kind != "issue":
+            raise ConfigError(
+                "--target-branch is only supported for issue runs, not merge requests"
+            )
+        if args.target_branch is not None and args.resume_from_job is not None:
+            raise ConfigError("--target-branch cannot be combined with --resume-from-job")
         if args.resume_from_job is not None and args.resume_from_job < 1:
             raise ConfigError("--resume-from-job must be a positive job ID")
         project = project_for(settings, args.project)
@@ -638,13 +649,17 @@ def dispatch(settings: Settings, args) -> None:
             if not service_running(settings):
                 raise ConfigError("Queue-only starts require the existing service to be running")
             controls = OperatorControls(
-                settings, store, api_for(settings) if args.kind == "mr" else None
+                settings,
+                store,
+                api_for(settings) if (args.kind == "mr" or args.target_branch) else None,
             )
             payload = {
                 "project_id": project.id,
                 "resource_type": "issue" if args.kind == "issue" else "merge_request",
                 "resource_iid": args.iid,
             }
+            if args.target_branch is not None:
+                payload["target_branch"] = args.target_branch
             if args.resume_from_job is not None:
                 payload["resume_from_job_id"] = args.resume_from_job
             reply = controls.apply(

@@ -12,6 +12,7 @@ class Identity:
 
 
 DEFAULT_ISSUE_LABEL = "ready-for-agent"
+ALLOWED_TARGET_BRANCHES = ("main", "staging")
 
 
 @dataclass(frozen=True)
@@ -37,6 +38,7 @@ class Event:
     sha: str = ""
     branch: str = ""
     pipeline_status: str = ""
+    target_branch: str = ""
     replay_from_job_id: int | None = None
     resume_from_job_id: int | None = None
 
@@ -61,6 +63,8 @@ class Event:
 
     def to_dict(self) -> dict:
         data = asdict(self)
+        if not data.get("target_branch"):
+            data.pop("target_branch", None)
         if data.get("replay_from_job_id") is None:
             data.pop("replay_from_job_id", None)
         if data.get("resume_from_job_id") is None:
