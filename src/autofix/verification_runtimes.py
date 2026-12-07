@@ -41,6 +41,7 @@ TOOLCHAIN_FIELDS = {
     "network_allowlist",
     "runtime",
 }
+TOOLCHAIN_OPTIONAL_FIELDS = {"allowed_lock_sha256", "allowed_config_sha256"}
 TOOLCHAIN_ENTRY_NAMES = {"go": "go", "node": "node", "python": "python3"}
 
 
@@ -265,7 +266,9 @@ class _Toolchain:
     def __init__(self, parent, name, descriptor):
         if name not in TOOLCHAIN_VERSIONS:
             raise VerificationRuntimeError("Unsupported prepared toolchain")
-        if not isinstance(descriptor, dict) or set(descriptor) != TOOLCHAIN_FIELDS:
+        if not isinstance(descriptor, dict) or not (
+            TOOLCHAIN_FIELDS <= set(descriptor) <= TOOLCHAIN_FIELDS | TOOLCHAIN_OPTIONAL_FIELDS
+        ):
             raise VerificationRuntimeError("Invalid prepared toolchain descriptor")
         if not isinstance(descriptor["version"], str) or not TOOLCHAIN_VERSIONS[name].fullmatch(
             descriptor["version"]
@@ -274,6 +277,23 @@ class _Toolchain:
         for field in ("lock_sha256", "config_sha256"):
             if not isinstance(descriptor[field], str) or not HASH.fullmatch(descriptor[field]):
                 raise VerificationRuntimeError("Invalid prepared toolchain input digest")
+        extra_digests: dict[str, tuple[str, ...]] = {}
+        for opt_field in ("allowed_lock_sha256", "allowed_config_sha256"):
+            raw_extra = descriptor.get(opt_field)
+            if raw_extra is None:
+                extra_digests[opt_field] = ()
+            else:
+                if (
+                    not isinstance(raw_extra, list)
+                    or not 1 <= len(raw_extra) <= 16
+                    or any(
+                        not isinstance(item, str) or not HASH.fullmatch(item)
+                        for item in raw_extra
+                    )
+                    or len(set(raw_extra)) != len(raw_extra)
+                ):
+                    raise VerificationRuntimeError("Invalid prepared toolchain input digest list")
+                extra_digests[opt_field] = tuple(raw_extra)
         inputs = (descriptor["lock_file"], descriptor["config_file"])
         if (
             not all(isinstance(value, str) and value for value in inputs)
@@ -306,6 +326,12 @@ class _Toolchain:
         self.version = descriptor["version"]
         self.lock_sha256 = descriptor["lock_sha256"]
         self.config_sha256 = descriptor["config_sha256"]
+        self.allowed_lock_sha256 = frozenset(
+            {self.lock_sha256, *extra_digests["allowed_lock_sha256"]}
+        )
+        self.allowed_config_sha256 = frozenset(
+            {self.config_sha256, *extra_digests["allowed_config_sha256"]}
+        )
         self.lock_file = inputs[0]
         self.config_file = inputs[1]
         self.offline_cache = cache
@@ -523,14 +549,19 @@ class VerificationRuntimes:
                 name: _Toolchain(Path(path).parent, name, descriptors[name])
                 for name in sorted(needed)
             }
+            observed_inputs: dict[str, str] = {}
             for toolchain in toolchains.values():
+                observed_lock = _hash(workspace / toolchain.lock_file)
+                observed_config = _hash(workspace / toolchain.config_file)
                 if (
-                    _hash(workspace / toolchain.lock_file) != toolchain.lock_sha256
-                    or _hash(workspace / toolchain.config_file) != toolchain.config_sha256
+                    observed_lock not in toolchain.allowed_lock_sha256
+                    or observed_config not in toolchain.allowed_config_sha256
                 ):
                     raise VerificationRuntimeError(
                         "Workspace lock/config differs from the prepared toolchain"
                     )
+                observed_inputs[toolchain.lock_file] = observed_lock
+                observed_inputs[toolchain.config_file] = observed_config
                 toolchain.verify()
             dependencies = {
                 name: _Bundle(Path(path).parent, descriptor["runtime"], name)
@@ -586,14 +617,7 @@ class VerificationRuntimes:
                 None,
                 marker,
                 profile.checks,
-                {
-                    toolchain.lock_file: toolchain.lock_sha256
-                    for toolchain in toolchains.values()
-                }
-                | {
-                    toolchain.config_file: toolchain.config_sha256
-                    for toolchain in toolchains.values()
-                },
+                observed_inputs,
                 toolchains=toolchains,
                 toolchain_roots=materialized,
                 dependencies=dependencies,

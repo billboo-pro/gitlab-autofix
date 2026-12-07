@@ -848,3 +848,50 @@ def test_model_environment_supplies_go_and_node_and_instructions_do_not_swap_wor
     lease.toolchain_command(SimpleNamespace(kind="jest", path="frontend/src/app.test.tsx"))
     assert lease.node_worker is not None
     assert modules.stat().st_ino != agent_inode
+
+
+def test_prepared_toolchain_supports_multi_branch_allowed_config_digests_and_pins_observed_hash(
+    settings, tmp_path
+):
+    import hashlib
+
+    from autofix.verification_runtimes import VerificationRuntimeError, VerificationRuntimes
+
+    configured, workspace = prepared_toolchains(
+        settings, tmp_path, include_dependencies=False, go_dir="backend", node_dir="frontend"
+    )
+    main_go_mod = (workspace / "backend/go.mod").read_bytes()
+    staging_go_mod = main_go_mod + b"\n// staging branch direct require\n"
+    staging_sha = hashlib.sha256(staging_go_mod).hexdigest()
+
+    descriptor = json.loads(configured.execution_runtime_file.read_text())
+    descriptor["projects"]["123"]["toolchains"]["go"]["allowed_config_sha256"] = [staging_sha]
+    configured.execution_runtime_file.write_text(json.dumps(descriptor))
+
+    profile = SimpleNamespace(checks=(SimpleNamespace(kind="go-test", path="backend"),))
+
+    # 1. Primary (main) config hash is accepted.
+    lease_main = VerificationRuntimes(configured).prepare(
+        configured.projects[123], profile, workspace, "autofix-" + "4" * 32
+    )
+    lease_main.verify()
+    lease_main.close()
+
+    # 2. Secondary (staging) config hash is accepted and pinned against post-prep mutation.
+    (workspace / "backend/go.mod").write_bytes(staging_go_mod)
+    lease_staging = VerificationRuntimes(configured).prepare(
+        configured.projects[123], profile, workspace, "autofix-" + "5" * 32
+    )
+    lease_staging.verify()
+    # Mutating go.mod after preparation (even back to main's hash!) must fail verify().
+    (workspace / "backend/go.mod").write_bytes(main_go_mod)
+    with pytest.raises(VerificationRuntimeError, match="changed after preparation"):
+        lease_staging.verify()
+    lease_staging.close()
+
+    # 3. Any unapproved config hash is still rejected at prepare().
+    (workspace / "backend/go.mod").write_bytes(b"module unapproved\n")
+    with pytest.raises(VerificationRuntimeError, match="differs from the prepared toolchain"):
+        VerificationRuntimes(configured).prepare(
+            configured.projects[123], profile, workspace, "autofix-" + "6" * 32
+        )
