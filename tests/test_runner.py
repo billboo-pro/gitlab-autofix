@@ -280,9 +280,13 @@ def test_usage_tracker_aggregates_streamed_step_finish_events_across_chunks():
     lines = "\n".join(
         [
             json.dumps({"type": "text", "part": {"text": "working"}}),
-            _step_finish(0.0367764, inp=100, out=195, reasoning=278, cache_read=512, cache_write=15872),
+            _step_finish(
+                0.0367764, inp=100, out=195, reasoning=278, cache_read=512, cache_write=15872
+            ),
             "not valid json",
-            _step_finish(0.0501216, inp=184, out=171, reasoning=693, cache_read=203008, cache_write=256),
+            _step_finish(
+                0.0501216, inp=184, out=171, reasoning=693, cache_read=203008, cache_write=256
+            ),
         ]
     ).encode()
     tracker = UsageTracker(model="litellm/tencent-kimi-k3.1-pro")
@@ -325,6 +329,9 @@ def test_parse_usage_never_treats_missing_or_unpriced_usage_as_zero_usd():
 def test_runner_records_usage_on_success_and_error(settings, store, tmp_path):
     from contextlib import nullcontext
 
+    from automation_helpers import active_store
+    from model_selection_helpers import FixtureCatalogSource
+
     class FakeAutomation:
         def require_execution(self, job):
             return None
@@ -342,11 +349,20 @@ print(json.dumps({"type": "text", "part": {"text": '<autofix_result>{"outcome":"
 """
     )
     wrapper = tmp_path / "opencode-bin"
-    wrapper.write_text(f"#!/bin/sh\nexec {sys.executable} {script} \"$@\"\n")
+    wrapper.write_text(f'#!/bin/sh\nexec {sys.executable} {script} "$@"\n')
     wrapper.chmod(0o755)
     cfg = replace(settings, opencode_bin=str(wrapper), model="litellm/test-model")
-    runner = Runner(cfg, automation=FakeAutomation())
-    job = Job(1, "fixture", Event("issue_fix", 123, 10, branch="fix/issue-10"))
+    store.model_selection.refresh(
+        json.loads(cfg.opencode_config.read_text()), FixtureCatalogSource("test-model")
+    )
+    with active_store(store):
+        store.enqueue(
+            Event("issue_fix", 123, 10, branch="fix/issue-10"),
+            "fixture",
+            model="litellm/test-model",
+        )
+        job = store.claim()
+    runner = Runner(cfg, automation=FakeAutomation(), models=store.model_selection)
 
     ok = runner.run(
         job,

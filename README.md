@@ -9,6 +9,12 @@ An opt-in, authenticated **local monitoring backend** runs on a separate loopbac
 It never adds dashboard routes to the public webhook listener. Its frontend is separate.
 See [local monitoring setup and integration](docs/monitoring-setup.md).
 
+**Source feature: fixing-model selection.** Settings saves one shared default;
+fresh issue/MR queue forms can override it, while queued/continued jobs retain their
+original model. Summarization stays separate. See
+[implementation and rollout notes](docs/model-selection-implementation.md);
+this source feature is not yet installed or activated live.
+
 **Starts with `DRY_RUN=true`. No live fix is launched until you explicitly enable it.**
 The neighboring reference scripts remain untouched.
 

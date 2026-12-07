@@ -26,7 +26,7 @@ def test_current_schema_rehearsal_preserves_jobs_budgets_and_claims_without_rele
         assert inventory["budget_records"] == inventory["pipeline_claims"] == 1
         result = rehearsal.upgrade()
         assert result["preserved"] is True
-        assert result["schema"] == "schema:monitoring:3"
+        assert result["schema"] == "schema:monitoring:4"
         assert store.status() == before
         assert snapshot.verify_original()
 

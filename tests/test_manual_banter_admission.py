@@ -9,15 +9,18 @@ from pathlib import Path
 
 import pytest
 from automation_helpers import FixtureExecutionFactory
+from model_selection_helpers import seed_model_catalog
 from test_release_artifacts import backend_artifacts, frontend_artifacts, owned_directory
 
 from autofix.automation import ActivationGrant, AutomationError, configuration_digest
 from autofix.automation_policies import StandingAutomationPolicies
 from autofix.controls import local_actor
+from autofix.model_selection import selection_policy
 from autofix.models import Identity, Project
 from autofix.release_manifest import ReleaseManifest, artifact_inventory, release_configuration
 from autofix.release_qualification import ManualBanterQualification
 from autofix.runtime import Runtime
+from autofix.store import Store
 
 MODEL = "litellm/tencent-kimi-k3.1-pro"
 
@@ -50,9 +53,7 @@ MANUAL_RULES = [
 ]
 
 
-def manual_qualification_fixture(
-    settings, tmp_path, *, rules=None, projects=None, policies=None
-):
+def manual_qualification_fixture(settings, tmp_path, *, rules=None, projects=None, policies=None):
     root = Path(__file__).resolve().parents[1]
     release = owned_directory(tmp_path / "release")
     contract = (root / "docs/v2-monitoring-openapi.json").read_bytes()
@@ -121,6 +122,7 @@ def manual_qualification_fixture(
         release_manifest_file=release / "manifest.json",
         **({"projects": projects} if projects is not None else {}),
     )
+    seed_model_catalog(Store.upgrade(configuration.db_path))
     policies_dir = owned_directory(settings.state_dir / "automation-policies")
     selected_policies = policies or [
         (
@@ -144,6 +146,7 @@ def manual_qualification_fixture(
         "policy_digest": catalog.digest,
         "automation_owner_id": 7,
         "model": MODEL,
+        "model_selection_policy": selection_policy(configuration),
     }
     evidence = owned_directory(settings.state_dir / "readiness")
     common = {"format_version": 1, **binding}

@@ -1,4 +1,5 @@
-from dataclasses import asdict, dataclass
+import json
+from dataclasses import asdict, dataclass, field
 from typing import Literal
 
 JobKind = Literal["mr_fix", "mr_success", "issue_fix"]
@@ -68,10 +69,28 @@ class Event:
 
 
 @dataclass(frozen=True)
+class FixingModel:
+    model: str | None
+    name: str | None
+    source: str
+    source_job_id: int | None = None
+    selected_at: float | None = None
+    catalog_revision: int | None = None
+    provider_digest: str | None = None
+    definition_json: str = field(default="{}", repr=False)
+
+    @property
+    def definition(self) -> dict:
+        # Return a new value: callers cannot mutate a queued job's stored metadata.
+        return json.loads(self.definition_json)
+
+
+@dataclass(frozen=True)
 class Job:
     id: int
     key: str
     event: Event
+    model_selection: FixingModel | None = None
 
 
 @dataclass(frozen=True)

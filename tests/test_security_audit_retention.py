@@ -130,11 +130,11 @@ def test_passive_open_refuses_damaged_audit_schema_without_migration_backup_or_w
         elif damage == "missing_column":
             connection.execute("ALTER TABLE security_audit_events DROP COLUMN request_id")
         elif damage == "missing_marker":
-            connection.execute("DELETE FROM meta WHERE key='schema:monitoring:3'")
+            connection.execute("DELETE FROM meta WHERE key='schema:monitoring:4'")
         elif damage == "incomplete_marker":
-            connection.execute("UPDATE meta SET value='pending' WHERE key='schema:monitoring:3'")
+            connection.execute("UPDATE meta SET value='pending' WHERE key='schema:monitoring:4'")
         elif damage == "future_schema":
-            connection.execute("INSERT INTO meta VALUES ('schema:monitoring:4','complete')")
+            connection.execute("INSERT INTO meta VALUES ('schema:monitoring:5','complete')")
         elif damage == "missing_expiry_index":
             connection.execute("DROP INDEX security_audit_expiry")
         else:
@@ -153,7 +153,7 @@ def synthetic_v2(store):
     with store.transaction() as connection:
         connection.execute("DROP TABLE security_audit_events")
         connection.execute("DROP TABLE security_audit_state")
-        connection.execute("DELETE FROM meta WHERE key='schema:monitoring:3'")
+        connection.execute("DELETE FROM meta WHERE key='schema:monitoring:4'")
         connection.execute("INSERT INTO meta VALUES ('schema:monitoring:2','complete')")
 
 
@@ -198,7 +198,7 @@ def test_failed_synthetic_upgrade_rolls_back_new_audit_schema_and_preserves_old_
     with store.transaction() as connection:
         connection.execute("""
             CREATE TRIGGER deny_upgrade BEFORE INSERT ON meta
-            WHEN NEW.key='schema:monitoring:3'
+            WHEN NEW.key='schema:monitoring:4'
             BEGIN SELECT RAISE(ABORT,'Owned synthetic migration refusal'); END
         """)
     with store.snapshot() as connection:

@@ -11,10 +11,13 @@ from pathlib import Path, PurePosixPath
 
 from autofix.automation import ActivationGrant, AutomationError, configuration_digest
 from autofix.automation_policies import StandingAutomationPolicies
+from autofix.model_selection import selection_policy, validate_selection_policy
 from autofix.models import Identity
+from autofix.monitoring_types import APIError
 from autofix.release_artifacts import ArtifactError, inspect_packaged_pair, verify_installed_backend
 from autofix.release_manifest import ManifestError, ReleaseManifest, release_configuration
 from autofix.repair_checks import RepairError
+from autofix.store import Store
 from autofix.verification_runtimes import VerificationRuntimeError, VerificationRuntimes
 
 REFERENCE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
@@ -183,6 +186,13 @@ class MRReleaseQualification:
         ):
             raise refused("unsupported_activation_mode")
 
+    def _assert_model_selection(self, policy):
+        try:
+            validate_selection_policy(policy)
+            Store(self.settings.db_path).model_selection.require_provider(policy["provider_digest"])
+        except (APIError, RuntimeError, OSError, ValueError):
+            raise refused("model_catalog_required") from None
+
     def _assert_packaged_pair(self, manifest):
         root = Path(self.settings.release_manifest_file).parent
         configuration = release_configuration(self.settings.monitoring_private_origin)
@@ -221,6 +231,7 @@ class MRReleaseQualification:
             "policy_digest": policies.digest,
             "automation_owner_id": self.settings.user_id,
             "model": self.settings.model,
+            "model_selection_policy": selection_policy(self.settings),
         }
         if any(
             request.get(key) != binding[key]
@@ -233,6 +244,7 @@ class MRReleaseQualification:
         reconciled = self._record(request.get("reconciliation_ref"))
         self._binding(ready, binding, "mr-only-readiness")
         self._binding(reconciled, binding, "mr-reconciliation")
+        self._assert_model_selection(binding["model_selection_policy"])
         for record in (ready, reconciled):
             if (
                 record.get("approved") is not True
@@ -410,6 +422,7 @@ class MRReleaseQualification:
             pipeline_statuses=("failed",),
             failure_jobs=tuple(jobs),
             pipeline_switch=True,
+            model_selection_policy=binding["model_selection_policy"],
         )
         grant.validate(request)
         return grant
@@ -451,6 +464,7 @@ class ManualBanterQualification(MRReleaseQualification):
             "policy_digest": policies.digest,
             "automation_owner_id": self.settings.user_id,
             "model": self.settings.model,
+            "model_selection_policy": selection_policy(self.settings),
         }
         if any(
             request.get(key) != binding[key]
@@ -463,6 +477,7 @@ class ManualBanterQualification(MRReleaseQualification):
         reconciled = self._record(request.get("reconciliation_ref"))
         self._binding(ready, binding, "manual-banter-readiness")
         self._binding(reconciled, binding, "manual-banter-reconciliation")
+        self._assert_model_selection(binding["model_selection_policy"])
         for record in (ready, reconciled):
             if (
                 record.get("approved") is not True
@@ -508,6 +523,7 @@ class ManualBanterQualification(MRReleaseQualification):
             pipeline_statuses=("failed",),
             failure_jobs=(),
             pipeline_switch=False,
+            model_selection_policy=binding["model_selection_policy"],
         )
         grant.validate(request)
         return grant

@@ -30,6 +30,8 @@ READ_RESOURCES = {
     "get_overview": "overview",
     "get_health": "health",
     "list_projects": "projects",
+    "list_models": "models",
+    "get_settings": "settings",
     "list_owned_merge_requests": "projects",
     "get_attempt_budget": "budget",
     "list_actions": "actions",
@@ -266,6 +268,14 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     def get_health():
         return jsonify(queries.health())
 
+    @app.get(PREFIX + "/models")
+    def list_models():
+        return jsonify(queries.models())
+
+    @app.get(PREFIX + "/settings")
+    def get_settings():
+        return jsonify(queries.model_settings())
+
     @app.get(PREFIX + "/projects")
     def list_projects():
         return jsonify(queries.projects())
@@ -303,6 +313,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     @app.post(PREFIX + "/jobs")
     def start_job():
         return control("start", json_body())
+
+    @app.put(PREFIX + "/settings/default-model")
+    def set_default_model():
+        return control("set_default_model", json_body())
 
     @app.post(PREFIX + "/automation/hold")
     def hold_automation():
@@ -366,6 +380,7 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
                 "start_job",
                 "hold_automation",
                 "set_pipeline_switch",
+                "set_default_model",
                 "cancel_job",
                 "replay_candidate",
                 "acknowledge_job",

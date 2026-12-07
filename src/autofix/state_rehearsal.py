@@ -43,6 +43,9 @@ TABLES = {
     "automation_pending_owners",
     "security_audit_events",
     "security_audit_state",
+    "model_settings",
+    "model_catalog",
+    "job_model_selections",
     "notifications",
     "sqlite_sequence",
 }
@@ -52,6 +55,7 @@ SCHEMAS = {
     "schema:monitoring:1",
     "schema:monitoring:2",
     "schema:monitoring:3",
+    "schema:monitoring:4",
     "schema:automation:1",
 }
 
@@ -483,7 +487,7 @@ class StateRehearsal:
         return {
             "preserved": True,
             "tables": result,
-            "schema": "schema:monitoring:3",
+            "schema": "schema:monitoring:4",
             "legacy_mappings": mappings,
         }
 
@@ -592,10 +596,10 @@ class StateRehearsal:
     def failure_rollback(self):
         path = self.snapshot.clone("failure")
         with closing(sqlite3.connect(path)) as connection:
-            connection.execute("DELETE FROM meta WHERE key='schema:monitoring:3'")
+            connection.execute("DELETE FROM meta WHERE key='schema:monitoring:4'")
             connection.execute("""
                 CREATE TRIGGER g4_injected_failure BEFORE INSERT ON meta
-                WHEN NEW.key='schema:monitoring:3'
+                WHEN NEW.key='schema:monitoring:4'
                 BEGIN SELECT RAISE(ABORT,'owned rehearsal migration failure'); END
             """)
             connection.commit()

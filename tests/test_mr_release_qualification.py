@@ -9,16 +9,19 @@ from types import SimpleNamespace
 
 import pytest
 from automation_helpers import FixtureExecutionFactory
+from model_selection_helpers import seed_model_catalog
 from test_release_artifacts import backend_artifacts, frontend_artifacts, owned_directory
 
 from autofix.automation import AutomationError, configuration_digest
 from autofix.automation_policies import StandingAutomationPolicies
 from autofix.controls import OperatorControls, local_actor
+from autofix.model_selection import selection_policy
 from autofix.models import AgentResult, Event, Identity
 from autofix.publication import PublicationVerifier
 from autofix.release_manifest import ReleaseManifest, artifact_inventory, release_configuration
 from autofix.release_qualification import MRReleaseQualification
 from autofix.runtime import Runtime
+from autofix.store import Store
 from autofix.targets import ExecutionTarget
 
 MODEL = "litellm/tencent-kimi-k3.1-pro"
@@ -107,6 +110,7 @@ def qualification_fixture(settings, tmp_path):
         monitoring_frontend_dir=release / "primary/frontend",
         release_manifest_file=release / "manifest.json",
     )
+    seed_model_catalog(Store.upgrade(configuration.db_path))
     policies = owned_directory(settings.state_dir / "automation-policies")
     write_owned(
         policies / "project.json",
@@ -148,6 +152,7 @@ def qualification_fixture(settings, tmp_path):
         "policy_digest": catalog.digest,
         "automation_owner_id": 7,
         "model": MODEL,
+        "model_selection_policy": selection_policy(configuration),
     }
     evidence = owned_directory(settings.state_dir / "readiness")
     common = {"format_version": 1, **binding}

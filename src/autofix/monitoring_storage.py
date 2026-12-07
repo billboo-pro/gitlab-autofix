@@ -6,9 +6,10 @@ retained action view so history retention can never reapply an old operator inte
 
 import json
 
+from autofix.model_selection import install as install_models
 from autofix.security_audit import install as install_audit
 
-SCHEMA_KEY = "schema:monitoring:3"
+SCHEMA_KEY = "schema:monitoring:4"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS job_observations (
     job_id INTEGER PRIMARY KEY,
@@ -84,6 +85,7 @@ def install(connection):
         if statement.strip():
             connection.execute(statement)
     install_audit(connection)
+    install_models(connection)
     columns = {row[1] for row in connection.execute("PRAGMA table_info(control_requests)")}
     for column in ("principal_kind", "principal_id"):
         if column not in columns:

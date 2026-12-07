@@ -70,6 +70,29 @@
         "responses": {"200": {"description": "Observed health", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/Health"}}}}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/models": {
+      "get": {
+        "operationId": "list_models", "tags": ["Monitoring"], "summary": "Safe LiteLLM fixing-model catalog",
+        "description": "Locally retained, owner-refreshed OpenCode chat-model metadata for provider litellm. Includes distinct aliases and older versions. No discovery, inference or provider credentials are exposed or triggered by this read. Cached availability is not a real repair benchmark.",
+        "responses": {"200": {"description": "Fixing-model inventory", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModelCatalog"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/settings": {
+      "get": {
+        "operationId": "get_settings", "tags": ["Monitoring"], "summary": "Shared default fixing model",
+        "description": "One backend-owned default for all Dashboard Operators. Existing job selections and compaction configuration are not changed by this preference.",
+        "responses": {"200": {"description": "Shared model preference", "headers": {"Cache-Control": {"$ref": "#/components/headers/NoStore"}}, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ModelSettings"}}}}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
+    "/settings/default-model": {
+      "put": {
+        "operationId": "set_default_model", "tags": ["Controls"], "summary": "Save the shared default for new work only",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Audited and revision-checked preference change, allowed while held/off without activating automation or admitting work. A stale revision returns 409 settings_revision_conflict; an unavailable model returns 422 model_not_available. Matching retries return the historical action without changing the preference again.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/DefaultModelInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/projects": {
       "get": {
         "operationId": "list_projects", "tags": ["Monitoring"], "summary": "Safe configured-project choices",
@@ -106,7 +129,7 @@
         "operationId": "start_job", "tags": ["Jobs"], "summary": "Queue normal work for an existing issue or MR",
         "security": [{"browser_session": [], "csrf_header": []}],
         "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
-        "description": "Input identifies the Requested Resource, not the resolved Execution Target. Existing project, owner/readiness, scope/profile, attempt-budget and dry-run/live rules remain authoritative. MR pipeline selection is backend-owned; absent/nonterminal selected pipelines reject, success/staleness may produce reporting-only work. Queuing is not agent launch or repair admission. New starts on known busy targets return 409; matching committed replays do not reselect a pipeline. No URL, prompt, branch, revision, pipeline, profile or force override.",
+        "description": "Input identifies the Requested Resource, not the resolved Execution Target. A fresh request may select a cataloged fixing model; omission resolves the shared default once at queue admission. The model is immutable, including during continuation; resume_from_job_id cannot accompany model and returns 409 job_model_locked if overridden. Matching retries preserve the original model/job even after defaults change. Existing project, owner/readiness, scope/profile, attempt-budget and dry-run/live rules remain authoritative. MR pipeline selection is backend-owned; absent/nonterminal selected pipelines reject, success/staleness may produce reporting-only work. Queuing is not agent launch or repair admission. New starts on known busy targets return 409. No URL, prompt, branch, revision, pipeline, profile, compaction or force override.",
         "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/StartInput"}, "examples": {"issue": {"value": {"project_id": 123, "resource_type": "issue", "resource_iid": 45}}, "merge_request": {"value": {"project_id": 123, "resource_type": "merge_request", "resource_iid": 67}}}}}},
         "responses": {"202": {"$ref": "#/components/responses/ControlAccepted"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
@@ -278,7 +301,7 @@
       "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
       "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
       "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
-      "ActionKind": {"type": "string", "enum": ["start", "cancel", "replay_candidate", "reset_budget", "acknowledge", "hold", "pipeline_switch", "unknown"]},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "replay_candidate", "reset_budget", "acknowledge", "hold", "pipeline_switch", "set_default_model", "unknown"]},
       "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
       "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes. Operational access uses authentication_required (401) for revoked/disabled/wrong-audience sessions. Principal-owned control conflicts use idempotency_actor_conflict or idempotency_owner_unavailable (409); untrusted private ingress uses ingress_not_allowed (403). These are not an exhaustive enum."},
       "Resource": {
@@ -293,10 +316,34 @@
         "type": "object", "additionalProperties": false, "required": ["runtime_id", "epoch", "enabled"],
         "properties": {"runtime_id": {"$ref": "#/components/schemas/OpaqueId"}, "epoch": {"type": "integer", "minimum": 0}, "enabled": {"type": "boolean"}}
       },
+      "ModelReference": {"type": "string", "minLength": 1, "maxLength": 512, "pattern": "^litellm/[A-Za-z0-9][A-Za-z0-9._:/-]*$", "description": "Exact case-sensitive catalog reference; no variant or arbitrary provider selector."},
+      "SettingsRevision": {"type": "integer", "minimum": 0, "maximum": 9007199254740991},
+      "ModelCatalogItem": {
+        "type": "object", "additionalProperties": false, "required": ["model", "name", "available", "reason"],
+        "properties": {"model": {"$ref": "#/components/schemas/ModelReference"}, "name": {"type": "string", "maxLength": 256}, "available": {"type": "boolean"}, "reason": {"$ref": "#/components/schemas/NullableText"}}
+      },
+      "ModelCatalog": {
+        "type": "object", "additionalProperties": false, "required": ["items", "revision", "availability", "observed_at", "refresh_error"],
+        "properties": {"items": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/components/schemas/ModelCatalogItem"}}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "availability": {"type": "string", "enum": ["available", "cached", "unavailable"]}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "refresh_error": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}}
+      },
+      "ModelSettings": {
+        "type": "object", "additionalProperties": false, "required": ["default_model", "revision", "updated_at", "updated_by"],
+        "properties": {"default_model": {"$ref": "#/components/schemas/ModelReference"}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "updated_by": {"anyOf": [{"$ref": "#/components/schemas/Actor"}, {"type": "null"}]}}
+      },
+      "DefaultModelInput": {
+        "type": "object", "additionalProperties": false, "required": ["model", "revision"],
+        "properties": {"model": {"$ref": "#/components/schemas/ModelReference"}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}}
+      },
+      "JobModelSelection": {
+        "type": "object", "additionalProperties": false, "required": ["model", "name", "source", "source_job_id", "selected_at"],
+        "description": "Assigned fixing model, independent of whether inference executed. Inherited replay can retain unknown attribution. Historical observed models have no synthesized queue timestamp.",
+        "properties": {"model": {"anyOf": [{"$ref": "#/components/schemas/ModelReference"}, {"type": "null"}]}, "name": {"type": ["string", "null"], "maxLength": 256}, "source": {"type": "string", "enum": ["default", "explicit", "inherited", "observed"]}, "source_job_id": {"$ref": "#/components/schemas/NullableId"}, "selected_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+      },
       "StartInput": {
         "type": "object", "additionalProperties": false, "required": ["project_id", "resource_type", "resource_iid"],
-        "description": "Requested Resource only. Does not specify the resolved Execution Target or override backend authorization.",
-        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}, "resume_from_job_id": {"$ref": "#/components/schemas/IntegerId", "description": "Optional preserved needs_human/canceled job ID for the same resource to seed a bounded 60-step follow-up run."}}
+        "description": "Requested Resource and optional fresh-job fixing model. Does not specify the resolved Execution Target or override backend authorization. Continuations inherit their source model and refuse any model override.",
+        "properties": {"project_id": {"$ref": "#/components/schemas/IntegerId"}, "resource_type": {"type": "string", "enum": ["issue", "merge_request"]}, "resource_iid": {"$ref": "#/components/schemas/IntegerId"}, "model": {"$ref": "#/components/schemas/ModelReference"}, "resume_from_job_id": {"$ref": "#/components/schemas/IntegerId", "description": "Optional preserved needs_human/canceled job ID for the same resource to seed a bounded 60-step follow-up run with its original fixing model."}},
+        "allOf": [{"not": {"required": ["model", "resume_from_job_id"]}}]
       },
       "LoginInput": {
         "type": "object", "additionalProperties": false, "required": ["username", "password"],
@@ -436,7 +483,8 @@
           "cancel_requested": {"type": "boolean"}, "can_cancel": {"type": "boolean", "description": "Observed affordance only; the command rechecks transitions atomically"},
           "can_replay": {"type": "boolean", "description": "Observed affordance only when a clean preserved candidate commit is present for $0 LLM replay; the command rechecks atomically."},
           "external_review_pending": {"type": "boolean", "description": "True when worker delivery is verified for a review-gate remediation and external re-review is still required."},
-          "usage": {"anyOf": [{"$ref": "#/components/schemas/UsageSummary"}, {"type": "null"}], "description": "Observed OpenCode token and spend telemetry when an agent run executed; null for legacy, queued, dry-run or pre-agent jobs."}
+          "usage": {"anyOf": [{"$ref": "#/components/schemas/UsageSummary"}, {"type": "null"}], "description": "Observed OpenCode token and spend telemetry when an agent run executed; null for legacy, queued, dry-run or pre-agent jobs."},
+          "model_selection": {"anyOf": [{"$ref": "#/components/schemas/JobModelSelection"}, {"type": "null"}], "description": "Read-only fixing selection retained independently of report/usage; null or absent means not recorded."}
         }
       },
       "JobPage": {
@@ -549,7 +597,7 @@
       "ActionResult": {
         "type": "object", "additionalProperties": false, "required": ["effect", "job_id", "attempts_before", "attempts_after", "acknowledged_at", "reason_code", "message", "applied_at"],
         "description": "Historical control effect/refusal, not current job state. Cancellation requested is not cancellation completed. A replayed reset reports its original before/after values, not another reset.",
-        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "pipeline_armed", "pipeline_disabled", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}}
+        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "pipeline_armed", "pipeline_disabled", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "default_model_saved", "default_model_unchanged", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "default_model_before": {"$ref": "#/components/schemas/ModelReference"}, "default_model_after": {"$ref": "#/components/schemas/ModelReference"}, "settings_revision": {"$ref": "#/components/schemas/SettingsRevision"}}
       },
       "ControlReceipt": {
         "type": "object", "additionalProperties": false, "required": ["action_id", "state", "job_id", "replayed", "result", "observed_at"],

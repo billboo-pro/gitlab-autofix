@@ -2,6 +2,7 @@ import json
 from pathlib import Path
 
 import pytest
+from model_selection_helpers import fixture_provider, seed_model_catalog
 
 from autofix.config import Settings
 from autofix.models import Identity, Project
@@ -19,14 +20,20 @@ def settings(tmp_path):
         webhook_secret="fixture-secret-" + "a" * 32,
         gitlab_token="fixture-token",
         systemd_scope="off",
+        opencode_config=tmp_path / "worker-opencode.json",
     )
+    worker_config = json.loads((settings.root / "config/opencode.json").read_text())
+    worker_config["providers"] = {"litellm": fixture_provider()}
+    settings.opencode_config.write_text(json.dumps(worker_config))
     settings.prepare_state()
     return settings
 
 
 @pytest.fixture
 def store(settings):
-    return Store.upgrade(settings.db_path)
+    store = Store.upgrade(settings.db_path)
+    seed_model_catalog(store)
+    return store
 
 
 @pytest.fixture

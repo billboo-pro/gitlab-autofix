@@ -90,6 +90,23 @@ class MonitoringQueries:
     def _text(self, value, limit=8192):
         return display_text(value, self.settings, limit)
 
+    def models(self):
+        catalog = self.store.model_selection.catalog()
+        for entry in catalog["items"]:
+            entry["name"] = self._text(entry["name"], 256) or entry["model"]
+        return catalog
+
+    def model_settings(self):
+        result = self.store.model_selection.get_settings(bootstrap=self.settings.model)
+        if result["updated_by"]:
+            actor = result["updated_by"]
+            result["updated_by"] = {
+                "kind": actor.get("kind", "unknown"),
+                "id": actor.get("id"),
+                "label": self._text(actor.get("label") or actor.get("id"), 256),
+            }
+        return result
+
     def _texts(self, value, maximum=100):
         return (
             [self._text(item) for item in value[:maximum] if isinstance(item, str)]
@@ -281,7 +298,7 @@ class MonitoringQueries:
                 "j.id",
             )
             return {
-                "items": [self._summary(row) for row in rows],
+                "items": [self._summary(row, connection) for row in rows],
                 "next_cursor": cursor,
                 "observed_at": timestamp(now=True),
             }
@@ -534,9 +551,9 @@ class MonitoringQueries:
                 "dry_run": self.settings.dry_run,
                 "total_attention_count": attention[0],
                 "unacknowledged_attention_count": attention[1] or 0,
-                "active_jobs": [self._summary(row) for row in active[:100]],
+                "active_jobs": [self._summary(row, connection) for row in active[:100]],
                 "active_jobs_truncated": len(active) > 100,
-                "recent_jobs": [self._summary(row) for row in recent],
+                "recent_jobs": [self._summary(row, connection) for row in recent],
                 "observed_at": timestamp(now=True),
             }
 
@@ -620,6 +637,7 @@ class MonitoringQueries:
                     "acknowledge",
                     "hold",
                     "pipeline_switch",
+                    "set_default_model",
                     "unknown",
                 },
                 "state": {"pending", "applied", "no_op", "rejected", "interrupted", "unknown"},
@@ -881,7 +899,19 @@ class MonitoringQueries:
             "duration_seconds": duration,
         }
 
-    def _summary(self, row):
+    def _model_selection(self, job_id, connection):
+        selected = self.store.model_selection.for_job(job_id, connection=connection)
+        if selected is None:
+            return None
+        return {
+            "model": selected.model,
+            "name": self._text(selected.name, 256),
+            "source": selected.source,
+            "source_job_id": selected.source_job_id,
+            "selected_at": timestamp(selected.selected_at),
+        }
+
+    def _summary(self, row, connection=None):
         event = object_json(row["event"])
         report = object_json(row["result"])
         project_id = integer_id(event.get("project_id"))
@@ -965,6 +995,7 @@ class MonitoringQueries:
                 status == "published" and report.get("external_review_pending") is True
             ),
             "usage": self._usage(report),
+            "model_selection": self._model_selection(row["id"], connection),
         }
 
     def _can_replay(self, row, lifecycle: str) -> bool:
@@ -1000,7 +1031,7 @@ class MonitoringQueries:
                 }
             else:
                 target = None
-            summary = self._summary(row)
+            summary = self._summary(row, connection)
             resources = {row["resource"], row["target_resource"]} - {None}
             publication = self._publication(row, summary)
             if publication["merge_request"]:

@@ -69,6 +69,20 @@ def parser() -> argparse.ArgumentParser:
     run.add_argument(
         "--once", action="store_true", help="Execute only this MR with the receiver stopped"
     )
+    models = commands.add_parser("models", help="Inspect or owner-refresh the fixing-model catalog")
+    model_commands = models.add_subparsers(dest="models_command", required=True)
+    model_commands.add_parser("list", help="Print the safe local fixing-model inventory")
+    refresh = model_commands.add_parser(
+        "refresh", help="Import complete model metadata without inference"
+    )
+    source = refresh.add_mutually_exclusive_group(required=True)
+    source.add_argument("--server", help="Explicit existing local OpenCode V2 server")
+    source.add_argument(
+        "--config-source", type=Path, help="Complete owned native JSON/JSONC model inventory"
+    )
+    refresh.add_argument(
+        "--directory", type=Path, help="Trusted catalog Location for server metadata"
+    )
     replay = commands.add_parser(
         "replay-candidate",
         help="Verify and publish a preserved needs_human/canceled candidate commit ($0 LLM cost)",
@@ -247,6 +261,30 @@ def serve(settings: Settings, args) -> None:
                 signal.signal(sig, handler)
 
 
+def refresh_models(settings, store, args):
+    """Local OS-owner metadata operation; never activates automation or launches an agent."""
+    from autofix.model_selection import OpenCodeConfigCatalogSource, OpenCodeHTTPModelSource
+
+    try:
+        path = settings.opencode_config or settings.root / "config/opencode.json"
+        config = json.loads(path.read_text())
+    except (OSError, ValueError):
+        raise ConfigError(
+            "Prepare a valid owned worker provider configuration before refreshing models."
+        ) from None
+    if args.config_source is not None:
+        if args.directory is not None:
+            raise ConfigError("The catalog directory applies only to server discovery.")
+        source = OpenCodeConfigCatalogSource(args.config_source)
+    else:
+        source = OpenCodeHTTPModelSource.from_service(
+            settings,
+            server=args.server,
+            directory=args.directory or settings.root,
+        )
+    return store.model_selection.refresh(config, source, bootstrap=settings.model)
+
+
 def service_template(settings: Settings) -> str:
     template = (settings.root / "deploy/gitlab-autofix.service.in").read_text()
     binaries = [sys.executable, *[shutil.which(name) for name in ("opencode", "node")]]
@@ -391,6 +429,14 @@ def dispatch(settings: Settings, args) -> None:
         store = Store.upgrade(settings.db_path)
     else:
         store = Store(settings.db_path)
+    if args.command == "models":
+        catalog = (
+            refresh_models(settings, store, args)
+            if args.models_command == "refresh"
+            else store.model_selection.catalog()
+        )
+        print(json.dumps(catalog, indent=2))
+        return
     if args.command == "automation":
         if args.automation_command == "status":
             value = (

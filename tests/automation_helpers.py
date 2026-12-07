@@ -16,6 +16,9 @@ def active_store(store, *, project=123):
     owner present and an enabled, permissive scope. Production admission semantics
     (grant coverage, webhooks, holds) are still proven by the Runtime-based suites.
     """
+    from model_selection_helpers import seed_model_catalog
+
+    seed_model_catalog(store)
     lock = (store.path.parent / "service.lock").open("a")
     fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
@@ -42,6 +45,7 @@ def active_store(store, *, project=123):
         yield store
     finally:
         lock.close()
+
 
 RELEASE = "a" * 64
 POLICY = "b" * 64

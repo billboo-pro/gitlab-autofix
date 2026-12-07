@@ -7,9 +7,10 @@ from copy import deepcopy
 from dataclasses import replace
 
 import pytest
+from model_selection_helpers import fixture_model_job
 
 from autofix.mcp_probe import GitLabMCPProbe, MCPError
-from autofix.models import Event, Job
+from autofix.models import Event
 from autofix.processes import ProcessResult
 from autofix.runner import Runner
 from autofix.targets import ExecutionTarget
@@ -25,7 +26,9 @@ class ReadAdapter(GitLabMCPProbe):
         if method == "initialize":
             return {"serverInfo": {"version": "2.3.7"}}
         if method == "tools/list":
-            return {"tools": [{"name": name, "inputSchema": {"properties": {}}} for name in self.tools]}
+            return {
+                "tools": [{"name": name, "inputSchema": {"properties": {}}} for name in self.tools]
+            }
         raise AssertionError("No external stdio/network request is permitted")
 
     def send(self, message):
@@ -40,8 +43,14 @@ def new_issue_adapter():
     return ReadAdapter(
         {
             "whoami": {"id": "7"},
-            "get_issue": {"iid": "10", "project_id": "123", "state": "opened",
-                "assignees": [{"id": "7"}], "labels": ["ready-for-agent"], "issue_type": "issue"},
+            "get_issue": {
+                "iid": "10",
+                "project_id": "123",
+                "state": "opened",
+                "assignees": [{"id": "7"}],
+                "labels": ["ready-for-agent"],
+                "issue_type": "issue",
+            },
             "get_branch": {"name": "main", "commit": {"id": "a" * 40}},
         },
         ["whoami", "get_issue", "get_branch"],
@@ -49,8 +58,14 @@ def new_issue_adapter():
 
 
 def test_issue_new_mcp_verifies_originating_issue_and_pinned_target_base_without_an_mr():
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     probe = new_issue_adapter()
     evidence = probe.verify(target, 7, issue_iid=10)
     assert evidence["verified"] is True
@@ -78,8 +93,9 @@ def test_public_runner_preflight_uses_supported_server_read_only_mode(settings, 
 
     monkeypatch.setattr("autofix.runner.GitLabMCPProbe", Capture)
     target = ExecutionTarget(123, "fix/example", "main", "pipeline_repair", "a" * 40, 45)
-    result = Runner(settings).preflight(settings.projects[123], target, settings.workspace_dir,
-        "autofix-" + "a" * 32, object())
+    result = Runner(settings).preflight(
+        settings.projects[123], target, settings.workspace_dir, "autofix-" + "a" * 32, object()
+    )
     assert result["verified"] is True
     env = seen["server"]["environment"]
     assert env["GITLAB_READ_ONLY_MODE"] == "true"
@@ -102,27 +118,42 @@ def test_runner_preflight_preserves_explicit_originating_issue_identity(settings
             pass
 
     monkeypatch.setattr("autofix.runner.GitLabMCPProbe", Capture)
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
-    result = Runner(settings).preflight(settings.projects[123], target, settings.workspace_dir,
-        "autofix-" + "a" * 32, object(), issue_iid=10)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
+    result = Runner(settings).preflight(
+        settings.projects[123],
+        target,
+        settings.workspace_dir,
+        "autofix-" + "a" * 32,
+        object(),
+        issue_iid=10,
+    )
     assert result["verified"] is True
     assert seen["target"] == target
     assert seen["issue_iid"] == 10
 
 
 @pytest.mark.parametrize("report_only", [False, True])
-def test_public_runner_launch_profile_is_read_only_and_removed_after_completion(settings, report_only):
+def test_public_runner_launch_profile_is_read_only_and_removed_after_completion(
+    settings, store, report_only
+):
     seen = {}
-    profile = json.loads((settings.root / "config/opencode.json").read_text())
-    profile["mcp"]["servers"]["gitlab"]["environment"].update({
-        "GITLAB_READ_ONLY_MODE": "false",
-        "GITLAB_PERMISSION_MODE": "full",
-    })
+    profile = json.loads(settings.opencode_config.read_text())
+    profile["mcp"]["servers"]["gitlab"]["environment"].update(
+        {
+            "GITLAB_READ_ONLY_MODE": "false",
+            "GITLAB_PERMISSION_MODE": "full",
+        }
+    )
     config = settings.state_dir / "fixture-profile.json"
     config.write_text(json.dumps(profile))
     settings = replace(settings, opencode_config=config)
-    job = Job(1, "fixture", Event("mr_success" if report_only else "mr_fix", 123, 45, 900))
 
     class Authority:
         def require_execution(self, selected):
@@ -141,13 +172,24 @@ def test_public_runner_launch_profile_is_read_only_and_removed_after_completion(
                 assert kwargs["env"]["OPENCODE_CONFIG"] == str(seen["profile_path"])
                 seen["profile"] = json.loads(seen["profile_path"].read_text())
             outcome = "reported" if report_only else "prepared"
-            return ProcessResult(0, f'<autofix_result>{{"outcome":"{outcome}"}}</autofix_result>', 0)
+            return ProcessResult(
+                0, f'<autofix_result>{{"outcome":"{outcome}"}}</autofix_result>', 0
+            )
 
-    result = Runner(settings, automation=Authority()).run(
-        job, settings.projects[123], settings.workspace_dir, "Owned fixture prompt",
-        "autofix-fixture", threading.Event(), report_only=report_only,
-        managed_publication=not report_only, supervisor=Capture(),
-    )
+    with fixture_model_job(
+        store, Event("mr_success" if report_only else "mr_fix", 123, 45, 900)
+    ) as job:
+        result = Runner(settings, automation=Authority(), models=store.model_selection).run(
+            job,
+            settings.projects[123],
+            settings.workspace_dir,
+            "Owned fixture prompt",
+            "autofix-fixture",
+            threading.Event(),
+            report_only=report_only,
+            managed_publication=not report_only,
+            supervisor=Capture(),
+        )
     assert result.summary.outcome == ("reported" if report_only else "prepared")
     env = seen["profile"]["mcp"]["servers"]["gitlab"]["environment"]
     assert env["GITLAB_READ_ONLY_MODE"] == "true"
@@ -167,7 +209,9 @@ def test_managed_publication_shell_denials_block_git_push_without_blocking_push_
     from fnmatch import fnmatchcase
 
     runner = Runner(settings)
-    profile_path = runner._config("autofix-push-glob-test", settings.projects[123], managed_publication=True)
+    profile_path = runner._config(
+        "autofix-push-glob-test", settings.projects[123], managed_publication=True
+    )
     try:
         profile = json.loads(profile_path.read_text())
     finally:
@@ -212,30 +256,52 @@ def test_managed_publication_shell_denials_block_git_push_without_blocking_push_
         assert denied(blocked_cmd), f"Failed to deny remote push command: {blocked_cmd}"
 
 
-@pytest.mark.parametrize("change", [
-    {"iid": "11"}, {"project_id": "124"}, {"state": "closed"},
-    {"assignees": []}, {"assignees": [{"id": "8"}]}, {"labels": []},
-    {"issue_type": "task"},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"iid": "11"},
+        {"project_id": "124"},
+        {"state": "closed"},
+        {"assignees": []},
+        {"assignees": [{"id": "8"}]},
+        {"labels": []},
+        {"issue_type": "task"},
+    ],
+)
 def test_issue_new_mcp_refuses_changed_issue_identity_or_eligibility(change):
     probe = new_issue_adapter()
     probe.responses["get_issue"].update(change)
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="issue eligibility/project"):
         probe.verify(target, 7, issue_iid=10)
 
 
-@pytest.mark.parametrize("branch", [
-    {"name": "other", "commit": {"id": "a" * 40}},
-    {"name": "main", "commit": {"id": "b" * 40}},
-    {"name": "main", "commit": {}},
-])
+@pytest.mark.parametrize(
+    "branch",
+    [
+        {"name": "other", "commit": {"id": "a" * 40}},
+        {"name": "main", "commit": {"id": "b" * 40}},
+        {"name": "main", "commit": {}},
+    ],
+)
 def test_issue_new_mcp_refuses_wrong_or_advanced_target_base(branch):
     probe = new_issue_adapter()
     probe.responses["get_branch"] = branch
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="pinned target base"):
         probe.verify(target, 7, issue_iid=10)
 
@@ -244,8 +310,14 @@ def test_issue_new_mcp_refuses_wrong_or_advanced_target_base(branch):
 def test_issue_new_mcp_refuses_missing_required_read_tool(missing):
     probe = new_issue_adapter()
     probe.tools.remove(missing)
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="required target authority reads"):
         probe.verify(target, 7, issue_iid=10)
     assert not probe.reads
@@ -267,8 +339,14 @@ def test_issue_new_mcp_never_accepts_a_failed_required_authority_read(failed_rea
 
     fixture = new_issue_adapter()
     probe = WireAdapter(fixture.responses, fixture.tools)
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match=rf"Worker GitLab MCP read failed \(HTTP {status}\)"):
         probe.verify(target, 7, issue_iid=10)
     assert probe.reads[-1][0] == failed_read
@@ -277,22 +355,42 @@ def test_issue_new_mcp_never_accepts_a_failed_required_authority_read(failed_rea
 @pytest.mark.parametrize("issue_iid", [None, 0, True, "invalid"])
 def test_issue_new_mcp_never_infers_the_originating_issue_from_a_branch_name(issue_iid):
     probe = new_issue_adapter()
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="originating issue"):
         probe.verify(target, 7, issue_iid=issue_iid)
     assert probe.reads == [("whoami", {})]
 
 
-@pytest.mark.parametrize("change", [
-    {"mr_iid": 45}, {"source_sha": "a" * 40}, {"source_branch_exists": True},
-    {"source_branch_exists": None}, {"base_branch_sha": ""}, {"base_branch_sha": "not-a-sha"},
-    {"base_branch_sha": None}, {"base_branch_sha": True},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"mr_iid": 45},
+        {"source_sha": "a" * 40},
+        {"source_branch_exists": True},
+        {"source_branch_exists": None},
+        {"base_branch_sha": ""},
+        {"base_branch_sha": "not-a-sha"},
+        {"base_branch_sha": None},
+        {"base_branch_sha": True},
+    ],
+)
 def test_issue_new_mcp_refuses_malformed_new_target_before_target_reads(change):
     probe = new_issue_adapter()
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="originating issue and pinned base"):
         probe.verify(replace(target, **change), 7, issue_iid=10)
     assert probe.reads == [("whoami", {})]
@@ -302,18 +400,36 @@ def test_issue_new_mcp_refuses_malformed_new_target_before_target_reads(change):
 def test_issue_new_mcp_refuses_missing_or_foreign_worker_identity(identity):
     probe = new_issue_adapter()
     probe.responses["whoami"]["id"] = identity
-    target = ExecutionTarget(123, "fix/issue-10", "main", "issue_new",
-        base_branch_sha="a" * 40, source_branch_exists=False)
+    target = ExecutionTarget(
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
+    )
     with pytest.raises(MCPError, match="identity"):
         probe.verify(target, 7, issue_iid=10)
     assert probe.reads == [("whoami", {})]
 
 
 def mr_adapter():
-    return ReadAdapter({"whoami": {"id": "7"}, "get_merge_request": {
-        "iid": "45", "project_id": "123", "source_project_id": "123", "state": "opened",
-        "author_id": "7", "source_branch": "fix/example", "target_branch": "main", "head_sha": "a" * 40,
-    }}, ["whoami", "get_merge_request"])
+    return ReadAdapter(
+        {
+            "whoami": {"id": "7"},
+            "get_merge_request": {
+                "iid": "45",
+                "project_id": "123",
+                "source_project_id": "123",
+                "state": "opened",
+                "author_id": "7",
+                "source_branch": "fix/example",
+                "target_branch": "main",
+                "head_sha": "a" * 40,
+            },
+        },
+        ["whoami", "get_merge_request"],
+    )
 
 
 @pytest.mark.parametrize("kind", ["pipeline_repair", "pipeline_report", "issue_existing"])
@@ -325,11 +441,19 @@ def test_existing_mr_target_kinds_keep_strict_mcp_authority(kind):
     assert [name for name, _ in probe.reads] == ["whoami", "get_merge_request"]
 
 
-@pytest.mark.parametrize("change", [
-    {"iid": "46"}, {"project_id": "124"}, {"source_project_id": "124"},
-    {"state": "closed"}, {"author_id": "8"}, {"source_branch": "other"},
-    {"target_branch": "other"}, {"head_sha": "b" * 40},
-])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"iid": "46"},
+        {"project_id": "124"},
+        {"source_project_id": "124"},
+        {"state": "closed"},
+        {"author_id": "8"},
+        {"source_branch": "other"},
+        {"target_branch": "other"},
+        {"head_sha": "b" * 40},
+    ],
+)
 def test_existing_mr_mcp_refuses_foreign_closed_or_advanced_authority(change):
     probe = mr_adapter()
     probe.responses["get_merge_request"].update(change)
@@ -365,9 +489,7 @@ def test_configuration_digest_tracks_steps_and_compaction_without_hashing_api_ke
     from autofix.automation import configuration_digest
 
     base_config = json.loads((settings.root / "config/opencode.json").read_text())
-    base_config["providers"] = {
-        "litellm": {"settings": {"apiKey": "secret-alpha"}}
-    }
+    base_config["providers"] = {"litellm": {"settings": {"apiKey": "secret-alpha"}}}
     p1 = tmp_path / "c1.json"
     p1.write_text(json.dumps(base_config))
     d1 = configuration_digest(replace(settings, opencode_config=p1))
@@ -393,7 +515,7 @@ def test_configuration_digest_tracks_steps_and_compaction_without_hashing_api_ke
     assert configuration_digest(replace(settings, opencode_config=p4)) != d1
 
 
-def test_provider_api_key_is_passed_only_to_opencode_and_redacted(settings, monkeypatch):
+def test_provider_api_key_is_passed_only_to_opencode_and_redacted(settings, store, monkeypatch):
     from autofix.workspaces import safe_environment
 
     secret = "sk-fixture-gateway-key-1234567890"
@@ -402,7 +524,6 @@ def test_provider_api_key_is_passed_only_to_opencode_and_redacted(settings, monk
 
     cfg = replace(settings, provider_api_key=secret)
     assert secret in cfg.secrets
-    job = Job(1, "fixture", Event("mr_fix", 123, 45, 900))
     seen = {}
 
     class Authority:
@@ -418,22 +539,23 @@ def test_provider_api_key_is_passed_only_to_opencode_and_redacted(settings, monk
             seen["secrets"] = kwargs["secrets"]
             return ProcessResult(0, '<autofix_result>{"outcome":"prepared"}</autofix_result>', 0)
 
-    Runner(cfg, automation=Authority()).run(
-        job,
-        cfg.projects[123],
-        cfg.workspace_dir,
-        "prompt",
-        "autofix-key-test",
-        threading.Event(),
-        managed_publication=True,
-        supervisor=Capture(),
-    )
+    with fixture_model_job(store, Event("mr_fix", 123, 45, 900)) as job:
+        Runner(cfg, automation=Authority(), models=store.model_selection).run(
+            job,
+            cfg.projects[123],
+            cfg.workspace_dir,
+            "prompt",
+            "autofix-key-test",
+            threading.Event(),
+            managed_publication=True,
+            supervisor=Capture(),
+        )
     assert seen["env"]["MODEL_PROVIDER_API_KEY"] == secret
     assert secret in seen["secrets"]
 
 
 def test_mcp_toolsets_are_narrowed_per_job_while_preflight_keeps_core_authority_reads(
-    settings, monkeypatch
+    settings, store, monkeypatch
 ):
     preflight_seen = {}
 
@@ -449,10 +571,20 @@ def test_mcp_toolsets_are_narrowed_per_job_while_preflight_keeps_core_authority_
 
     monkeypatch.setattr("autofix.runner.GitLabMCPProbe", ProbeCapture)
     target_new = ExecutionTarget(
-        123, "fix/issue-10", "main", "issue_new", base_branch_sha="a" * 40, source_branch_exists=False
+        123,
+        "fix/issue-10",
+        "main",
+        "issue_new",
+        base_branch_sha="a" * 40,
+        source_branch_exists=False,
     )
     Runner(settings).preflight(
-        settings.projects[123], target_new, settings.workspace_dir, "autofix-" + "d" * 32, object(), issue_iid=10
+        settings.projects[123],
+        target_new,
+        settings.workspace_dir,
+        "autofix-" + "d" * 32,
+        object(),
+        issue_iid=10,
     )
     # Preflight needs whoami + get_issue + get_branch + get_merge_request from core.
     assert preflight_seen["env"]["GITLAB_TOOLSETS"] == "core"
@@ -472,19 +604,22 @@ def test_mcp_toolsets_are_narrowed_per_job_while_preflight_keeps_core_authority_
                 seen_cfg["data"] = json.loads(
                     (settings.state_dir / "runtime" / "autofix-ts-test.json").read_text()
                 )
-                return ProcessResult(0, '<autofix_result>{"outcome":"prepared"}</autofix_result>', 0)
+                return ProcessResult(
+                    0, '<autofix_result>{"outcome":"prepared"}</autofix_result>', 0
+                )
 
-        Runner(settings, automation=Authority()).run(
-            Job(1, "fixture", event),
-            settings.projects[123],
-            settings.workspace_dir,
-            "prompt",
-            "autofix-ts-test",
-            threading.Event(),
-            managed_publication=True,
-            supervisor=Capture(),
-            target_kind=target_kind,
-        )
+        with fixture_model_job(store, event) as job:
+            Runner(settings, automation=Authority(), models=store.model_selection).run(
+                job,
+                settings.projects[123],
+                settings.workspace_dir,
+                "prompt",
+                "autofix-ts-test",
+                threading.Event(),
+                managed_publication=True,
+                supervisor=Capture(),
+                target_kind=target_kind,
+            )
         return seen_cfg["data"]["mcp"]["servers"]["gitlab"]["environment"]
 
     issue_new_env = run_and_capture(Event("issue_fix", 123, 10, branch="fix/issue-10"), "issue_new")

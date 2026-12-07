@@ -13,6 +13,7 @@ from pathlib import Path
 from autofix.automation import SCHEMA_KEY as AUTOMATION_SCHEMA_KEY
 from autofix.automation import Automation
 from autofix.automation import install as install_automation
+from autofix.model_selection import ModelSelection
 from autofix.models import Event, Job
 from autofix.monitoring_storage import SCHEMA_KEY
 from autofix.monitoring_storage import install as install_monitoring
@@ -84,6 +85,7 @@ class Store:
         except sqlite3.Error:
             raise RuntimeError("Incompatible state requires explicit owner maintenance") from None
         self.automation = Automation(self)
+        self.model_selection = ModelSelection(self)
 
     @classmethod
     def upgrade(cls, path: Path):
@@ -99,6 +101,7 @@ class Store:
         store._upgrade()
         store._validate_compatible()
         store.automation = Automation(store)
+        store.model_selection = ModelSelection(store)
         return store
 
     def _validate_compatible(self):
@@ -133,8 +136,31 @@ class Store:
             "automation_effects",
             "automation_dispositions",
             "automation_pending_owners",
+            "model_settings",
+            "model_catalog",
+            "job_model_selections",
         }
         columns = {
+            "model_settings": {"singleton", "default_model", "revision", "updated", "updated_by"},
+            "model_catalog": {
+                "singleton",
+                "revision",
+                "entries",
+                "provider_digest",
+                "observed",
+                "refresh_error",
+            },
+            "job_model_selections": {
+                "job_id",
+                "model",
+                "name",
+                "source",
+                "source_job_id",
+                "selected",
+                "catalog_revision",
+                "provider_digest",
+                "definition",
+            },
             "jobs": {"cancel_requested", "target", "target_resource", "run_marker"},
             "control_requests": {"principal_kind", "principal_id", "fingerprint", "response"},
             "browser_sessions": {"audience", "account_version"},
@@ -491,9 +517,20 @@ class Store:
                 )
         connection.execute("INSERT INTO meta VALUES ('schema:3', 'complete')")
 
-    def _enqueue(self, connection, event: Event, key: str, *, intake_source="manual") -> bool:
+    def _enqueue(
+        self, connection, event: Event, key: str, *, intake_source="manual", model=None
+    ) -> bool:
         if not self.automation.admits(connection, event, source=intake_source):
             return False
+        if connection.execute("SELECT 1 FROM jobs WHERE dedupe_key=?", (key,)).fetchone():
+            return False
+        selection = self.model_selection.choose(
+            connection,
+            model=model,
+            source_job_id=event.resume_from_job_id or event.replay_from_job_id,
+            resource=event.resource,
+            replay=event.replay_from_job_id is not None,
+        )
         cursor = connection.execute(
             """INSERT OR IGNORE INTO jobs
                (dedupe_key, resource, branch_key, kind, event, created)
@@ -508,6 +545,7 @@ class Store:
             ),
         )
         if cursor.rowcount:
+            self.model_selection.bind(connection, cursor.lastrowid, selection)
             self.automation.bind_job(connection, cursor.lastrowid, source=intake_source)
             connection.execute(
                 "INSERT INTO job_observations(job_id,origin) VALUES (?,?)",
@@ -515,9 +553,9 @@ class Store:
             )
         return bool(cursor.rowcount)
 
-    def enqueue(self, event: Event, key: str) -> bool:
+    def enqueue(self, event: Event, key: str, *, model=None) -> bool:
         with self.transaction() as connection:
-            return self._enqueue(connection, event, key)
+            return self._enqueue(connection, event, key, model=model)
 
     def enqueue_pipeline(
         self,
@@ -887,7 +925,12 @@ class Store:
             connection.execute(
                 "UPDATE jobs SET status='running', started=? WHERE id=?", (time.time(), row["id"])
             )
-            return Job(row["id"], row["dedupe_key"], Event(**json.loads(row["event"])))
+            return Job(
+                row["id"],
+                row["dedupe_key"],
+                Event(**json.loads(row["event"])),
+                self.model_selection.for_job(row["id"], connection=connection),
+            )
 
     def execution_intake(self, job_id):
         with self.snapshot() as connection:

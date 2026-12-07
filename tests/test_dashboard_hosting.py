@@ -104,6 +104,11 @@ def test_dashboard_dispatches_api_unchanged_to_the_existing_authenticated_applic
     projects = client.get("/api/v1/projects", base_url=LOCAL)
     assert projects.status_code == 200
     assert_contract("ProjectList", projects.json)
+    models = client.get("/api/v1/models", base_url=LOCAL)
+    preferences = client.get("/api/v1/settings", base_url=LOCAL)
+    assert models.status_code == preferences.status_code == 200
+    assert_contract("ModelCatalog", models.json)
+    assert_contract("ModelSettings", preferences.json)
     assert (
         projects.headers["Content-Security-Policy"] == "default-src 'none'; frame-ancestors 'none'"
     )
@@ -343,6 +348,8 @@ def test_dashboard_page_csp_permits_the_compiled_app_without_weakening_api_csp(
     "path",
     [
         "/issues",
+        "/settings",
+        "/settings/",
         "/issues/",
         "/issues?project_id=123&page=1",
         "/merge-requests",
@@ -415,7 +422,7 @@ def test_dashboard_exposes_only_validated_public_build_identity_and_serves_froze
     client = create_dashboard_app(configuration, monitoring).test_client()
     metadata = client.get("/build-info.json", base_url=LOCAL)
     assert metadata.status_code == 200 and metadata.is_json
-    expected = "sha256-a6d70c5562a56570c9fa6bdcf5489cab1d6e86e5f0f0b98072b87ba5aa0c2991"
+    expected = "sha256-33763934a87ac9ad3aed8a8faa090080b07565cf142004ec614b7479e38f6aa0"
     assert metadata.json["build_id"] == expected
     assert metadata.json["adapter"] == "backend"
     assert client.get("/", base_url=LOCAL).headers["X-Autofix-Build-ID"] == expected

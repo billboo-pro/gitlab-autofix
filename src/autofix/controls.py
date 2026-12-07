@@ -20,6 +20,7 @@ from autofix.browser_auth import BrowserAuthentication, BrowserSession
 from autofix.candidate_replay import CandidateReplayError, inspect_preserved_candidate
 from autofix.config import project_issue_label, project_owner_id
 from autofix.failure_class import CODE_FAILURE, REVIEW_FAILURE, classify_pipeline
+from autofix.model_selection import model_reference
 from autofix.models import Event, Identity, Job
 from autofix.monitoring_types import OUTCOMES, APIError, display_text, object_json, timestamp
 from autofix.processes import kill_tagged, stop_scope, tagged_pids
@@ -143,13 +144,20 @@ class OperatorControls:
             "acknowledge": {"job_id"},
             "hold": {"runtime_id"},
             "pipeline_switch": {"runtime_id", "enabled", "epoch"},
+            "set_default_model": {"model", "revision"},
         }
         if kind == "reset_budget":
             allowed_keys = [{"project_id", "mr_iid"}, {"project_id", "issue_iid"}]
         elif kind == "start":
+            required = {"project_id", "resource_type", "resource_iid"}
             allowed_keys = [
-                {"project_id", "resource_type", "resource_iid"},
-                {"project_id", "resource_type", "resource_iid", "resume_from_job_id"},
+                required | extra
+                for extra in (
+                    set(),
+                    {"model"},
+                    {"resume_from_job_id"},
+                    {"model", "resume_from_job_id"},
+                )
             ]
         elif kind in expected:
             allowed_keys = [expected[kind]]
@@ -172,10 +180,15 @@ class OperatorControls:
             or any(
                 type(data.get(name)) is not int or not 1 <= data[name] < 2**63
                 for name in matched_keys
-                - {"resource_type", "runtime_id", "enabled", "epoch"}
+                - {"resource_type", "runtime_id", "enabled", "epoch", "model", "revision"}
             )
         ):
             raise APIError(422, "invalid_fields", "Supply only configured resource identifiers.")
+        if "model" in data:
+            model_reference(data["model"])
+        if kind == "set_default_model":
+            if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
+                raise APIError(422, "invalid_fields", "Supply the observed settings revision.")
         if kind == "pipeline_switch" and (
             type(data.get("enabled")) is not bool
             or type(data.get("epoch")) is not int
@@ -226,7 +239,7 @@ class OperatorControls:
                     "resource_type": "merge_request",
                     "resource_iid": data["mr_iid"],
                 }
-        elif kind not in {"hold", "pipeline_switch"}:
+        elif kind not in {"hold", "pipeline_switch", "set_default_model"}:
             job = connection.execute(
                 "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
             ).fetchone()
@@ -743,7 +756,33 @@ class OperatorControls:
                         actor["id"],
                     ),
                 )
-                if kind == "pipeline_switch":
+                if kind == "set_default_model":
+                    before = self.store.model_selection.get_settings(connection=connection)
+                    try:
+                        after = self.store.model_selection.set_default(
+                            data["model"], data["revision"], actor, connection=connection
+                        )
+                    except APIError as error:
+                        payload = self._reject(connection, action_id, key_hash, error)
+                    else:
+                        changed = before["revision"] != after["revision"]
+                        result = action_result(
+                            "default_model_saved" if changed else "default_model_unchanged",
+                            "Shared default saved for new work only; no job was started.",
+                            default_model_before=before["default_model"],
+                            default_model_after=after["default_model"],
+                            settings_revision=after["revision"],
+                            applied_at=timestamp(now=True),
+                        )
+                        payload = self._save(
+                            connection,
+                            action_id,
+                            key_hash,
+                            result,
+                            "applied" if changed else "no_op",
+                            200,
+                        )
+                elif kind == "pipeline_switch":
                     try:
                         pipeline_effects = self.store.automation.switch_pipeline(
                             data["runtime_id"],
@@ -840,7 +879,18 @@ class OperatorControls:
                     if pipeline["supported"]:
                         pipeline_epoch = pipeline["epoch"]
                     busy = self._busy(connection, data)
-                    if busy:
+                    if "resume_from_job_id" in data and "model" in data:
+                        payload = self._reject(
+                            connection,
+                            action_id,
+                            key_hash,
+                            APIError(
+                                409,
+                                "job_model_locked",
+                                "Continuations inherit their source model; remove the override.",
+                            ),
+                        )
+                    elif busy:
                         payload = self._reject(
                             connection,
                             action_id,
@@ -1210,21 +1260,36 @@ class OperatorControls:
                     )
                 else:
                     job_key = f"manual:{event.resource}:{action_id}"
-                    self.store._enqueue(connection, event, job_key)
-                    job_id = connection.execute(
-                        "SELECT id FROM jobs WHERE dedupe_key=?", (job_key,)
-                    ).fetchone()[0]
-                    connection.execute(
-                        "UPDATE job_observations SET origin='manual',action_id=? WHERE job_id=?",
-                        (action_id, job_id),
-                    )
-                    result = action_result(
-                        "queued",
-                        "Work queued; execution admission remains pending.",
-                        job_id=job_id,
-                        applied_at=timestamp(now=True),
-                    )
-                    payload = self._save(connection, action_id, key_hash, result, "applied", 202)
+                    try:
+                        queued = self.store._enqueue(
+                            connection, event, job_key, model=data.get("model")
+                        )
+                        if not queued:
+                            raise APIError(
+                                409,
+                                "automation_held",
+                                "Queue admission changed; no job was started.",
+                            )
+                    except APIError as failure:
+                        payload = self._reject(connection, action_id, key_hash, failure)
+                    else:
+                        job_id = connection.execute(
+                            "SELECT id FROM jobs WHERE dedupe_key=?", (job_key,)
+                        ).fetchone()[0]
+                        connection.execute(
+                            "UPDATE job_observations SET origin='manual',action_id=? "
+                            "WHERE job_id=?",
+                            (action_id, job_id),
+                        )
+                        result = action_result(
+                            "queued",
+                            "Work queued; execution admission remains pending.",
+                            job_id=job_id,
+                            applied_at=timestamp(now=True),
+                        )
+                        payload = self._save(
+                            connection, action_id, key_hash, result, "applied", 202
+                        )
         if export:
             try:
                 self.store._write_report(data["job_id"], export)

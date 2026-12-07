@@ -54,6 +54,8 @@ RESOURCES = {
     "health",
     "overview",
     "projects",
+    "models",
+    "settings",
     "jobs",
     "job",
     "logs",

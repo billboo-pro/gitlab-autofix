@@ -92,6 +92,8 @@ def _opencode_control_settings(settings) -> dict:
 
 def configuration_digest(settings):
     """Execution-control identity only; never retain/hash credentials or raw state."""
+    from autofix.model_selection import selection_policy
+
     values = {
         "gitlab_url": settings.gitlab_url,
         "owner_id": settings.user_id,
@@ -117,6 +119,7 @@ def configuration_digest(settings):
         "manual_banter": settings.manual_banter,
         "review_remediation": getattr(settings, "review_remediation", False),
         "model": settings.model,
+        "model_selection_policy": selection_policy(settings),
         "max_agents": settings.max_agents,
         "max_mr_attempts": settings.max_mr_attempts,
         "agent_memory_mb": settings.agent_memory_mb,
@@ -178,9 +181,7 @@ NON_CODE_CI_JOBS = frozenset(
     }
 )
 NON_CODE_CI_PREFIXES = ("ai-review:", "probe:", "buildahbuild:", "deploy:", "deploy-")
-DEFERRED_CI_JOBS = frozenset(
-    {"radar-otelcol-rum:build-smoke", "radar:test:integration"}
-)
+DEFERRED_CI_JOBS = frozenset({"radar-otelcol-rum:build-smoke", "radar:test:integration"})
 DEFERRED_CI_PREFIXES = ("radar-lidar:", "radar-mobile:", "radar-otelcol:")
 BRIDGE_SCRIPT_REASONS = frozenset(
     {None, "script_failure", "unknown_failure", "downstream_pipeline_failed"}
@@ -372,9 +373,7 @@ def classify_pipeline_failures(
             )
         child_sha = downstream.get("sha") or ""
         if expected_sha and child_sha and child_sha != expected_sha:
-            raise AutomationError(
-                "unsupported_pipeline_failure", "CI failure revision mismatch"
-            )
+            raise AutomationError("unsupported_pipeline_failure", "CI failure revision mismatch")
         child = children[str(child_id)]
         if (
             not isinstance(child, dict)
@@ -443,8 +442,19 @@ class ActivationGrant:
     pipeline_statuses: tuple[str, ...] = ()
     failure_jobs: tuple[dict, ...] = ()
     pipeline_switch: bool = False
+    model_selection_policy: dict | None = None
 
     def validate(self, request):
+        if self.model_selection_policy is not None:
+            from autofix.model_selection import validate_selection_policy
+            from autofix.monitoring_types import APIError
+
+            try:
+                validate_selection_policy(self.model_selection_policy)
+            except APIError:
+                raise AutomationError(
+                    "invalid_authorization", "Invalid fixing-model selection capability"
+                ) from None
         if (
             any(
                 getattr(self, name) != request[name]
@@ -834,6 +844,14 @@ class Automation:
                 source,
             ),
         )
+
+    def model_selection_policy(self, *, connection=None):
+        if connection is None:
+            with self.store.snapshot() as snapshot:
+                return self.model_selection_policy(connection=snapshot)
+        state = self._state(connection)
+        scope = json.loads(state["scope"] or "{}") if state else {}
+        return scope.get("model_selection_policy")
 
     def covers_target(self, event, target, *, source="manual"):
         """Read-only affordance; execution/publication still require their own fresh grants."""

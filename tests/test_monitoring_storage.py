@@ -164,7 +164,7 @@ def test_monitoring_upgrade_write_failure_rolls_back_schema_and_retains_private_
         connection.executescript("""
         INSERT INTO dashboard_account VALUES (1,'legacy-id','owner','legacy-fixture-hash',7);
         CREATE TRIGGER reject_monitoring_upgrade BEFORE INSERT ON meta
-        WHEN NEW.key='schema:monitoring:3'
+        WHEN NEW.key='schema:monitoring:4'
         BEGIN SELECT RAISE(ABORT,'fixture migration failure'); END;
         """)
         before = list(connection.iterdump())
