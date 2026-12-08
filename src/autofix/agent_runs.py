@@ -284,7 +284,19 @@ class AgentRuns:
                     target.branch,
                     issue=target.create_mr,
                     marker=marker,
-                    **({"fresh": True, "base_branch": target.target_branch} if profile else {}),
+                    **(
+                        {
+                            "fresh": True,
+                            "base_branch": target.target_branch,
+                            **(
+                                {"base_sha": target.base_branch_sha}
+                                if target.create_mr and target.base_branch_sha
+                                else {}
+                            ),
+                        }
+                        if profile
+                        else {}
+                    ),
                 )
                 details["workspace"] = str(workspace)
                 expected_base = target.base_branch_sha if target.create_mr else target.source_sha

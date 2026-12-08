@@ -227,7 +227,8 @@ class GitLabMCPProbe:
                     issue, Identity(identity_id, "worker-preflight"), issue_label
                 )
                 or branch.get("name") != target.target_branch
-                or head != target.base_branch_sha
+                or not isinstance(head, str)
+                or not re.fullmatch(r"[a-f0-9]{40}", head)
             ):
                 raise MCPError(
                     "Worker MCP issue eligibility/project or pinned target base did not match"

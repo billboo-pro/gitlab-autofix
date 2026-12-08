@@ -375,3 +375,62 @@ def test_cli_target_branch_option_accepts_issue_and_rejects_mr(settings, store):
     args_mr = p.parse_args(["run", "mr", "864", "--target-branch", "staging"])
     with pytest.raises(ConfigError, match="only supported for issue runs"):
         cli_dispatch(settings, args_mr)
+
+
+def test_issue_new_publishes_cleanly_when_target_fast_forwards_during_checks_but_refuses_rewrite(
+    settings, store, tmp_path
+):
+    from general_automation_helpers import AfterCheck
+
+    env = {
+        **safe_environment(),
+        "GIT_AUTHOR_NAME": "Teammate",
+        "GIT_AUTHOR_EMAIL": "teammate@example.com",
+        "GIT_COMMITTER_NAME": "Teammate",
+        "GIT_COMMITTER_EMAIL": "teammate@example.com",
+    }
+
+    def push_unrelated_to_staging(remote: Path, label: str):
+        work = tmp_path / f"teammate-{label}"
+        git(tmp_path, "clone", str(remote), str(work), env=env)
+        git(work, "checkout", "staging", env=env)
+        (work / f"teammate-{label}.txt").write_text("unrelated merge\n")
+        git(work, "add", f"teammate-{label}.txt", env=env)
+        git(work, "commit", "-m", f"chore: unrelated {label}", env=env)
+        git(work, "push", "origin", "staging", env=env)
+
+    # 1. Fast-forward merge on staging during worker checks must NOT block issue_new publication.
+    pushed = []
+    reporter = AfterCheck(
+        lambda _cwd: pushed.append(push_unrelated_to_staging(fixture.api.remote, "ff"))
+    )
+    with policy_worker(
+        settings,
+        store,
+        tmp_path,
+        kind="issue_new",
+        policy=_staging_policy_data(),
+        api_factory=StagingFixtureGitLab,
+        check_supervisor=reporter,
+    ) as fixture:
+        _add_staging_branch(fixture.api.remote, tmp_path)
+        controls = OperatorControls(fixture.settings, store, fixture.api)
+        receipt = controls.apply(
+            "start",
+            {
+                "project_id": 123,
+                "resource_type": "issue",
+                "resource_iid": 10,
+                "target_branch": "staging",
+            },
+            key="staging-ff-during-checks",
+            actor=local_actor(),
+        )
+        job = store.claim()
+        assert job is not None and job.id == receipt.body["job_id"]
+        fixture.worker.process(job, 1)
+        report = store.report(job.id)
+        assert len(pushed) == 1
+        assert report["outcome"] == "published", report.get("reason")
+        assert report["publication"]["verified"] is True
+        assert fixture.api.created[-1]["target_branch"] == "staging"

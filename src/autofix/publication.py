@@ -329,6 +329,44 @@ class PublicationVerifier:
             mr = self.api.mr(project_id, mr_iid)
         return mr
 
+    def _target_base_still_valid(
+        self,
+        workspace: Path,
+        target_branch: str,
+        base: str,
+        candidate: str,
+        current_head: object,
+        env: dict[str, str],
+    ) -> bool:
+        """Allow fast-forward target advancement for issue_new while refusing rewrites."""
+        if not isinstance(current_head, str) or not re.fullmatch(r"[a-f0-9]{40}", current_head):
+            return False
+        if current_head == base:
+            return True
+        if current_head == candidate:
+            return False
+        try:
+            self._git(
+                workspace,
+                "fetch",
+                "--no-tags",
+                "origin",
+                target_branch,
+                env=env,
+                timeout=120,
+            )
+            self._git(
+                workspace,
+                "merge-base",
+                "--is-ancestor",
+                base,
+                current_head,
+                env=env,
+            )
+            return True
+        except WorkspaceError:
+            return False
+
     def deliver(
         self,
         job: Job,
@@ -397,8 +435,16 @@ class PublicationVerifier:
                     raise RepairError("New issue branch/MR authority changed before publication")
                 if (
                     target.source_branch_exists is not False
-                    or self.api.branch(project.id, target.target_branch).get("commit", {}).get("id")
-                    != base
+                    or not self._target_base_still_valid(
+                        workspace,
+                        target.target_branch,
+                        base,
+                        checked.revision.commit,
+                        self.api.branch(project.id, target.target_branch)
+                        .get("commit", {})
+                        .get("id"),
+                        safe_environment(),
+                    )
                 ):
                     raise RepairError("New issue target-base authority changed before publication")
             else:
@@ -506,11 +552,15 @@ class PublicationVerifier:
                         raise RepairError(
                             "Issue authority changed after branch delivery; no MR created"
                         )
-                    if (
+                    if not self._target_base_still_valid(
+                        workspace,
+                        target.target_branch,
+                        base,
+                        checked.revision.commit,
                         self.api.branch(project.id, target.target_branch)
                         .get("commit", {})
-                        .get("id")
-                        != base
+                        .get("id"),
+                        env,
                     ):
                         raise RepairError(
                             "Target-base authority changed after branch delivery; no MR created"

@@ -116,6 +116,7 @@ class Workspaces:
         marker: str = "",
         fresh: bool = False,
         base_branch: str | None = None,
+        base_sha: str | None = None,
     ) -> tuple[Path, str]:
         if not branch or branch.startswith("-") or branch == project.default_branch:
             raise WorkspaceError("Refusing an unsafe or default source branch")
@@ -175,7 +176,26 @@ class Workspaces:
         if git(path, "log", "--oneline", "--branches", "--not", "--remotes", env=env):
             raise WorkspaceError(f"Workspace has unpublished commits; inspect it manually: {path}")
         base = (base_branch or project.default_branch) if issue else branch
-        git(path, "checkout", "-B", branch, f"origin/{base}", env=env)
+        if issue and base_sha and re.fullmatch(r"[a-f0-9]{40}", base_sha):
+            # Allow fast-forward target movement during clone while still refusing
+            # force-pushed/rewritten target branches.
+            try:
+                git(
+                    path,
+                    "merge-base",
+                    "--is-ancestor",
+                    base_sha,
+                    f"origin/{base}",
+                    env=env,
+                    quiet=True,
+                )
+            except WorkspaceError as exc:
+                raise WorkspaceError(
+                    f"Target branch origin/{base} no longer contains pinned base {base_sha[:12]}"
+                ) from exc
+            git(path, "checkout", "-B", branch, base_sha, env=env)
+        else:
+            git(path, "checkout", "-B", branch, f"origin/{base}", env=env)
         if issue and self._has_upstream(path, branch):
             git(path, "config", "--remove-section", f"branch.{branch}", env=env)
         return path, git(path, "rev-parse", "HEAD", env=env)

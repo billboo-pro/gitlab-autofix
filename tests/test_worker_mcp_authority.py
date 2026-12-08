@@ -287,11 +287,11 @@ def test_issue_new_mcp_refuses_changed_issue_identity_or_eligibility(change):
     "branch",
     [
         {"name": "other", "commit": {"id": "a" * 40}},
-        {"name": "main", "commit": {"id": "b" * 40}},
+        {"name": "main", "commit": {"id": "not-a-sha"}},
         {"name": "main", "commit": {}},
     ],
 )
-def test_issue_new_mcp_refuses_wrong_or_advanced_target_base(branch):
+def test_issue_new_mcp_refuses_wrong_or_invalid_target_base(branch):
     probe = new_issue_adapter()
     probe.responses["get_branch"] = branch
     target = ExecutionTarget(
