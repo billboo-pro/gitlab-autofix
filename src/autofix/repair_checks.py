@@ -787,12 +787,12 @@ def _single_line(value, limit=1024):
 
 
 def require_go_version(output):
-    match = re.fullmatch(r"go version go1\.25\.(\d+) [^\s]+", _single_line(output))
+    match = re.fullmatch(r"go version go(1\.(?:25|26)\.\d+) [^\s]+", _single_line(output))
     if match is None:
         raise RepairError(
-            "Required Go runner version is missing or unsupported; approved line is 1.25.x"
+            "Required Go runner version is missing or unsupported; approved lines are 1.25.x/1.26.x"
         )
-    return "1.25." + match.group(1)
+    return match.group(1)
 
 
 def require_jest_version(output):

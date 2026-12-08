@@ -26,7 +26,7 @@ class VerificationRuntimeError(RuntimeError):
 
 
 TOOLCHAIN_VERSIONS = {
-    "go": re.compile(r"1\.25\.[0-9]+"),
+    "go": re.compile(r"1\.(?:25|26)\.[0-9]+"),
     "node": re.compile(r"22\.[0-9]+\.[0-9]+"),
     "python": re.compile(r"3\.12\.[0-9]+"),
 }
@@ -553,12 +553,16 @@ class VerificationRuntimes:
             for toolchain in toolchains.values():
                 observed_lock = _hash(workspace / toolchain.lock_file)
                 observed_config = _hash(workspace / toolchain.config_file)
-                if (
-                    observed_lock not in toolchain.allowed_lock_sha256
-                    or observed_config not in toolchain.allowed_config_sha256
-                ):
+                mismatched = []
+                if observed_lock not in toolchain.allowed_lock_sha256:
+                    mismatched.append(toolchain.lock_file)
+                if observed_config not in toolchain.allowed_config_sha256:
+                    mismatched.append(toolchain.config_file)
+                if mismatched:
                     raise VerificationRuntimeError(
-                        "Workspace lock/config differs from the prepared toolchain"
+                        "Workspace lock/config differs from the prepared toolchain ("
+                        + ", ".join(mismatched)
+                        + ")"
                     )
                 observed_inputs[toolchain.lock_file] = observed_lock
                 observed_inputs[toolchain.config_file] = observed_config

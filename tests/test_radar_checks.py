@@ -889,9 +889,22 @@ def test_prepared_toolchain_supports_multi_branch_allowed_config_digests_and_pin
         lease_staging.verify()
     lease_staging.close()
 
-    # 3. Any unapproved config hash is still rejected at prepare().
+    # 3. Any unapproved config hash is still rejected at prepare() with the exact filename.
     (workspace / "backend/go.mod").write_bytes(b"module unapproved\n")
-    with pytest.raises(VerificationRuntimeError, match="differs from the prepared toolchain"):
+    with pytest.raises(
+        VerificationRuntimeError, match=r"differs from the prepared toolchain \(backend/go\.mod\)"
+    ):
         VerificationRuntimes(configured).prepare(
             configured.projects[123], profile, workspace, "autofix-" + "6" * 32
         )
+
+
+def test_go_1_26_toolchain_and_runner_version_are_accepted():
+    from autofix.repair_checks import require_go_version
+    from autofix.verification_runtimes import TOOLCHAIN_VERSIONS
+
+    assert TOOLCHAIN_VERSIONS["go"].fullmatch("1.25.14")
+    assert TOOLCHAIN_VERSIONS["go"].fullmatch("1.26.11")
+    assert not TOOLCHAIN_VERSIONS["go"].fullmatch("1.24.9")
+    assert require_go_version("go version go1.25.14 linux/amd64\n") == "1.25.14"
+    assert require_go_version("go version go1.26.11 linux/amd64\n") == "1.26.11"
