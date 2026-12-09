@@ -17,6 +17,8 @@ from autofix.processes import available_memory_mb
 from autofix.ready_issues import ReadyIssues
 from autofix.release import release_identity
 from autofix.release_qualification import ManualBanterQualification, MRReleaseQualification
+from autofix.retention import MonitoringRetention
+from autofix.storage_retention import WorkspaceRetention
 from autofix.store import Store
 from autofix.worker import Worker
 
@@ -93,6 +95,7 @@ class Runtime:
         self._owner_request_lock = threading.Lock()
         self._shutdown_lock = threading.RLock()
         self._shutdown_held = False
+        self.retention_interval_seconds = 1800.0
         self.owned_merge_requests = OwnedMergeRequests(settings, self.inventory_context)
         self.ready_issues = ReadyIssues(settings, self.inventory_context)
 
@@ -266,6 +269,48 @@ class Runtime:
             self.process_owner_requests()
             self.stop_event.wait(0.1)
 
+    def _run_retention_pass(self) -> None:
+        """Prune expired workspaces, orphaned execution dirs and monitoring history.
+
+        Never runs while the runtime is in Automation Hold or shutting down.
+        Workspace retention runs before monitoring retention so report compaction
+        cannot hide workspace paths.
+        """
+        if not self.automation.enabled() or self._closing or self.stop_event.is_set():
+            return
+        try:
+            storage = WorkspaceRetention(
+                self.settings, self.store, stop_event=self.stop_event
+            ).prune()
+            if storage.workspaces_removed or storage.execution_dirs_removed or storage.failed:
+                log.info(
+                    "Storage retention pass completed: workspaces=%s execution_dirs=%s "
+                    "bytes=%s skipped=%s failed=%s",
+                    storage.workspaces_removed,
+                    storage.execution_dirs_removed,
+                    storage.bytes_reclaimed,
+                    storage.skipped,
+                    storage.failed,
+                )
+        except Exception:
+            log.exception("Workspace retention pass failed")
+        if not self.automation.enabled() or self._closing or self.stop_event.is_set():
+            return
+        try:
+            monitoring = MonitoringRetention(self.settings, self.store).prune()
+            if any(monitoring.values()):
+                log.info("Monitoring retention pass completed: %s", monitoring)
+        except Exception:
+            log.exception("Monitoring retention pass failed")
+
+    def _retention_loop(self) -> None:
+        while not self.stop_event.is_set():
+            try:
+                self._run_retention_pass()
+            except Exception:
+                log.exception("Retention loop iteration failed")
+            self.stop_event.wait(self.retention_interval_seconds)
+
     def process_owner_requests(self):
         """Only explicit requests for this process can reach qualification.
 
@@ -324,6 +369,8 @@ class Runtime:
                 for slot in range(1, self.settings.max_agents + 1):
                     if f"worker-{slot}" not in existing:
                         self._start_thread(f"worker-{slot}", lambda slot=slot: self._work(slot))
+                if "storage-retention" not in existing:
+                    self._start_thread("storage-retention", self._retention_loop)
 
     def _execution_adapters(self, settings, store, stop, automation):
         from autofix.automation_policies import StandingAutomationPolicies
