@@ -22,7 +22,7 @@ from autofix.store import decode_report
 
 log = logging.getLogger(__name__)
 
-PUBLISHED_GRACE_DAYS = 7
+PUBLISHED_GRACE_DAYS = 0
 BACKSTOP_DAYS = 30
 DEFAULT_MAX_ITEMS = 50
 MAX_OWNER_FILE_BYTES = 64 * 1024
@@ -373,7 +373,9 @@ class WorkspaceRetention:
                 schedule(keep, "backstop_expired")
             elif keep.status in DELETE_NEWEST_STATUSES:
                 schedule(keep, f"status_{keep.status}")
-            elif keep.status == "published" and completed < published_cutoff:
+            elif keep.status == "published" and (
+                self.published_grace_days <= 0 or completed < published_cutoff
+            ):
                 schedule(keep, "published_grace_expired")
 
         return planned

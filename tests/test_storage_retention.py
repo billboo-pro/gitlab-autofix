@@ -97,15 +97,16 @@ def _insert_job(
 @pytest.mark.parametrize(
     ("status", "position", "age_days", "expect_deleted"),
     [
-        # Newest job for a resource: inside 7-day grace (2 days old)
-        ("published", "newest", 2, False),
+        # Newest job for a resource: recent (0–2 days old; default published_grace_days=0)
+        ("published", "newest", 0, True),
+        ("published", "newest", 2, True),
         ("needs_human", "newest", 2, False),
         ("canceled", "newest", 2, False),
         ("skipped", "newest", 2, True),
         ("reported", "newest", 2, True),
         ("dry_run", "newest", 2, True),
         ("not_a_code_issue", "newest", 2, True),
-        # Newest job for a resource: outside 7-day grace, inside 30-day backstop (10 days old)
+        # Newest job for a resource: mid-age, inside 30-day backstop (10 days old)
         ("published", "newest", 10, True),
         ("needs_human", "newest", 10, False),
         ("canceled", "newest", 10, False),
@@ -581,3 +582,25 @@ def test_directory_bytes_fd_uses_bounded_fds_on_wide_trees(tmp_path):
         size = _directory_bytes_fd(root_fd, "node_modules")
 
     assert size == 12_000
+
+
+def test_explicit_published_grace_days_is_still_honored(settings, store):
+    marker = _marker(80)
+    ws = _make_workspace(settings.workspace_dir, f"123-team-app-1-{marker}")
+    _insert_job(
+        store,
+        resource="issue:123:80",
+        status="published",
+        finished=NOW - 2 * DAY,
+        marker=marker,
+        workspace=ws,
+        dedupe_key="published-grace",
+    )
+
+    kept = WorkspaceRetention(settings, store, published_grace_days=7, now=lambda: NOW).prune()
+    assert kept.workspaces_removed == 0
+    assert ws.exists()
+
+    removed = WorkspaceRetention(settings, store, published_grace_days=0, now=lambda: NOW).prune()
+    assert removed.workspaces_removed == 1
+    assert not ws.exists()
