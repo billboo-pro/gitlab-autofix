@@ -562,3 +562,22 @@ def test_runtime_respects_automation_hold_and_runs_both_retentions_when_enabled(
         assert runtime.healthy() is True
     finally:
         runtime.stop()
+
+
+def test_directory_bytes_fd_uses_bounded_fds_on_wide_trees(tmp_path):
+    from autofix.evidence import directory_fd
+    from autofix.storage_retention import _directory_bytes_fd
+
+    root = tmp_path / "wide-root"
+    root.mkdir(mode=0o700)
+    target = root / "node_modules"
+    target.mkdir(mode=0o700)
+    for index in range(1200):
+        pkg = target / f"pkg-{index:04d}"
+        pkg.mkdir(mode=0o700)
+        (pkg / "index.js").write_bytes(b"1234567890")
+
+    with directory_fd(root) as root_fd:
+        size = _directory_bytes_fd(root_fd, "node_modules")
+
+    assert size == 12_000

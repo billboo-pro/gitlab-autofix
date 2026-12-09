@@ -89,48 +89,36 @@ def _make_writable_relative_dir(root_fd: int, root_path: Path, relative: Path) -
         os.close(fd)
 
 
-def _directory_bytes_fd(dir_fd: int, name: str) -> int:
-    total = 0
+def _directory_bytes_fd(dir_fd: int, name: str, *, _depth: int = 0) -> int:
+    if _depth > 128:
+        return 0
     uid = os.getuid()
     try:
         fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dir_fd)
     except OSError:
         return 0
-    stack = [fd]
+    total = 0
+    subdirs: list[str] = []
     try:
-        while stack:
-            current = stack.pop()
-            try:
-                if os.fstat(current).st_uid != uid:
+        if os.fstat(fd).st_uid != uid:
+            return 0
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                try:
+                    info = entry.stat(follow_symlinks=False)
+                except OSError:
                     continue
-                with os.scandir(current) as entries:
-                    for entry in entries:
-                        try:
-                            info = entry.stat(follow_symlinks=False)
-                        except OSError:
-                            continue
-                        if stat.S_ISDIR(info.st_mode):
-                            try:
-                                child = os.open(
-                                    entry.name,
-                                    os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW,
-                                    dir_fd=current,
-                                )
-                            except OSError:
-                                continue
-                            stack.append(child)
-                        elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
-                            total += info.st_size
-            except OSError:
-                continue
-            finally:
-                os.close(current)
+                if stat.S_ISDIR(info.st_mode):
+                    subdirs.append(entry.name)
+                elif stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+                    total += info.st_size
+        # scandir() is closed before recursing so open FDs stay O(depth), never O(width).
+        for subdir in subdirs:
+            total += _directory_bytes_fd(fd, subdir, _depth=_depth + 1)
+    except OSError:
+        return total
     finally:
-        for remaining in stack:
-            try:
-                os.close(remaining)
-            except OSError:
-                pass
+        os.close(fd)
     return total
 
 
