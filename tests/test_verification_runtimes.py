@@ -584,3 +584,97 @@ def test_normal_agent_run_carries_prepared_runtime_through_independent_checks(
     assert completed.details["worker_verification"]["verified"] is True
     assert completed.details["execution_runtime"]["fresh_worker_view"] is True
     assert completed.details["worker_verification"]["checks"][0]["executed_cases"] == 2
+    assert list((configured.state_dir / "runtime").glob("*-execution")) == []
+
+
+def test_verification_lease_close_removes_readonly_exec_dir_and_is_idempotent(settings, tmp_path):
+    from autofix.verification_runtimes import VerificationRuntimes
+
+    configured, workspace = prepared(settings, tmp_path)
+    check = SimpleNamespace(kind="unit", path="regression.unit.test.ts")
+    lease = VerificationRuntimes(configured).prepare(
+        configured.projects[123], SimpleNamespace(checks=(check,)), workspace, "autofix-" + "5" * 32
+    )
+    outside = tmp_path / "outside"
+    outside.mkdir(mode=0o700)
+    preserved_target = outside / "keep.txt"
+    preserved_target.write_text("do not delete\n")
+
+    # Simulate Go-style read-only cache dirs (0o555), unreadable subdirs (0o000),
+    # read-only files (0o444), and a symlink pointing outside the execution root.
+    go_cache = lease.root / "go-state" / "gocache"
+    go_cache.mkdir(parents=True, mode=0o700)
+    cached_file = go_cache / "artifact.a"
+    cached_file.write_text("cached\n")
+    cached_file.chmod(0o444)
+    go_cache.chmod(0o555)
+    (lease.root / "go-state").chmod(0o555)
+
+    locked = lease.root / "locked-dir"
+    locked.mkdir(mode=0o700)
+    (locked / "nested.txt").write_text("nested\n")
+    locked.chmod(0o000)
+
+    (lease.root / "escape-link").symlink_to(outside, target_is_directory=True)
+
+    assert lease.root.exists()
+    lease.close()
+    assert lease.closed is True
+    assert not lease.root.exists()
+    assert preserved_target.read_text() == "do not delete\n"
+
+    # Calling close() again is a no-op and never raises.
+    lease.close()
+    assert lease.closed is True
+
+
+def test_verification_lease_close_refuses_symlinked_root(tmp_path):
+    from autofix.verification_runtimes import VerificationLease
+
+    target = tmp_path / "real-dir"
+    target.mkdir(mode=0o700)
+    sentinel = target / "sentinel.txt"
+    sentinel.write_text("untouched\n")
+    link = tmp_path / "symlink-execution"
+    link.symlink_to(target, target_is_directory=True)
+
+    lease = VerificationLease(
+        tmp_path / "runtime.json",
+        "0" * 64,
+        None,
+        None,
+        link,
+        tmp_path,
+        tmp_path,
+        None,
+        "autofix-" + "6" * 32,
+        (),
+        {},
+    )
+    lease.close()
+
+    assert lease.closed is True
+    assert link.is_symlink()
+    assert sentinel.read_text() == "untouched\n"
+
+
+def test_verification_runtime_prepare_cleans_up_root_on_partial_failure(
+    settings, tmp_path, monkeypatch
+):
+    from autofix.verification_runtimes import VerificationRuntimeError, VerificationRuntimes
+
+    configured, workspace = prepared(settings, tmp_path)
+    check = SimpleNamespace(kind="unit", path="regression.unit.test.ts")
+    marker = "autofix-" + "7" * 32
+
+    def fail_attach(_workspace, _materialized):
+        raise OSError("simulated failure after materialization")
+
+    monkeypatch.setattr("autofix.verification_runtimes._attach_modules", fail_attach)
+
+    with pytest.raises(VerificationRuntimeError):
+        VerificationRuntimes(configured).prepare(
+            configured.projects[123], SimpleNamespace(checks=(check,)), workspace, marker
+        )
+
+    assert not (configured.state_dir / "runtime" / f"{marker}-execution").exists()

@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shlex
@@ -9,6 +10,8 @@ import shutil
 import stat
 from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
+
+log = logging.getLogger(__name__)
 
 MAX_DESCRIPTOR = 64 * 1024**2
 MAX_FILES = 65536
@@ -511,28 +514,32 @@ class VerificationRuntimes:
                     raise VerificationRuntimeError("Prepared runtime state directory is unsafe")
                 root = parent / (marker + "-execution")
                 root.mkdir(mode=0o700)
-                agent = unit.materialize(root / "agent")
-                server = mcp.materialize(root / "gitlab")
-                (root / "tmp").mkdir(mode=0o700)
-                (root / "network-denials.jsonl").touch(mode=0o600)
-                (root / "empty-npmrc").touch(mode=0o600)
-                inode = _attach_modules(workspace, agent)
-                return VerificationLease(
-                    path,
-                    hashlib.sha256(content).hexdigest(),
-                    unit,
-                    mcp,
-                    root,
-                    workspace,
-                    server,
-                    inode,
-                    marker,
-                    profile.checks,
-                    {
-                        "pnpm-lock.yaml": selected["lock_sha256"],
-                        "vitest.config.ts": selected["config_sha256"],
-                    },
-                )
+                try:
+                    agent = unit.materialize(root / "agent")
+                    server = mcp.materialize(root / "gitlab")
+                    (root / "tmp").mkdir(mode=0o700)
+                    (root / "network-denials.jsonl").touch(mode=0o600)
+                    (root / "empty-npmrc").touch(mode=0o600)
+                    inode = _attach_modules(workspace, agent)
+                    return VerificationLease(
+                        path,
+                        hashlib.sha256(content).hexdigest(),
+                        unit,
+                        mcp,
+                        root,
+                        workspace,
+                        server,
+                        inode,
+                        marker,
+                        profile.checks,
+                        {
+                            "pnpm-lock.yaml": selected["lock_sha256"],
+                            "vitest.config.ts": selected["config_sha256"],
+                        },
+                    )
+                except Exception:
+                    _remove_execution_root(root)
+                    raise
             if data["format_version"] != 2:
                 raise VerificationRuntimeError(
                     "Prepared Go/Node toolchains require descriptor format_version 2"
@@ -586,49 +593,53 @@ class VerificationRuntimes:
                 raise VerificationRuntimeError("Prepared runtime state directory is unsafe")
             root = parent / (marker + "-execution")
             root.mkdir(mode=0o700)
-            materialized = {
-                name: toolchain.bundle.materialize(root / name)
-                for name, toolchain in toolchains.items()
-            }
-            dependency_roots = {
-                name: dependency.materialize(root / "deps" / name)
-                for name, dependency in dependencies.items()
-                if (name == "go-modules" and "go" in needed)
-                or (name == "node-modules" and "node" in needed)
-            }
-            node_directory = ""
-            node_modules_inode = None
-            if "node" in toolchains:
-                parent_path = PurePosixPath(toolchains["node"].config_file).parent
-                node_directory = "" if str(parent_path) == "." else str(parent_path)
-                if "node-modules" in dependency_roots:
-                    target = workspace / node_directory if node_directory else workspace
-                    node_modules_inode = _attach_modules(
-                        target, dependency_roots["node-modules"]
-                    )
-            server = mcp.materialize(root / "gitlab")
-            (root / "tmp").mkdir(mode=0o700)
-            (root / "network-denials.jsonl").touch(mode=0o600)
-            (root / "empty-npmrc").touch(mode=0o600)
-            return VerificationLease(
-                path,
-                hashlib.sha256(content).hexdigest(),
-                None,
-                mcp,
-                root,
-                workspace,
-                server,
-                None,
-                marker,
-                profile.checks,
-                observed_inputs,
-                toolchains=toolchains,
-                toolchain_roots=materialized,
-                dependencies=dependencies,
-                dependency_roots=dependency_roots,
-                node_directory=node_directory,
-                node_modules_inode=node_modules_inode,
-            )
+            try:
+                materialized = {
+                    name: toolchain.bundle.materialize(root / name)
+                    for name, toolchain in toolchains.items()
+                }
+                dependency_roots = {
+                    name: dependency.materialize(root / "deps" / name)
+                    for name, dependency in dependencies.items()
+                    if (name == "go-modules" and "go" in needed)
+                    or (name == "node-modules" and "node" in needed)
+                }
+                node_directory = ""
+                node_modules_inode = None
+                if "node" in toolchains:
+                    parent_path = PurePosixPath(toolchains["node"].config_file).parent
+                    node_directory = "" if str(parent_path) == "." else str(parent_path)
+                    if "node-modules" in dependency_roots:
+                        target = workspace / node_directory if node_directory else workspace
+                        node_modules_inode = _attach_modules(
+                            target, dependency_roots["node-modules"]
+                        )
+                server = mcp.materialize(root / "gitlab")
+                (root / "tmp").mkdir(mode=0o700)
+                (root / "network-denials.jsonl").touch(mode=0o600)
+                (root / "empty-npmrc").touch(mode=0o600)
+                return VerificationLease(
+                    path,
+                    hashlib.sha256(content).hexdigest(),
+                    None,
+                    mcp,
+                    root,
+                    workspace,
+                    server,
+                    None,
+                    marker,
+                    profile.checks,
+                    observed_inputs,
+                    toolchains=toolchains,
+                    toolchain_roots=materialized,
+                    dependencies=dependencies,
+                    dependency_roots=dependency_roots,
+                    node_directory=node_directory,
+                    node_modules_inode=node_modules_inode,
+                )
+            except Exception:
+                _remove_execution_root(root)
+                raise
         except (OSError, ValueError, KeyError, TypeError) as error:
             raise VerificationRuntimeError(
                 "Prepared execution runtime could not be prepared"
@@ -649,6 +660,65 @@ def _attach_modules(workspace, materialized):
         else:
             (modules / package.name).symlink_to(package.resolve(), target_is_directory=True)
     return modules.stat().st_ino
+
+
+def _make_writable_dir(path: Path, boundary: Path) -> None:
+    if path != boundary and boundary not in path.parents:
+        return
+    try:
+        info = path.lstat()
+    except OSError:
+        return
+    if stat.S_ISDIR(info.st_mode) and info.st_uid == os.getuid():
+        try:
+            os.chmod(path, 0o700)
+        except OSError:
+            pass
+
+
+def _remove_execution_root(root: Path) -> None:
+    root = Path(root)
+    try:
+        info = root.lstat()
+    except FileNotFoundError:
+        return
+    except OSError:
+        log.warning("Could not inspect execution runtime directory for cleanup: %s", root)
+        return
+    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.getuid():
+        log.warning("Refusing to remove non-owned execution runtime path: %s", root)
+        return
+
+    def _onexc(func, failed_path, exc):
+        if isinstance(exc, FileNotFoundError):
+            return
+        if isinstance(exc, PermissionError) and func in (os.unlink, os.rmdir):
+            target = Path(failed_path)
+            _make_writable_dir(target.parent, root)
+            _make_writable_dir(target, root)
+            func(failed_path)
+            return
+        raise exc
+
+    try:
+        _make_writable_dir(root, root)
+        shutil.rmtree(root, onexc=_onexc)
+    except FileNotFoundError:
+        return
+    except OSError:
+        try:
+            for current, dirs, _files in os.walk(root, followlinks=False):
+                current_path = Path(current)
+                _make_writable_dir(current_path, root)
+                for name in dirs:
+                    _make_writable_dir(current_path / name, root)
+            shutil.rmtree(root, onexc=_onexc)
+        except FileNotFoundError:
+            return
+        except OSError:
+            log.warning(
+                "Could not fully remove execution runtime directory: %s", root, exc_info=True
+            )
 
 
 class VerificationLease:
@@ -979,3 +1049,4 @@ class VerificationLease:
 
     def close(self):
         self.closed = True
+        _remove_execution_root(self.root)
