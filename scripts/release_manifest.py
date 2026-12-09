@@ -10,7 +10,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 FRONTEND = ROOT.parent / "gitlab-autofix-frontend"
-VERSION = "1.0.0-rc.31"
+VERSION = "1.0.0-rc.32"
 TAG = f"v{VERSION}"
 
 
