@@ -182,7 +182,7 @@ class Settings:
     agent_memory_mb: int = 4096
     check_memory_mb: int = 4096
     agent_runtime_seconds: int = 5400
-    max_mr_attempts: int = 3
+    max_mr_attempts: int = 5
     vitest_workers: int = 1
     systemd_scope: str = "auto"
     host: str = "127.0.0.1"
@@ -293,7 +293,7 @@ class Settings:
             agent_memory_mb=integer("AGENT_MEMORY_MB", 4096, 0),
             check_memory_mb=integer("CHECK_MEMORY_MB", 4096, 0),
             agent_runtime_seconds=integer("AGENT_RUNTIME_SECONDS", 5400),
-            max_mr_attempts=integer("MAX_MR_ATTEMPTS", 3),
+            max_mr_attempts=integer("MAX_MR_ATTEMPTS", 5),
             vitest_workers=vitest_workers,
             systemd_scope=scope,
             host=get("HOST", "127.0.0.1"),

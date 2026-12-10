@@ -7,7 +7,7 @@
   },
   "agents": {
     "build": {
-      "steps": 135
+      "steps": 150
     },
     "compaction": {
       "model": "litellm/tencent-minimax-m3.1-flash"

@@ -891,8 +891,11 @@ class MonitoringQueries:
             and raw_duration >= 0
             else None
         )
+        raw_limit = raw.get("step_limit")
+        step_limit = raw_limit if type(raw_limit) is int and raw_limit > 0 else None
         return {
             **counts,
+            "step_limit": step_limit,
             "estimated_cost_usd": cost,
             "cost_status": status,
             "model": self._text(raw.get("model"), 256) or None,

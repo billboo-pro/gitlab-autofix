@@ -4,6 +4,7 @@ import json
 import os
 import re
 import stat
+import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -12,6 +13,9 @@ from autofix.models import AgentResult, Event
 from autofix.workspaces import WorkspaceError, git, safe_environment
 
 RESUME_MAX_STEPS = 60
+MAX_UNTRACKED_FILES = 256
+MAX_UNTRACKED_FILE_BYTES = 8 * 1024 * 1024
+MAX_UNTRACKED_TOTAL_BYTES = 32 * 1024 * 1024
 _SHA40 = re.compile(r"^[a-f0-9]{40}$")
 
 
@@ -123,6 +127,113 @@ def inspect_preserved_candidate(
         dirty=dirty,
         report=report,
     )
+
+
+def _copy_untracked_files(
+    source_workspace: Path, dest_workspace: Path, env: dict
+) -> list[str]:
+    """Copy non-ignored untracked regular files from a preserved workspace to a fresh clone."""
+    proc = subprocess.run(
+        ["git", "ls-files", "--others", "--exclude-standard", "-z"],
+        cwd=source_workspace,
+        capture_output=True,
+        env=env,
+        timeout=60,
+    )
+    if proc.returncode != 0:
+        raise CandidateReplayError("Could not enumerate preserved untracked files")
+    raw_names = [entry for entry in proc.stdout.split(b"\x00") if entry]
+    if len(raw_names) > MAX_UNTRACKED_FILES:
+        raise CandidateReplayError("Preserved workspace has too many untracked files to resume")
+
+    uid = os.getuid()
+    total_bytes = 0
+    copied: list[str] = []
+    for raw in raw_names:
+        try:
+            relative_str = raw.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise CandidateReplayError("Preserved untracked filename is not valid UTF-8") from exc
+        rel = Path(relative_str)
+        if (
+            not rel.parts
+            or rel.is_absolute()
+            or ".." in rel.parts
+            or rel.parts[0] == ".git"
+        ):
+            raise CandidateReplayError("Refusing unsafe preserved untracked file path")
+
+        # Verify no ancestor or leaf inside source_workspace is a symlink.
+        current_src = source_workspace
+        for part in rel.parts:
+            current_src = current_src / part
+            try:
+                info = current_src.lstat()
+            except OSError as exc:
+                raise CandidateReplayError("Could not inspect preserved untracked file") from exc
+            if stat.S_ISLNK(info.st_mode):
+                raise CandidateReplayError(
+                    "Refusing symlinked untracked path in preserved workspace"
+                )
+
+        try:
+            src_fd = os.open(current_src, os.O_RDONLY | os.O_NOFOLLOW)
+            with os.fdopen(src_fd, "rb") as handle:
+                st = os.fstat(handle.fileno())
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != uid:
+                    raise CandidateReplayError(
+                        "Preserved untracked entry must be an owned regular file"
+                    )
+                if st.st_size > MAX_UNTRACKED_FILE_BYTES:
+                    raise CandidateReplayError(
+                        "Preserved untracked file exceeds resume size bound"
+                    )
+                data = handle.read(MAX_UNTRACKED_FILE_BYTES + 1)
+                if len(data) > MAX_UNTRACKED_FILE_BYTES:
+                    raise CandidateReplayError(
+                        "Preserved untracked file exceeds resume size bound"
+                    )
+                total_bytes += len(data)
+                if total_bytes > MAX_UNTRACKED_TOTAL_BYTES:
+                    raise CandidateReplayError(
+                        "Preserved untracked files exceed total resume size bound"
+                    )
+                executable = bool(st.st_mode & 0o111)
+        except CandidateReplayError:
+            raise
+        except OSError as exc:
+            raise CandidateReplayError("Could not read preserved untracked file") from exc
+
+        # Create destination parent directories safely without traversing symlinks.
+        current_dst = dest_workspace
+        for part in rel.parts[:-1]:
+            current_dst = current_dst / part
+            if current_dst.exists() or current_dst.is_symlink():
+                dst_info = current_dst.lstat()
+                if stat.S_ISLNK(dst_info.st_mode) or not stat.S_ISDIR(dst_info.st_mode):
+                    raise CandidateReplayError(
+                        "Destination path conflicts with non-directory during resume"
+                    )
+            else:
+                current_dst.mkdir(mode=0o700)
+        dest_file = current_dst / rel.parts[-1]
+        if dest_file.exists() or dest_file.is_symlink():
+            raise CandidateReplayError(
+                "Preserved untracked file conflicts with an existing file in fresh workspace"
+            )
+        mode = 0o700 if executable else 0o600
+        try:
+            dst_fd = os.open(
+                dest_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, mode
+            )
+            with os.fdopen(dst_fd, "wb") as out:
+                out.write(data)
+        except OSError as exc:
+            raise CandidateReplayError(
+                "Could not write preserved untracked file into fresh workspace"
+            ) from exc
+        copied.append(relative_str)
+    return copied
 
 
 def materialize_preserved_candidate(
@@ -248,14 +359,13 @@ def materialize_preserved_candidate(
             rebased = True
 
     applied_dirty = False
+    copied_untracked: list[str] = []
     if allow_dirty and candidate.dirty:
         try:
             patch = git(candidate.workspace, "diff", "HEAD", env=env, strip=False, quiet=True)
         except WorkspaceError as exc:
             raise CandidateReplayError("Could not read preserved workspace diff") from exc
         if patch.strip():
-            import subprocess
-
             proc = subprocess.run(
                 ["git", "apply", "--whitespace=nowarn", "-"],
                 cwd=workspace,
@@ -270,11 +380,15 @@ def materialize_preserved_candidate(
                     "Could not apply preserved uncommitted changes onto fresh workspace"
                 )
             applied_dirty = True
+        copied_untracked = _copy_untracked_files(candidate.workspace, workspace, env)
+        if copied_untracked:
+            applied_dirty = True
     return {
         "source_job_id": candidate.job_id,
         "candidate_commit": effective_commit,
         "rebased_onto_base": rebased,
         "applied_dirty_diff": applied_dirty,
+        "copied_untracked_files": len(copied_untracked),
     }
 
 

@@ -312,3 +312,74 @@ def test_issue_new_replay_cleanly_cherry_picks_when_main_advances(settings, stor
             git(fixture.api.remote, "rev-parse", f"{published_commit}^", env=safe_environment())
             == new_main
         )
+
+
+def test_materialize_preserved_candidate_copies_untracked_files_and_skips_ignored(tmp_path):
+    from autofix.candidate_replay import (
+        CandidateReplayError,
+        PreservedCandidate,
+        materialize_preserved_candidate,
+    )
+    from autofix.models import Event
+
+    env = {
+        **safe_environment(),
+        "GIT_AUTHOR_NAME": "Fixture",
+        "GIT_AUTHOR_EMAIL": "fixture@example.invalid",
+        "GIT_COMMITTER_NAME": "Fixture",
+        "GIT_COMMITTER_EMAIL": "fixture@example.invalid",
+    }
+    origin = tmp_path / "origin.git"
+    git(tmp_path, "init", "--bare", "-b", "main", str(origin), env=env)
+
+    src = tmp_path / "preserved"
+    git(tmp_path, "clone", str(origin), str(src), env=env)
+    (src / ".gitignore").write_text("ignored.tmp\nnode_modules/\n")
+    (src / "tracked.ts").write_text("export const v = 1;\n")
+    git(src, "add", ".gitignore", "tracked.ts", env=env)
+    git(src, "commit", "-m", "init", env=env)
+    git(src, "push", "origin", "HEAD:main", env=env)
+    base = git(src, "rev-parse", "HEAD", env=env)
+
+    # Simulate an unfinished run: tracked edit + new nested untracked files + ignored debris.
+    (src / "tracked.ts").write_text("export const v = 2;\n")
+    nested = src / "packages" / "app" / "new-feature.ts"
+    nested.parent.mkdir(parents=True, mode=0o700)
+    nested.write_text("export const sweep = true;\n")
+    script = src / "bin-helper.sh"
+    script.write_text("#!/bin/sh\necho ok\n")
+    script.chmod(0o700)
+    (src / "ignored.tmp").write_text("do not copy\n")
+    (src / "node_modules").mkdir(mode=0o700)
+    (src / "node_modules" / "pkg.js").write_text("ignored module\n")
+
+    fresh = tmp_path / "fresh"
+    git(tmp_path, "clone", str(origin), str(fresh), env=env)
+
+    candidate = PreservedCandidate(
+        job_id=138,
+        event=Event("issue_fix", 123, 3036, branch="fix/issue-3036"),
+        workspace=src,
+        commit=base,
+        dirty=True,
+        report={"execution_target": {"kind": "issue_new", "base_branch_sha": base}},
+    )
+    info = materialize_preserved_candidate(candidate, fresh, base, allow_dirty=True)
+
+    assert info["applied_dirty_diff"] is True
+    assert info["copied_untracked_files"] == 2
+    assert (fresh / "tracked.ts").read_text() == "export const v = 2;\n"
+    assert (fresh / "packages" / "app" / "new-feature.ts").read_text() == "export const sweep = true;\n"
+    assert (fresh / "bin-helper.sh").read_text() == "#!/bin/sh\necho ok\n"
+    assert (fresh / "bin-helper.sh").stat().st_mode & 0o100
+    assert not (fresh / "ignored.tmp").exists()
+    assert not (fresh / "node_modules").exists()
+
+    # Symlinked untracked files must be refused cleanly.
+    outside = tmp_path / "outside.txt"
+    outside.write_text("secret\n")
+    (src / "escape-link.ts").symlink_to(outside)
+    fresh2 = tmp_path / "fresh2"
+    git(tmp_path, "clone", str(origin), str(fresh2), env=env)
+    with pytest.raises(CandidateReplayError, match="symlinked untracked"):
+        materialize_preserved_candidate(candidate, fresh2, base, allow_dirty=True)

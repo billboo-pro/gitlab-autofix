@@ -160,8 +160,9 @@ class UsageTracker:
 
     MAX_LINE_BYTES = 512 * 1024
 
-    def __init__(self, *, model: str | None = None):
+    def __init__(self, *, model: str | None = None, step_limit: int | None = None):
         self.model = model or None
+        self.step_limit = step_limit if type(step_limit) is int and step_limit > 0 else None
         self.decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self.pending = ""
         self.dropping = False
@@ -253,7 +254,7 @@ class UsageTracker:
             and self.cost_sum > 0.0
         )
         duration = _non_negative_float(duration_seconds)
-        return {
+        payload = {
             "steps_used": self.steps_used,
             "tokens_input": self.tokens_input,
             "tokens_output": self.tokens_output,
@@ -266,6 +267,9 @@ class UsageTracker:
             "model": self.model,
             "duration_seconds": round(duration, 3) if duration is not None else None,
         }
+        if self.step_limit is not None:
+            payload["step_limit"] = self.step_limit
+        return payload
 
     def finish(self, *, duration_seconds: float | None = None) -> dict:
         self.pending += self.decoder.decode(b"", final=True)
@@ -700,7 +704,7 @@ class Runner:
                 if type(max_steps) is int and max_steps > 0:
                     build_agent["steps"] = max_steps
                 else:
-                    build_agent.setdefault("steps", 135)
+                    build_agent.setdefault("steps", 150)
         server = content["mcp"]["servers"]["gitlab"]
         if execution_runtime is not None:
             prepared = execution_runtime.mcp_server()
@@ -814,7 +818,12 @@ class Runner:
             max_steps=max_steps,
             job=job,
         )
-        runtime_model = json.loads(config.read_text())["model"]
+        config_data = json.loads(config.read_text())
+        runtime_model = config_data["model"]
+        configured_steps = ((config_data.get("agents") or {}).get("build") or {}).get("steps")
+        effective_step_limit = (
+            configured_steps if type(configured_steps) is int and configured_steps > 0 else None
+        )
         log_path = self.settings.state_dir / "logs" / f"job-{job.id}-{uuid.uuid4().hex[:8]}.log"
         env = safe_environment()
         heap_mb = (
@@ -859,7 +868,7 @@ class Runner:
             prompt,
         ]
         capture = None
-        tracker = UsageTracker(model=job.model_selection.model)
+        tracker = UsageTracker(model=job.model_selection.model, step_limit=effective_step_limit)
         saw_stream = False
         started_at: float | None = None
         usage: dict | None = None

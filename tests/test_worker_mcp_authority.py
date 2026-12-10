@@ -464,11 +464,11 @@ def test_existing_mr_mcp_refuses_foreign_closed_or_advanced_authority(change):
 
 def test_repo_opencode_config_bounds_steps_and_assigns_flash_compaction(settings):
     data = json.loads((settings.root / "config/opencode.json").read_text())
-    assert data["agents"]["build"]["steps"] == 135
+    assert data["agents"]["build"]["steps"] == 150
     assert data["agents"]["compaction"]["model"] == "litellm/tencent-minimax-m3.1-flash"
     assert data["compaction"]["auto"] is True
 
-    # Even if a custom config omits agents.build.steps, Runner._config supplies a 135-step bound.
+    # Even if a custom config omits agents.build.steps, Runner._config supplies a 150-step bound.
     minimal = json.loads((settings.root / "config/opencode.json").read_text())
     minimal.pop("agents", None)
     custom = settings.state_dir / "minimal-opencode.json"
@@ -478,7 +478,7 @@ def test_repo_opencode_config_bounds_steps_and_assigns_flash_compaction(settings
     )
     try:
         loaded = json.loads(rendered.read_text())
-        assert loaded["agents"]["build"]["steps"] == 135
+        assert loaded["agents"]["build"]["steps"] == 150
     finally:
         rendered.unlink(missing_ok=True)
 

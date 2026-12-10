@@ -463,6 +463,7 @@
         "description": "Observed OpenCode token and spend telemetry aggregated from step_finish events. Absent pricing or missing step usage reports cost_status='missing' with estimated_cost_usd=null rather than $0.00.",
         "properties": {
           "steps_used": {"type": "integer", "minimum": 0},
+          "step_limit": {"type": ["integer", "null"], "minimum": 1},
           "tokens_input": {"type": "integer", "minimum": 0},
           "tokens_output": {"type": "integer", "minimum": 0},
           "tokens_reasoning": {"type": "integer", "minimum": 0},

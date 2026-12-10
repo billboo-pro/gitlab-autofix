@@ -169,6 +169,7 @@ def test_monitoring_queries_expose_observed_and_missing_usage_with_contract_vali
         assert by_id[job_obs.id]["usage"]["estimated_cost_usd"] == 3.1577
         assert by_id[job_obs.id]["usage"]["cost_status"] == "observed"
         assert by_id[job_obs.id]["usage"]["peak_step_input_tokens"] == 203238
+        assert by_id[job_obs.id]["usage"]["step_limit"] is None
         # $0.00 must be downgraded to missing rather than reported as free.
         assert by_id[job_miss.id]["usage"]["cost_status"] == "missing"
         assert by_id[job_miss.id]["usage"]["estimated_cost_usd"] is None
@@ -177,3 +178,31 @@ def test_monitoring_queries_expose_observed_and_missing_usage_with_contract_vali
         detail = queries.job(job_obs.id)
         assert_contract("JobDetail", detail)
         assert detail["job"]["usage"] == by_id[job_obs.id]["usage"]
+
+        # Job with an explicit step_limit passes contract validation and preserves the bound.
+        active.enqueue(Event("issue_fix", 123, 13, branch="fix/issue-13"), "usage-step-limit")
+        job_limited = active.claim()
+        active.finish(
+            job_limited,
+            "needs_human",
+            {
+                "requires_human_review": True,
+                "usage": {
+                    "steps_used": 150,
+                    "step_limit": 150,
+                    "tokens_input": 1000,
+                    "tokens_output": 200,
+                    "tokens_reasoning": 0,
+                    "tokens_cache_read": 0,
+                    "tokens_cache_write": 0,
+                    "peak_step_input_tokens": 500,
+                    "estimated_cost_usd": 1.25,
+                    "cost_status": "observed",
+                    "model": "litellm/tencent-deepseek-v4-pro",
+                    "duration_seconds": 600.0,
+                },
+            },
+        )
+        limited_detail = queries.job(job_limited.id)
+        assert_contract("JobDetail", limited_detail)
+        assert limited_detail["job"]["usage"]["step_limit"] == 150
