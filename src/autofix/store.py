@@ -13,6 +13,7 @@ from pathlib import Path
 from autofix.automation import SCHEMA_KEY as AUTOMATION_SCHEMA_KEY
 from autofix.automation import Automation
 from autofix.automation import install as install_automation
+from autofix.execution_limits import ExecutionLimitsStore
 from autofix.model_selection import ModelSelection
 from autofix.models import Event, Job
 from autofix.monitoring_storage import SCHEMA_KEY
@@ -86,6 +87,7 @@ class Store:
             raise RuntimeError("Incompatible state requires explicit owner maintenance") from None
         self.automation = Automation(self)
         self.model_selection = ModelSelection(self)
+        self.execution_limits = ExecutionLimitsStore(self)
 
     @classmethod
     def upgrade(cls, path: Path):
@@ -102,6 +104,7 @@ class Store:
         store._validate_compatible()
         store.automation = Automation(store)
         store.model_selection = ModelSelection(store)
+        store.execution_limits = ExecutionLimitsStore(store)
         return store
 
     def _validate_compatible(self):

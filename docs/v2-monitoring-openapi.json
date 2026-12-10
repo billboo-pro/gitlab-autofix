@@ -93,6 +93,15 @@
         "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
       }
     },
+    "/settings/execution-limits": {
+      "put": {
+        "operationId": "set_execution_limits", "tags": ["Controls"], "summary": "Save shared default/retry step limits and repair attempt limit for new work only",
+        "security": [{"browser_session": [], "csrf_header": []}], "parameters": [{"$ref": "#/components/parameters/IdempotencyKey"}],
+        "description": "Audited and revision-checked preference change, allowed while held/off without activating automation or admitting work. A stale revision returns 409 settings_revision_conflict. Matching retries return the historical action without changing the preference again.",
+        "requestBody": {"required": true, "content": {"application/json": {"schema": {"$ref": "#/components/schemas/ExecutionLimitsInput"}}}},
+        "responses": {"200": {"$ref": "#/components/responses/ControlApplied"}, "409": {"$ref": "#/components/responses/Error"}, "default": {"$ref": "#/components/responses/Error"}}
+      }
+    },
     "/projects": {
       "get": {
         "operationId": "list_projects", "tags": ["Monitoring"], "summary": "Safe configured-project choices",
@@ -301,7 +310,7 @@
       "Availability": {"type": "string", "enum": ["pending", "available", "not_recorded", "expired", "withheld", "unknown"], "description": "Availability is independent of check correctness and execution outcome"},
       "JobLifecycle": {"type": "string", "enum": ["queued", "running", "finished", "unknown"]},
       "ExecutionOutcome": {"type": "string", "enum": ["published", "reported", "needs_human", "not_a_code_issue", "skipped", "canceled", "dry_run", "unknown"], "description": "Terminal work result, not a generic success/failure or Verified Repair claim"},
-      "ActionKind": {"type": "string", "enum": ["start", "cancel", "replay_candidate", "reset_budget", "acknowledge", "hold", "pipeline_switch", "set_default_model", "unknown"]},
+      "ActionKind": {"type": "string", "enum": ["start", "cancel", "replay_candidate", "reset_budget", "acknowledge", "hold", "pipeline_switch", "set_default_model", "set_execution_limits", "unknown"]},
       "ActionState": {"type": "string", "enum": ["pending", "applied", "no_op", "rejected", "interrupted", "unknown"]},
       "ReasonCode": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,63}$", "description": "Stable machine reason; clients must tolerate unrecognized codes. Operational access uses authentication_required (401) for revoked/disabled/wrong-audience sessions. Principal-owned control conflicts use idempotency_actor_conflict or idempotency_owner_unavailable (409); untrusted private ingress uses ingress_not_allowed (403). These are not an exhaustive enum."},
       "Resource": {
@@ -326,9 +335,17 @@
         "type": "object", "additionalProperties": false, "required": ["items", "revision", "availability", "observed_at", "refresh_error"],
         "properties": {"items": {"type": "array", "maxItems": 4096, "items": {"$ref": "#/components/schemas/ModelCatalogItem"}}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "availability": {"type": "string", "enum": ["available", "cached", "unavailable"]}, "observed_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "refresh_error": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}}
       },
+      "ExecutionLimitsSettings": {
+        "type": "object", "additionalProperties": false, "required": ["default_step_limit", "retry_step_limit", "repair_attempt_limit", "revision", "updated_at", "updated_by"],
+        "properties": {"default_step_limit": {"type": "integer", "minimum": 10, "maximum": 500}, "retry_step_limit": {"type": "integer", "minimum": 10, "maximum": 500}, "repair_attempt_limit": {"type": "integer", "minimum": 1, "maximum": 20}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "updated_by": {"anyOf": [{"$ref": "#/components/schemas/Actor"}, {"type": "null"}]}}
+      },
+      "ExecutionLimitsInput": {
+        "type": "object", "additionalProperties": false, "required": ["default_step_limit", "retry_step_limit", "repair_attempt_limit", "revision"],
+        "properties": {"default_step_limit": {"type": "integer", "minimum": 10, "maximum": 500}, "retry_step_limit": {"type": "integer", "minimum": 10, "maximum": 500}, "repair_attempt_limit": {"type": "integer", "minimum": 1, "maximum": 20}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}}
+      },
       "ModelSettings": {
         "type": "object", "additionalProperties": false, "required": ["default_model", "revision", "updated_at", "updated_by"],
-        "properties": {"default_model": {"$ref": "#/components/schemas/ModelReference"}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "updated_by": {"anyOf": [{"$ref": "#/components/schemas/Actor"}, {"type": "null"}]}}
+        "properties": {"default_model": {"$ref": "#/components/schemas/ModelReference"}, "revision": {"$ref": "#/components/schemas/SettingsRevision"}, "updated_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "updated_by": {"anyOf": [{"$ref": "#/components/schemas/Actor"}, {"type": "null"}]}, "execution_limits": {"$ref": "#/components/schemas/ExecutionLimitsSettings"}}
       },
       "DefaultModelInput": {
         "type": "object", "additionalProperties": false, "required": ["model", "revision"],
@@ -603,7 +620,7 @@
       "ActionResult": {
         "type": "object", "additionalProperties": false, "required": ["effect", "job_id", "attempts_before", "attempts_after", "acknowledged_at", "reason_code", "message", "applied_at"],
         "description": "Historical control effect/refusal, not current job state. Cancellation requested is not cancellation completed. A replayed reset reports its original before/after values, not another reset.",
-        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "pipeline_armed", "pipeline_disabled", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "default_model_saved", "default_model_unchanged", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "default_model_before": {"$ref": "#/components/schemas/ModelReference"}, "default_model_after": {"$ref": "#/components/schemas/ModelReference"}, "settings_revision": {"$ref": "#/components/schemas/SettingsRevision"}}
+        "properties": {"effect": {"type": "string", "enum": ["pending", "queued", "hold_requested", "pipeline_armed", "pipeline_disabled", "cancellation_requested", "budget_reset", "acknowledged", "already_acknowledged", "already_zero", "default_model_saved", "default_model_unchanged", "execution_limits_saved", "execution_limits_unchanged", "rejected", "interrupted", "unknown"]}, "job_id": {"$ref": "#/components/schemas/NullableId"}, "attempts_before": {"type": ["integer", "null"], "minimum": 0}, "attempts_after": {"type": ["integer", "null"], "minimum": 0}, "acknowledged_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "reason_code": {"anyOf": [{"$ref": "#/components/schemas/ReasonCode"}, {"type": "null"}]}, "message": {"type": "string", "maxLength": 8192}, "applied_at": {"$ref": "#/components/schemas/NullableTimestamp"}, "default_model_before": {"$ref": "#/components/schemas/ModelReference"}, "default_model_after": {"$ref": "#/components/schemas/ModelReference"}, "settings_revision": {"$ref": "#/components/schemas/SettingsRevision"}}
       },
       "ControlReceipt": {
         "type": "object", "additionalProperties": false, "required": ["action_id", "state", "job_id", "replayed", "result", "observed_at"],

@@ -318,6 +318,10 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
     def set_default_model():
         return control("set_default_model", json_body())
 
+    @app.put(PREFIX + "/settings/execution-limits")
+    def set_execution_limits():
+        return control("set_execution_limits", json_body())
+
     @app.post(PREFIX + "/automation/hold")
     def hold_automation():
         return control("hold", json_body())
@@ -381,6 +385,7 @@ def create_monitoring_app(settings, authentication, queries, controls=None):
                 "hold_automation",
                 "set_pipeline_switch",
                 "set_default_model",
+                "set_execution_limits",
                 "cancel_job",
                 "replay_candidate",
                 "acknowledge_job",

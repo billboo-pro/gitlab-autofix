@@ -90,13 +90,14 @@ def validate(path=CONTRACT):
                 "acknowledge_job",
                 "hold_automation",
                 "set_default_model",
+                "set_execution_limits",
             }:
                 if not any(p["name"] == "Idempotency-Key" and p["required"] for p in parameters):
                     raise ValueError("Control operations require an idempotency key")
                 if operation["security"] != [{"browser_session": [], "csrf_header": []}]:
                     raise ValueError("Controls require session AND CSRF credentials")
-    if len(set(operations)) != len(operations) or len(operations) != 27:
-        raise ValueError("Expected 27 uniquely identified monitoring operations")
+    if len(set(operations)) != len(operations) or len(operations) != 28:
+        raise ValueError("Expected 28 uniquely identified monitoring operations")
     examples = 0
     for schema in document["components"]["schemas"].values():
         Draft202012Validator.check_schema(schema)

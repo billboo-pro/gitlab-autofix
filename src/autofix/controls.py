@@ -146,6 +146,12 @@ class OperatorControls:
             "hold": {"runtime_id"},
             "pipeline_switch": {"runtime_id", "enabled", "epoch"},
             "set_default_model": {"model", "revision"},
+            "set_execution_limits": {
+                "default_step_limit",
+                "retry_step_limit",
+                "repair_attempt_limit",
+                "revision",
+            },
         }
         if kind == "reset_budget":
             allowed_keys = [{"project_id", "mr_iid"}, {"project_id", "issue_iid"}]
@@ -216,6 +222,18 @@ class OperatorControls:
         if kind == "set_default_model":
             if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
                 raise APIError(422, "invalid_fields", "Supply the observed settings revision.")
+        if kind == "set_execution_limits":
+            from autofix.execution_limits import validate_limits
+
+            validate_limits(
+                data["default_step_limit"],
+                data["retry_step_limit"],
+                data["repair_attempt_limit"],
+            )
+            if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
+                raise APIError(
+                    422, "invalid_fields", "Supply the observed execution limits revision."
+                )
         if kind == "pipeline_switch" and (
             type(data.get("enabled")) is not bool
             or type(data.get("epoch")) is not int
@@ -266,7 +284,12 @@ class OperatorControls:
                     "resource_type": "merge_request",
                     "resource_iid": data["mr_iid"],
                 }
-        elif kind not in {"hold", "pipeline_switch", "set_default_model"}:
+        elif kind not in {
+            "hold",
+            "pipeline_switch",
+            "set_default_model",
+            "set_execution_limits",
+        }:
             job = connection.execute(
                 "SELECT event FROM jobs WHERE id=?", (data["job_id"],)
             ).fetchone()
@@ -847,6 +870,38 @@ class OperatorControls:
                             "Shared default saved for new work only; no job was started.",
                             default_model_before=before["default_model"],
                             default_model_after=after["default_model"],
+                            settings_revision=after["revision"],
+                            applied_at=timestamp(now=True),
+                        )
+                        payload = self._save(
+                            connection,
+                            action_id,
+                            key_hash,
+                            result,
+                            "applied" if changed else "no_op",
+                            200,
+                        )
+                elif kind == "set_execution_limits":
+                    before = self.store.execution_limits.get_limits(
+                        self.settings, connection=connection
+                    )
+                    try:
+                        after = self.store.execution_limits.set_limits(
+                            data["default_step_limit"],
+                            data["retry_step_limit"],
+                            data["repair_attempt_limit"],
+                            data["revision"],
+                            actor,
+                            settings=self.settings,
+                            connection=connection,
+                        )
+                    except APIError as error:
+                        payload = self._reject(connection, action_id, key_hash, error)
+                    else:
+                        changed = before["revision"] != after["revision"]
+                        result = action_result(
+                            "execution_limits_saved" if changed else "execution_limits_unchanged",
+                            "Shared execution limits saved for new work only; no job was started.",
                             settings_revision=after["revision"],
                             applied_at=timestamp(now=True),
                         )

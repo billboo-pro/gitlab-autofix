@@ -9,7 +9,6 @@ from pathlib import Path
 
 from autofix.automation import AutomationError
 from autofix.candidate_replay import (
-    RESUME_MAX_STEPS,
     CandidateReplayError,
     inspect_preserved_candidate,
     materialize_preserved_candidate,
@@ -321,9 +320,12 @@ class AgentRuns:
                         details["replayed_from_job_id"] = preserved.job_id
                         details["replay_candidate"] = materialized
                     else:
+                        resume_steps = self.store.execution_limits.get_limits(self.settings)[
+                            "retry_step_limit"
+                        ]
                         details["resumed_from_job_id"] = preserved.job_id
                         details["resume_candidate"] = materialized
-                        details["resume_max_steps"] = RESUME_MAX_STEPS
+                        details["resume_max_steps"] = resume_steps
                 execution_runtime = self.verification_runtimes.prepare(
                     project, profile, workspace, marker
                 )
@@ -394,11 +396,13 @@ class AgentRuns:
                 budget_resource = target.budget_resource(
                     job.event.iid if job.event.kind == "issue_fix" else None
                 )
+                limits = self.store.execution_limits.get_limits(self.settings)
+                repair_attempt_limit = limits["repair_attempt_limit"]
                 if budget_resource:
                     self.store.automation.require_execution(job, target)
                     details["previous_repairs"] = self.store.history(budget_resource, job.id)
                     attempt = self.store.reserve_attempt(
-                        budget_resource, self.settings.max_mr_attempts, job=job
+                        budget_resource, repair_attempt_limit, job=job
                     )
                     if attempt is None:
                         label = "Issue" if budget_resource.startswith("issue:") else "MR"
@@ -406,7 +410,7 @@ class AgentRuns:
                     details.update(
                         {
                             "repair_attempt": attempt,
-                            "repair_limit": self.settings.max_mr_attempts,
+                            "repair_limit": repair_attempt_limit,
                             "budget_resource": budget_resource,
                         }
                     )
@@ -425,10 +429,15 @@ class AgentRuns:
                         else {}
                     ),
                 )
+                step_limit = (
+                    details.get("resume_max_steps", limits["retry_step_limit"])
+                    if resume_id is not None
+                    else limits["default_step_limit"]
+                )
                 if resume_id is not None and preserved is not None and materialized is not None:
                     resume_note = (
                         f"RESUMED RUN (from preserved job #{preserved.job_id}, bounded to "
-                        f"{RESUME_MAX_STEPS} steps):\n"
+                        f"{step_limit} steps):\n"
                         f"Preserved candidate work is already checked out on branch "
                         f"{target.branch} at commit {preserved.commit[:12]} "
                         f"(uncommitted_diff_applied={materialized['applied_dirty_diff']}).\n"
@@ -452,7 +461,7 @@ class AgentRuns:
                     on_exit=resources.stop_processes if profile else resources.close,
                     observation=self.observation,
                     target_kind=target.kind,
-                    **({"max_steps": RESUME_MAX_STEPS} if resume_id is not None else {}),
+                    max_steps=step_limit,
                     **({"test_capability": lease} if lease else {}),
                     **({"managed_publication": True} if profile else {}),
                     **({"execution_runtime": execution_runtime} if execution_runtime else {}),

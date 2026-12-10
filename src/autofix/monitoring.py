@@ -97,7 +97,13 @@ class MonitoringQueries:
         return catalog
 
     def model_settings(self):
-        result = self.store.model_selection.get_settings(bootstrap=self.settings.model)
+        with self.store.snapshot() as connection:
+            result = self.store.model_selection.get_settings(
+                bootstrap=self.settings.model, connection=connection
+            )
+            limits = self.store.execution_limits.get_limits(
+                self.settings, connection=connection
+            )
         if result["updated_by"]:
             actor = result["updated_by"]
             result["updated_by"] = {
@@ -105,6 +111,14 @@ class MonitoringQueries:
                 "id": actor.get("id"),
                 "label": self._text(actor.get("label") or actor.get("id"), 256),
             }
+        if limits["updated_by"]:
+            actor = limits["updated_by"]
+            limits["updated_by"] = {
+                "kind": actor.get("kind", "unknown"),
+                "id": actor.get("id"),
+                "label": self._text(actor.get("label") or actor.get("id"), 256),
+            }
+        result["execution_limits"] = limits
         return result
 
     def _texts(self, value, maximum=100):
@@ -564,6 +578,9 @@ class MonitoringQueries:
             )
         resource = f"issue:{project_id}:{issue_iid}"
         with self.store.snapshot() as connection:
+            attempt_limit = self.store.execution_limits.get_limits(
+                self.settings, connection=connection
+            )["repair_attempt_limit"]
             row = connection.execute(
                 "SELECT count FROM attempts WHERE resource=?", (resource,)
             ).fetchone()
@@ -573,8 +590,8 @@ class MonitoringQueries:
                 "project_id": project_id,
                 "issue_iid": issue_iid,
                 "attempts_used": count,
-                "attempt_limit": self.settings.max_mr_attempts,
-                "remaining_attempts": max(0, self.settings.max_mr_attempts - count),
+                "attempt_limit": attempt_limit,
+                "remaining_attempts": max(0, attempt_limit - count),
                 "can_reset": not blocking,
                 "blocking_job_ids": blocking[:100],
                 "blocking_jobs_truncated": len(blocking) > 100,
@@ -588,6 +605,9 @@ class MonitoringQueries:
             )
         resource = f"mr:{project_id}:{mr_iid}"
         with self.store.snapshot() as connection:
+            attempt_limit = self.store.execution_limits.get_limits(
+                self.settings, connection=connection
+            )["repair_attempt_limit"]
             row = connection.execute(
                 "SELECT count FROM attempts WHERE resource=?", (resource,)
             ).fetchone()
@@ -597,8 +617,8 @@ class MonitoringQueries:
                 "project_id": project_id,
                 "mr_iid": mr_iid,
                 "attempts_used": count,
-                "attempt_limit": self.settings.max_mr_attempts,
-                "remaining_attempts": max(0, self.settings.max_mr_attempts - count),
+                "attempt_limit": attempt_limit,
+                "remaining_attempts": max(0, attempt_limit - count),
                 "can_reset": not blocking,
                 "blocking_job_ids": blocking[:100],
                 "blocking_jobs_truncated": len(blocking) > 100,
@@ -638,6 +658,7 @@ class MonitoringQueries:
                     "hold",
                     "pipeline_switch",
                     "set_default_model",
+                    "set_execution_limits",
                     "unknown",
                 },
                 "state": {"pending", "applied", "no_op", "rejected", "interrupted", "unknown"},
