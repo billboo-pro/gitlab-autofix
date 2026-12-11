@@ -309,6 +309,15 @@ class Worker:
         report["requires_human_review"] = status in {"needs_human", "not_a_code_issue", "canceled"}
         self.store.finish(job, status, report)
         log.info("Job %s finished: %s (%s)", job.id, status, reason)
+        if status == "needs_human" and not self.offline:
+            try:
+                from autofix.auto_recovery import attempt_auto_recovery
+
+                attempt_auto_recovery(
+                    self.settings, self.store, self.api, job, status, report, reason
+                )
+            except Exception:
+                log.exception("Auto-recovery evaluation failed for job %s", job.id)
 
     def _dry_run(self, job: Job, target: ExecutionTarget, slot: int, report: dict) -> None:
         project = self.settings.projects[target.project_id]

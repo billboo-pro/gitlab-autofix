@@ -168,6 +168,9 @@ class OperatorControls:
                     {"model", "resume_from_job_id"},
                 )
             ]
+        elif kind == "set_execution_limits":
+            base = {"default_step_limit", "retry_step_limit", "repair_attempt_limit", "revision"}
+            allowed_keys = [base, base | {"auto_recovery_enabled"}]
         elif kind in expected:
             allowed_keys = [expected[kind]]
         else:
@@ -197,6 +200,7 @@ class OperatorControls:
                     "model",
                     "revision",
                     "target_branch",
+                    "auto_recovery_enabled",
                 }
             )
         ):
@@ -229,6 +233,7 @@ class OperatorControls:
                 data["default_step_limit"],
                 data["retry_step_limit"],
                 data["repair_attempt_limit"],
+                data.get("auto_recovery_enabled", True),
             )
             if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
                 raise APIError(
@@ -892,6 +897,7 @@ class OperatorControls:
                             data["repair_attempt_limit"],
                             data["revision"],
                             actor,
+                            auto_recovery_enabled=data.get("auto_recovery_enabled"),
                             settings=self.settings,
                             connection=connection,
                         )

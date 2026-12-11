@@ -309,7 +309,7 @@ class PublicationVerifier:
         return (mr.get("diff_refs") or {}).get("head_sha") or str(mr.get("sha", ""))
 
     def _mr_after_push(
-        self, project_id: int, mr_iid: int, head: str, attempts: int = 6, delay: float = 2.0
+        self, project_id: int, mr_iid: int, head: str, attempts: int = 10, delay: float = 3.0
     ) -> dict:
         """Read the MR, allowing for GitLab's asynchronous head refresh after a push.
 

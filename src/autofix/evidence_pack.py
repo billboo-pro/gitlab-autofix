@@ -5,7 +5,10 @@ import os
 import re
 import shutil
 import stat
+import struct
 import subprocess
+import zlib
+from collections import Counter
 from dataclasses import dataclass
 from importlib.resources import files
 from pathlib import Path
@@ -15,6 +18,121 @@ WEBM_MAGIC = b"\x1a\x45\xdf\xa3"
 SAFE_FILE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.(?:png|webm|mp4)$")
 MARKER_RE = re.compile(r"^autofix-[a-f0-9]{32}$")
 BOOTSTRAP_SECRETS = ("dev-bootstrap-token", "".join(("123456789", "!@#")))
+MIN_PNG_WIDTH = 320
+MIN_PNG_HEIGHT = 200
+MAX_PNG_RAW_BYTES = 32 * 1024 * 1024
+MAX_UNIFORM_PIXEL_RATIO = 0.985
+
+
+def _paeth(a: int, b: int, c: int) -> int:
+    p = a + b - c
+    pa = abs(p - a)
+    pb = abs(p - b)
+    pc = abs(p - c)
+    if pa <= pb and pa <= pc:
+        return a
+    if pb <= pc:
+        return b
+    return c
+
+
+def _validate_png_screenshot(data: bytes, fname: str) -> None:
+    """Validate PNG structure, minimum viewport dimensions, and non-blank rendered pixels."""
+    if not data.startswith(PNG_MAGIC):
+        raise EvidencePackError(f"File {fname} is not a valid PNG")
+    offset = 8
+    width = height = bit_depth = color_type = interlace = None
+    idat_parts: list[bytes] = []
+    while offset + 8 <= len(data):
+        length, chunk_type = struct.unpack(">I4s", data[offset : offset + 8])
+        offset += 8
+        if offset + length + 4 > len(data):
+            raise EvidencePackError(f"File {fname} has a truncated PNG chunk")
+        chunk_data = data[offset : offset + length]
+        offset += length + 4  # skip CRC
+        if chunk_type == b"IHDR":
+            if length != 13:
+                raise EvidencePackError(f"File {fname} has an invalid PNG IHDR")
+            width, height, bit_depth, color_type, _comp, _filt, interlace = struct.unpack(
+                ">IIBBBBB", chunk_data
+            )
+        elif chunk_type == b"IDAT":
+            idat_parts.append(chunk_data)
+        elif chunk_type == b"IEND":
+            break
+    if width is None or height is None or not idat_parts:
+        raise EvidencePackError(f"File {fname} is not a valid PNG")
+    if width < MIN_PNG_WIDTH or height < MIN_PNG_HEIGHT:
+        raise EvidencePackError(
+            f"Screenshot {fname} is too small ({width}x{height}; "
+            f"minimum {MIN_PNG_WIDTH}x{MIN_PNG_HEIGHT})"
+        )
+    # Pixel-uniformity check for standard non-interlaced 8-bit RGB/RGBA screenshots
+    # (what Playwright/Chromium emits). Rejects blank grey/white screens and lone loading dots.
+    if interlace != 0 or bit_depth != 8 or color_type not in (2, 6):
+        return
+    bpp = 3 if color_type == 2 else 4
+    stride = width * bpp
+    expected_raw = height * (1 + stride)
+    if expected_raw > MAX_PNG_RAW_BYTES:
+        return
+    try:
+        decompressor = zlib.decompressobj()
+        raw = decompressor.decompress(b"".join(idat_parts), MAX_PNG_RAW_BYTES + 1)
+    except zlib.error as exc:
+        raise EvidencePackError(f"File {fname} has corrupt PNG image data") from exc
+    if len(raw) < expected_raw:
+        raise EvidencePackError(f"File {fname} has truncated PNG image data")
+
+    row_step = max(1, height // 90)
+    col_step = max(1, width // 160)
+    counts: Counter[tuple[int, int, int]] = Counter()
+    sampled = 0
+    prev = bytearray(stride)
+    pos = 0
+    for y in range(height):
+        filt = raw[pos]
+        pos += 1
+        src = raw[pos : pos + stride]
+        pos += stride
+        if filt == 0:
+            cur = bytearray(src)
+        elif filt == 1:
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + left) & 0xFF
+        elif filt == 2:
+            cur = bytearray((src[i] + prev[i]) & 0xFF for i in range(stride))
+        elif filt == 3:
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + ((left + prev[i]) >> 1)) & 0xFF
+        elif filt == 4:
+            cur = bytearray(stride)
+            for i in range(stride):
+                left = cur[i - bpp] if i >= bpp else 0
+                up = prev[i]
+                up_left = prev[i - bpp] if i >= bpp else 0
+                cur[i] = (src[i] + _paeth(left, up, up_left)) & 0xFF
+        else:
+            raise EvidencePackError(f"File {fname} uses unsupported PNG filter {filt}")
+        if y % row_step == 0:
+            for x in range(0, width, col_step):
+                base = x * bpp
+                counts[(cur[base] >> 3, cur[base + 1] >> 3, cur[base + 2] >> 3)] += 1
+                sampled += 1
+        prev = cur
+
+    if sampled > 0:
+        dominant = counts.most_common(1)[0][1]
+        ratio = dominant / sampled
+        if ratio >= MAX_UNIFORM_PIXEL_RATIO:
+            raise EvidencePackError(
+                f"Screenshot {fname} appears blank or unrendered "
+                f"({ratio * 100:.1f}% uniform background); wait for UI hydration before capturing"
+            )
 
 
 class EvidencePackError(RuntimeError):
@@ -158,7 +276,8 @@ class EvidenceLease:
             '{"seed": "admin-setup", "claims": [{"claim": "...", "result": "PASS", '
             '"level": "5", "record": "concise non-secret proof note", '
             '"files": ["example.png"]}]}.\n'
-            "  The worker validates manifest.json, uploads screenshots/videos to GitLab, and "
+            "  The worker validates manifest.json (rejecting blank/unrendered PNGs — wait for\n"
+            "  UI hydration before taking screenshots), uploads screenshots/videos to GitLab, and "
             "embeds `## Evidence (level 4-5, compose stack)` into the MR description.\n"
         )
 
@@ -210,13 +329,14 @@ class EvidenceLease:
                     or not 1 <= finfo.st_size <= 10 * 1024 * 1024
                 ):
                     raise EvidencePackError(f"Missing or invalid evidence file: {fname}")
-                head = fpath.read_bytes()[:12]
-                if fname.endswith(".png") and not head.startswith(PNG_MAGIC):
-                    raise EvidencePackError(f"File {fname} is not a valid PNG")
-                if fname.endswith(".webm") and not head.startswith(WEBM_MAGIC):
-                    raise EvidencePackError(f"File {fname} is not a valid WebM")
-                if fname.endswith(".mp4") and head[4:8] != b"ftyp":
-                    raise EvidencePackError(f"File {fname} is not a valid MP4")
+                if fname.endswith(".png"):
+                    _validate_png_screenshot(fpath.read_bytes(), fname)
+                else:
+                    head = fpath.read_bytes()[:12]
+                    if fname.endswith(".webm") and not head.startswith(WEBM_MAGIC):
+                        raise EvidencePackError(f"File {fname} is not a valid WebM")
+                    if fname.endswith(".mp4") and head[4:8] != b"ftyp":
+                        raise EvidencePackError(f"File {fname} is not a valid MP4")
                 validated_files[fname] = fpath
                 clean_names.append(fname)
             claims.append(

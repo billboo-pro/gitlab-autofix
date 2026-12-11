@@ -1,8 +1,10 @@
 """Offline tests for the Compose Level-5 evidence lease, lock queue, and MR upload table."""
 
 import json
+import struct
 import threading
 import time
+import zlib
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -23,7 +25,45 @@ from autofix.publication import format_mr_description
 from autofix.runner import Runner
 from autofix.workspaces import git, safe_environment
 
-VALID_PNG = (
+
+def _make_png(width: int, height: int, *, card: bool = True, dot: bool = False) -> bytes:
+    def chunk(kind: bytes, data: bytes) -> bytes:
+        crc = zlib.crc32(kind + data) & 0xFFFFFFFF
+        return struct.pack(">I", len(data)) + kind + data + struct.pack(">I", crc)
+
+    bg = bytes((240, 243, 247))
+    fg = bytes((255, 255, 255))
+    accent = bytes((24, 34, 48))
+    rows = bytearray()
+    for y in range(height):
+        rows.append(0)  # filter None
+        if card and height // 4 <= y < (3 * height) // 4:
+            left = width // 4
+            mid = width // 2
+            right = width - left - mid
+            rows.extend(bg * left)
+            rows.extend(fg * mid)
+            rows.extend(bg * right)
+        elif dot and abs(y - height // 2) <= 2:
+            left = width // 2 - 2
+            rows.extend(bg * left)
+            rows.extend(accent * 4)
+            rows.extend(bg * (width - left - 4))
+        else:
+            rows.extend(bg * width)
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return (
+        b"\x89PNG\r\n\x1a\n"
+        + chunk(b"IHDR", ihdr)
+        + chunk(b"IDAT", zlib.compress(bytes(rows)))
+        + chunk(b"IEND", b"")
+    )
+
+
+VALID_PNG = _make_png(400, 240, card=True)
+BLANK_PNG = _make_png(400, 240, card=False)
+LOADING_DOT_PNG = _make_png(400, 240, card=False, dot=True)
+TINY_PNG = (
     b"\x89PNG\r\n\x1a\n"
     b"\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01\x08\x06\x00\x00\x00\x1f\x15\xc4\x89"
     b"\x00\x00\x00\nIDATx\x9cc\x00\x01\x00\x00\x05\x00\x01\r\n-\xb4\x00\x00\x00\x00IEND\xaeB`\x82"
@@ -81,6 +121,24 @@ def test_evidence_lease_validates_manifest_and_media_headers(git_repo, tmp_path)
         (lease.artifacts_dir / "audit-desktop-light.png").write_bytes(b"not-a-png")
         with pytest.raises(EvidencePackError, match="not a valid PNG"):
             lease.collect()
+
+        # Tiny 1x1 PNG stub must fail closed
+        (lease.artifacts_dir / "audit-desktop-light.png").write_bytes(TINY_PNG)
+        with pytest.raises(EvidencePackError, match="too small"):
+            lease.collect()
+
+        # Blank solid-grey PNG must fail closed
+        (lease.artifacts_dir / "audit-desktop-light.png").write_bytes(BLANK_PNG)
+        with pytest.raises(EvidencePackError, match="blank or unrendered"):
+            lease.collect()
+
+        # Solid-grey PNG with only a tiny centered loading dot must fail closed
+        (lease.artifacts_dir / "audit-desktop-light.png").write_bytes(LOADING_DOT_PNG)
+        with pytest.raises(EvidencePackError, match="blank or unrendered"):
+            lease.collect()
+
+        # Restore valid PNG before path-traversal check
+        (lease.artifacts_dir / "audit-desktop-light.png").write_bytes(VALID_PNG)
 
         # Path traversal filename must fail closed
         (lease.artifacts_dir / "manifest.json").write_text(

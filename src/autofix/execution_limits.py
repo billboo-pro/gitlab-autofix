@@ -44,7 +44,12 @@ def _configured_repair_attempts(settings) -> int:
     return 5
 
 
-def validate_limits(default_step_limit, retry_step_limit, repair_attempt_limit) -> None:
+def validate_limits(
+    default_step_limit,
+    retry_step_limit,
+    repair_attempt_limit,
+    auto_recovery_enabled=True,
+) -> None:
     if type(default_step_limit) is not int or not (
         MIN_STEP_LIMIT <= default_step_limit <= MAX_STEP_LIMIT
     ):
@@ -70,6 +75,8 @@ def validate_limits(default_step_limit, retry_step_limit, repair_attempt_limit) 
             f"Repair attempt limit must be an integer between {MIN_REPAIR_ATTEMPTS} "
             f"and {MAX_REPAIR_ATTEMPTS}.",
         )
+    if type(auto_recovery_enabled) is not bool:
+        raise APIError(422, "invalid_fields", "Auto-recovery enabled must be a boolean.")
 
 
 class ExecutionLimitsStore:
@@ -81,6 +88,7 @@ class ExecutionLimitsStore:
             "default_step_limit": _configured_default_steps(settings),
             "retry_step_limit": DEFAULT_RETRY_STEP_LIMIT,
             "repair_attempt_limit": _configured_repair_attempts(settings),
+            "auto_recovery_enabled": True,
             "revision": 0,
             "updated_at": None,
             "updated_by": None,
@@ -100,6 +108,7 @@ class ExecutionLimitsStore:
         default_steps = saved.get("default_step_limit")
         retry_steps = saved.get("retry_step_limit")
         repair_attempts = saved.get("repair_attempt_limit")
+        auto_recovery = saved.get("auto_recovery_enabled", True)
         revision = saved.get("revision")
         if (
             type(default_steps) is not int
@@ -108,6 +117,7 @@ class ExecutionLimitsStore:
             or not MIN_STEP_LIMIT <= retry_steps <= MAX_STEP_LIMIT
             or type(repair_attempts) is not int
             or not MIN_REPAIR_ATTEMPTS <= repair_attempts <= MAX_REPAIR_ATTEMPTS
+            or type(auto_recovery) is not bool
             or type(revision) is not int
             or revision < 0
         ):
@@ -118,6 +128,7 @@ class ExecutionLimitsStore:
             "default_step_limit": default_steps,
             "retry_step_limit": retry_steps,
             "repair_attempt_limit": repair_attempts,
+            "auto_recovery_enabled": auto_recovery,
             "revision": revision,
             "updated_at": timestamp(updated) if isinstance(updated, (int, float)) else None,
             "updated_by": updated_by if isinstance(updated_by, dict) else None,
@@ -137,10 +148,18 @@ class ExecutionLimitsStore:
         expected_revision: int,
         actor: dict,
         *,
+        auto_recovery_enabled: bool | None = None,
         settings=None,
         connection=None,
     ) -> dict:
-        validate_limits(default_step_limit, retry_step_limit, repair_attempt_limit)
+        if auto_recovery_enabled is not None and type(auto_recovery_enabled) is not bool:
+            raise APIError(422, "invalid_fields", "Auto-recovery enabled must be a boolean.")
+        validate_limits(
+            default_step_limit,
+            retry_step_limit,
+            repair_attempt_limit,
+            True if auto_recovery_enabled is None else auto_recovery_enabled,
+        )
         if type(expected_revision) is not int or not 0 <= expected_revision < 2**53:
             raise APIError(422, "invalid_fields", "Supply the observed execution limits revision.")
 
@@ -153,10 +172,16 @@ class ExecutionLimitsStore:
                     "Shared execution limits changed while you were editing. "
                     "Reload saved limits before applying a new value.",
                 )
+            effective_auto = (
+                current["auto_recovery_enabled"]
+                if auto_recovery_enabled is None
+                else auto_recovery_enabled
+            )
             if (
                 current["default_step_limit"] == default_step_limit
                 and current["retry_step_limit"] == retry_step_limit
                 and current["repair_attempt_limit"] == repair_attempt_limit
+                and current["auto_recovery_enabled"] == effective_auto
             ):
                 return current
             now = time.time()
@@ -165,6 +190,7 @@ class ExecutionLimitsStore:
                 "default_step_limit": default_step_limit,
                 "retry_step_limit": retry_step_limit,
                 "repair_attempt_limit": repair_attempt_limit,
+                "auto_recovery_enabled": effective_auto,
                 "revision": next_revision,
                 "updated": now,
                 "updated_by": {
@@ -181,6 +207,7 @@ class ExecutionLimitsStore:
                 "default_step_limit": default_step_limit,
                 "retry_step_limit": retry_step_limit,
                 "repair_attempt_limit": repair_attempt_limit,
+                "auto_recovery_enabled": effective_auto,
                 "revision": next_revision,
                 "updated_at": timestamp(now),
                 "updated_by": stored["updated_by"],

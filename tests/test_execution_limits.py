@@ -30,6 +30,7 @@ def test_execution_limits_http_save_conflict_replay_and_budget_reflection(settin
     assert limits["default_step_limit"] == 150
     assert limits["retry_step_limit"] == 60
     assert limits["repair_attempt_limit"] == configuration.max_mr_attempts
+    assert limits["auto_recovery_enabled"] is True
     assert limits["revision"] == 0
 
     # 2. Save new execution limits via PUT /api/v1/settings/execution-limits (allowed while held).
@@ -41,6 +42,7 @@ def test_execution_limits_http_save_conflict_replay_and_budget_reflection(settin
             "default_step_limit": 200,
             "retry_step_limit": 90,
             "repair_attempt_limit": 8,
+            "auto_recovery_enabled": False,
             "revision": 0,
         },
         headers=headers,
@@ -51,6 +53,7 @@ def test_execution_limits_http_save_conflict_replay_and_budget_reflection(settin
     assert receipt["state"] == "applied"
     assert receipt["result"]["effect"] == "execution_limits_saved"
     assert receipt["result"]["settings_revision"] == 1
+    assert store.execution_limits.get_limits(configuration)["auto_recovery_enabled"] is False
 
     # 3. Matching idempotency replay returns the historical receipt without bumping revision.
     replayed = client.put(
@@ -60,6 +63,7 @@ def test_execution_limits_http_save_conflict_replay_and_budget_reflection(settin
             "default_step_limit": 200,
             "retry_step_limit": 90,
             "repair_attempt_limit": 8,
+            "auto_recovery_enabled": False,
             "revision": 0,
         },
         headers=headers,
