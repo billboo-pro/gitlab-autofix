@@ -170,7 +170,11 @@ class OperatorControls:
             ]
         elif kind == "set_execution_limits":
             base = {"default_step_limit", "retry_step_limit", "repair_attempt_limit", "revision"}
-            allowed_keys = [base, base | {"auto_recovery_enabled"}]
+            optional = ("auto_recovery_enabled", "job_reviewer_enabled", "job_reviewer_model")
+            allowed_keys = [
+                base | {k for idx, k in enumerate(optional) if mask & (1 << idx)}
+                for mask in range(1 << len(optional))
+            ]
         elif kind in expected:
             allowed_keys = [expected[kind]]
         else:
@@ -201,6 +205,8 @@ class OperatorControls:
                     "revision",
                     "target_branch",
                     "auto_recovery_enabled",
+                    "job_reviewer_enabled",
+                    "job_reviewer_model",
                 }
             )
         ):
@@ -227,13 +233,15 @@ class OperatorControls:
             if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
                 raise APIError(422, "invalid_fields", "Supply the observed settings revision.")
         if kind == "set_execution_limits":
-            from autofix.execution_limits import validate_limits
+            from autofix.execution_limits import DEFAULT_JOB_REVIEWER_MODEL, validate_limits
 
             validate_limits(
                 data["default_step_limit"],
                 data["retry_step_limit"],
                 data["repair_attempt_limit"],
                 data.get("auto_recovery_enabled", True),
+                data.get("job_reviewer_enabled", True),
+                data.get("job_reviewer_model", DEFAULT_JOB_REVIEWER_MODEL),
             )
             if type(data["revision"]) is not int or not 0 <= data["revision"] < 2**53:
                 raise APIError(
@@ -898,6 +906,8 @@ class OperatorControls:
                             data["revision"],
                             actor,
                             auto_recovery_enabled=data.get("auto_recovery_enabled"),
+                            job_reviewer_enabled=data.get("job_reviewer_enabled"),
+                            job_reviewer_model=data.get("job_reviewer_model"),
                             settings=self.settings,
                             connection=connection,
                         )

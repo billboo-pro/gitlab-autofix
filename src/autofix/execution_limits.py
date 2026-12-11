@@ -9,6 +9,8 @@ import json
 import time
 
 from autofix.candidate_replay import RESUME_MAX_STEPS
+from autofix.job_reviewer import DEFAULT_JOB_REVIEWER_MODEL
+from autofix.model_selection import model_reference
 from autofix.monitoring_types import APIError, timestamp
 
 META_KEY = "settings:execution_limits"
@@ -49,6 +51,8 @@ def validate_limits(
     retry_step_limit,
     repair_attempt_limit,
     auto_recovery_enabled=True,
+    job_reviewer_enabled=True,
+    job_reviewer_model=DEFAULT_JOB_REVIEWER_MODEL,
 ) -> None:
     if type(default_step_limit) is not int or not (
         MIN_STEP_LIMIT <= default_step_limit <= MAX_STEP_LIMIT
@@ -77,6 +81,9 @@ def validate_limits(
         )
     if type(auto_recovery_enabled) is not bool:
         raise APIError(422, "invalid_fields", "Auto-recovery enabled must be a boolean.")
+    if type(job_reviewer_enabled) is not bool:
+        raise APIError(422, "invalid_fields", "Job reviewer enabled must be a boolean.")
+    model_reference(job_reviewer_model)
 
 
 class ExecutionLimitsStore:
@@ -89,6 +96,8 @@ class ExecutionLimitsStore:
             "retry_step_limit": DEFAULT_RETRY_STEP_LIMIT,
             "repair_attempt_limit": _configured_repair_attempts(settings),
             "auto_recovery_enabled": True,
+            "job_reviewer_enabled": True,
+            "job_reviewer_model": DEFAULT_JOB_REVIEWER_MODEL,
             "revision": 0,
             "updated_at": None,
             "updated_by": None,
@@ -109,7 +118,13 @@ class ExecutionLimitsStore:
         retry_steps = saved.get("retry_step_limit")
         repair_attempts = saved.get("repair_attempt_limit")
         auto_recovery = saved.get("auto_recovery_enabled", True)
+        reviewer_enabled = saved.get("job_reviewer_enabled", True)
+        reviewer_model = saved.get("job_reviewer_model", DEFAULT_JOB_REVIEWER_MODEL)
         revision = saved.get("revision")
+        try:
+            model_reference(reviewer_model)
+        except APIError:
+            reviewer_model = DEFAULT_JOB_REVIEWER_MODEL
         if (
             type(default_steps) is not int
             or not MIN_STEP_LIMIT <= default_steps <= MAX_STEP_LIMIT
@@ -118,6 +133,7 @@ class ExecutionLimitsStore:
             or type(repair_attempts) is not int
             or not MIN_REPAIR_ATTEMPTS <= repair_attempts <= MAX_REPAIR_ATTEMPTS
             or type(auto_recovery) is not bool
+            or type(reviewer_enabled) is not bool
             or type(revision) is not int
             or revision < 0
         ):
@@ -129,6 +145,8 @@ class ExecutionLimitsStore:
             "retry_step_limit": retry_steps,
             "repair_attempt_limit": repair_attempts,
             "auto_recovery_enabled": auto_recovery,
+            "job_reviewer_enabled": reviewer_enabled,
+            "job_reviewer_model": reviewer_model,
             "revision": revision,
             "updated_at": timestamp(updated) if isinstance(updated, (int, float)) else None,
             "updated_by": updated_by if isinstance(updated_by, dict) else None,
@@ -149,16 +167,22 @@ class ExecutionLimitsStore:
         actor: dict,
         *,
         auto_recovery_enabled: bool | None = None,
+        job_reviewer_enabled: bool | None = None,
+        job_reviewer_model: str | None = None,
         settings=None,
         connection=None,
     ) -> dict:
         if auto_recovery_enabled is not None and type(auto_recovery_enabled) is not bool:
             raise APIError(422, "invalid_fields", "Auto-recovery enabled must be a boolean.")
+        if job_reviewer_enabled is not None and type(job_reviewer_enabled) is not bool:
+            raise APIError(422, "invalid_fields", "Job reviewer enabled must be a boolean.")
         validate_limits(
             default_step_limit,
             retry_step_limit,
             repair_attempt_limit,
             True if auto_recovery_enabled is None else auto_recovery_enabled,
+            True if job_reviewer_enabled is None else job_reviewer_enabled,
+            DEFAULT_JOB_REVIEWER_MODEL if job_reviewer_model is None else job_reviewer_model,
         )
         if type(expected_revision) is not int or not 0 <= expected_revision < 2**53:
             raise APIError(422, "invalid_fields", "Supply the observed execution limits revision.")
@@ -177,11 +201,23 @@ class ExecutionLimitsStore:
                 if auto_recovery_enabled is None
                 else auto_recovery_enabled
             )
+            effective_reviewer = (
+                current["job_reviewer_enabled"]
+                if job_reviewer_enabled is None
+                else job_reviewer_enabled
+            )
+            effective_reviewer_model = (
+                current["job_reviewer_model"]
+                if job_reviewer_model is None
+                else job_reviewer_model
+            )
             if (
                 current["default_step_limit"] == default_step_limit
                 and current["retry_step_limit"] == retry_step_limit
                 and current["repair_attempt_limit"] == repair_attempt_limit
                 and current["auto_recovery_enabled"] == effective_auto
+                and current["job_reviewer_enabled"] == effective_reviewer
+                and current["job_reviewer_model"] == effective_reviewer_model
             ):
                 return current
             now = time.time()
@@ -191,6 +227,8 @@ class ExecutionLimitsStore:
                 "retry_step_limit": retry_step_limit,
                 "repair_attempt_limit": repair_attempt_limit,
                 "auto_recovery_enabled": effective_auto,
+                "job_reviewer_enabled": effective_reviewer,
+                "job_reviewer_model": effective_reviewer_model,
                 "revision": next_revision,
                 "updated": now,
                 "updated_by": {
@@ -208,6 +246,8 @@ class ExecutionLimitsStore:
                 "retry_step_limit": retry_step_limit,
                 "repair_attempt_limit": repair_attempt_limit,
                 "auto_recovery_enabled": effective_auto,
+                "job_reviewer_enabled": effective_reviewer,
+                "job_reviewer_model": effective_reviewer_model,
                 "revision": next_revision,
                 "updated_at": timestamp(now),
                 "updated_by": stored["updated_by"],

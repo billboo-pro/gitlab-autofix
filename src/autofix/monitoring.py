@@ -703,6 +703,31 @@ class MonitoringQueries:
     def _report(self, row, summary):
         data = object_json(row["result"])
         claim = data.get("agent_claim")
+        limitations = self._texts(data.get("limitations"))
+        auto_rec = data.get("auto_recovery")
+        if isinstance(auto_rec, dict) and auto_rec.get("followup_job_id"):
+            limitations.append(
+                self._text(
+                    f"Auto-recovery queued {auto_rec.get('action')} job "
+                    f"#{auto_rec['followup_job_id']} ({auto_rec.get('trigger') or 'auto'})"
+                )
+            )
+        reviewer = data.get("job_reviewer")
+        if isinstance(reviewer, dict) and reviewer.get("summary"):
+            limitations.append(
+                self._text(
+                    f"Job reviewer ({reviewer.get('model') or 'reviewer'}, "
+                    f"action={reviewer.get('action')}): {reviewer['summary']}"
+                )
+            )
+        ev_review = data.get("evidence_review")
+        if isinstance(ev_review, dict) and ev_review.get("verdict") == "reject":
+            limitations.append(
+                self._text(
+                    f"Evidence withheld by job reviewer ({ev_review.get('model') or 'reviewer'}): "
+                    f"{ev_review.get('reason') or 'screenshots rejected'}"
+                )
+            )
         return {
             "availability": "expired"
             if row["report_expired"]
@@ -720,7 +745,7 @@ class MonitoringQueries:
                 if isinstance(data.get("fix_applied"), str) and data["fix_applied"]
                 else []
             ),
-            "limitations": self._texts(data.get("limitations")),
+            "limitations": limitations[:100],
             "agent_claim": {
                 "outcome": self._text(claim.get("outcome"), 64),
                 "verification_summary": self._text(data.get("verification")),

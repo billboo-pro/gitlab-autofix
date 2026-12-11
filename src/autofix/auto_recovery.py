@@ -123,22 +123,30 @@ def _attempts_remaining(store, settings, job, report: dict, limit: int) -> bool:
     return used < limit
 
 
-def _record_auto_recovery(store, job_id: int, metadata: dict) -> None:
+def _record_report_fields(store, job_id: int, fields: dict) -> None:
     with store.transaction() as connection:
         row = connection.execute("SELECT result FROM jobs WHERE id=?", (job_id,)).fetchone()
         if row is None:
             return
         report = decode_report(row["result"])
-        report["auto_recovery"] = metadata
+        report.update(fields)
         connection.execute(
             "UPDATE jobs SET result=? WHERE id=?", (json.dumps(report), job_id)
         )
 
 
 def attempt_auto_recovery(
-    settings, store, api, job, status: str, report: dict, reason: str = ""
+    settings,
+    store,
+    api,
+    job,
+    status: str,
+    report: dict,
+    reason: str = "",
+    *,
+    session_factory=None,
 ) -> dict | None:
-    """Evaluate a just-finished `needs_human` job and queue at most one safe follow-up."""
+    """Evaluate a just-finished `needs_human` job (Layer 1 deterministic, then Layer 2 reviewer)."""
     if status != "needs_human" or settings.dry_run:
         return None
     if job.event.kind not in {"issue_fix", "mr_fix"}:
@@ -146,7 +154,9 @@ def attempt_auto_recovery(
     if not store.automation.enabled():
         return None
     limits = store.execution_limits.get_limits(settings)
-    if not limits.get("auto_recovery_enabled", True):
+    layer1_enabled = bool(limits.get("auto_recovery_enabled", True))
+    layer2_enabled = bool(limits.get("job_reviewer_enabled", True))
+    if not layer1_enabled and not layer2_enabled:
         return None
     if _is_hard_stop(reason, report):
         return None
@@ -157,12 +167,14 @@ def attempt_auto_recovery(
 
     auto_replays, auto_resumes = _chain_auto_counts(store, job.id)
     controls = OperatorControls(settings, store, api)
+    resource_type = "issue" if job.event.kind == "issue_fix" else "merge_request"
 
-    # Rule A: Auto `$0` replay when the agent produced a clean commit ahead of base
+    # Layer 1 Rule A: Auto `$0` replay when the agent produced a clean commit ahead of base
     # and stopped before emitting its structured summary (worker verification never ran).
     missing_summary = "structured summary is missing" in (reason or "").lower()
     if (
-        job.event.replay_from_job_id is None
+        layer1_enabled
+        and job.event.replay_from_job_id is None
         and auto_replays < MAX_AUTO_REPLAYS_PER_CHAIN
         and report.get("worker_verification") is None
         and (missing_summary or _step_limit_reached(report, reason))
@@ -188,7 +200,7 @@ def attempt_auto_recovery(
                 "followup_job_id": receipt.body.get("job_id"),
                 "action_id": receipt.body.get("action_id"),
             }
-            _record_auto_recovery(store, job.id, metadata)
+            _record_report_fields(store, job.id, {"auto_recovery": metadata})
             log.info(
                 "Auto-recovery queued $0 replay job %s from job %s",
                 metadata["followup_job_id"],
@@ -196,11 +208,11 @@ def attempt_auto_recovery(
             )
             return metadata
 
-    # Rule B: Auto-resume on step-limit exhaustion or OOM/SIGTERM (exit 143) when
+    # Layer 1 Rule B: Auto-resume on step-limit exhaustion or OOM/SIGTERM (exit 143) when
     # preserved uncommitted work exists and repair_attempt budget remains.
     step_hit = _step_limit_reached(report, reason)
     oom_hit = _oom_sigterm(reason)
-    if (step_hit or oom_hit) and auto_resumes < MAX_AUTO_RESUMES_PER_CHAIN:
+    if layer1_enabled and (step_hit or oom_hit) and auto_resumes < MAX_AUTO_RESUMES_PER_CHAIN:
         if not _attempts_remaining(store, settings, job, report, limits["repair_attempt_limit"]):
             log.info("Auto-resume skipped for job %s: repair attempt budget exhausted", job.id)
             return None
@@ -209,9 +221,112 @@ def attempt_auto_recovery(
         except CandidateReplayError as exc:
             log.info("Auto-resume skipped for job %s: %s", job.id, exc)
             return None
-        if not candidate.dirty:
+        if candidate.dirty:
+            try:
+                receipt = controls.apply(
+                    "start",
+                    {
+                        "project_id": job.event.project_id,
+                        "resource_type": resource_type,
+                        "resource_iid": job.event.iid,
+                        "resume_from_job_id": job.id,
+                    },
+                    key=f"auto-resume-{job.id}",
+                    actor=AUTO_RECOVERY_ACTOR,
+                )
+            except APIError as exc:
+                log.info("Auto-resume skipped for job %s: %s (%s)", job.id, exc.code, exc.message)
+                return None
+            metadata = {
+                "action": "resume_from_job",
+                "trigger": "step_limit_reached" if step_hit else "oom_sigterm",
+                "followup_job_id": receipt.body.get("job_id"),
+                "action_id": receipt.body.get("action_id"),
+            }
+            _record_report_fields(store, job.id, {"auto_recovery": metadata})
+            log.info(
+                "Auto-recovery queued resume job %s from job %s (trigger=%s)",
+                metadata["followup_job_id"],
+                job.id,
+                metadata["trigger"],
+            )
+            return metadata
+
+    # Layer 2: Bounded LLM job_reviewer triage-with-hint for non-trivial failures.
+    if not layer2_enabled:
+        return None
+
+    can_replay = False
+    if (
+        job.event.replay_from_job_id is None
+        and auto_replays < MAX_AUTO_REPLAYS_PER_CHAIN
+        and not (
+            isinstance(report.get("worker_verification"), dict)
+            and report["worker_verification"].get("verified") is False
+        )
+    ):
+        try:
+            inspect_preserved_candidate(settings, job_row, require_clean=True)
+            can_replay = True
+        except CandidateReplayError:
+            can_replay = False
+
+    can_resume = False
+    if auto_resumes < MAX_AUTO_RESUMES_PER_CHAIN and _attempts_remaining(
+        store, settings, job, report, limits["repair_attempt_limit"]
+    ):
+        try:
+            candidate = inspect_preserved_candidate(settings, job_row, require_clean=False)
+            can_resume = bool(candidate.dirty or candidate.commit)
+        except CandidateReplayError:
+            can_resume = False
+
+    from autofix.job_reviewer import triage_needs_human
+
+    decision = triage_needs_human(
+        settings,
+        store,
+        job,
+        report,
+        reason,
+        can_replay=can_replay,
+        can_resume=can_resume,
+        session_factory=session_factory,
+    )
+    if decision is None:
+        return None
+
+    if decision["action"] == "replay" and can_replay:
+        try:
+            receipt = controls.apply(
+                "replay_candidate",
+                {"job_id": job.id},
+                key=f"reviewer-replay-{job.id}",
+                actor=AUTO_RECOVERY_ACTOR,
+            )
+        except APIError as exc:
+            log.info("Reviewer replay skipped for job %s: %s (%s)", job.id, exc.code, exc.message)
+            _record_report_fields(store, job.id, {"job_reviewer": decision})
             return None
-        resource_type = "issue" if job.event.kind == "issue_fix" else "merge_request"
+        metadata = {
+            "action": "replay_candidate",
+            "trigger": "job_reviewer",
+            "followup_job_id": receipt.body.get("job_id"),
+            "action_id": receipt.body.get("action_id"),
+        }
+        _record_report_fields(store, job.id, {"job_reviewer": decision, "auto_recovery": metadata})
+        log.info(
+            "Job reviewer (%s) queued $0 replay job %s from job %s",
+            decision["model"],
+            metadata["followup_job_id"],
+            job.id,
+        )
+        return metadata
+
+    if decision["action"] == "resume" and can_resume:
+        # Persist the reviewer hint BEFORE queuing the resume so the resumed run
+        # immediately sees `preserved.report["job_reviewer"]["hint"]`.
+        _record_report_fields(store, job.id, {"job_reviewer": decision})
         try:
             receipt = controls.apply(
                 "start",
@@ -221,25 +336,32 @@ def attempt_auto_recovery(
                     "resource_iid": job.event.iid,
                     "resume_from_job_id": job.id,
                 },
-                key=f"auto-resume-{job.id}",
+                key=f"reviewer-resume-{job.id}",
                 actor=AUTO_RECOVERY_ACTOR,
             )
         except APIError as exc:
-            log.info("Auto-resume skipped for job %s: %s (%s)", job.id, exc.code, exc.message)
+            log.info("Reviewer resume skipped for job %s: %s (%s)", job.id, exc.code, exc.message)
             return None
         metadata = {
             "action": "resume_from_job",
-            "trigger": "step_limit_reached" if step_hit else "oom_sigterm",
+            "trigger": "job_reviewer",
             "followup_job_id": receipt.body.get("job_id"),
             "action_id": receipt.body.get("action_id"),
         }
-        _record_auto_recovery(store, job.id, metadata)
+        _record_report_fields(store, job.id, {"auto_recovery": metadata})
         log.info(
-            "Auto-recovery queued resume job %s from job %s (trigger=%s)",
+            "Job reviewer (%s) queued resume job %s from job %s",
+            decision["model"],
             metadata["followup_job_id"],
             job.id,
-            metadata["trigger"],
         )
         return metadata
 
+    _record_report_fields(store, job.id, {"job_reviewer": decision})
+    log.info(
+        "Job reviewer (%s) left job %s for human: %s",
+        decision["model"],
+        job.id,
+        decision["summary"],
+    )
     return None

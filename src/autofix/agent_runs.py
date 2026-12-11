@@ -435,9 +435,19 @@ class AgentRuns:
                     else limits["default_step_limit"]
                 )
                 if resume_id is not None and preserved is not None and materialized is not None:
+                    reviewer_hint = ""
+                    prior_review = preserved.report.get("job_reviewer")
+                    if isinstance(prior_review, dict) and isinstance(prior_review.get("hint"), str):
+                        cleaned_hint = prior_review["hint"].strip()
+                        if cleaned_hint:
+                            reviewer_hint = (
+                                f"REVIEWER TRIAGE HINT (from job #{preserved.job_id}): "
+                                f"{cleaned_hint}\n"
+                            )
                     resume_note = (
                         f"RESUMED RUN (from preserved job #{preserved.job_id}, bounded to "
                         f"{step_limit} steps):\n"
+                        f"{reviewer_hint}"
                         f"Preserved candidate work is already checked out on branch "
                         f"{target.branch} at commit {preserved.commit[:12]} "
                         f"(uncommitted_diff_applied={materialized['applied_dirty_diff']}).\n"
@@ -554,6 +564,26 @@ class AgentRuns:
                 if execution_runtime is not None:
                     details["execution_runtime"] = execution_runtime.evidence
                 details["worker_verification"] = checked.evidence
+                if evidence_pack is not None and checked.evidence.get("verified") is True:
+                    from autofix.job_reviewer import review_evidence_pack
+
+                    ev_review = review_evidence_pack(
+                        self.settings,
+                        self.store,
+                        evidence_pack,
+                        job_id=job.id,
+                        commit_sha=str(checked.evidence.get("commit") or ""),
+                    )
+                    if ev_review is not None:
+                        details["evidence_review"] = ev_review
+                        if ev_review["verdict"] == "reject":
+                            log.warning(
+                                "Job %s evidence pack rejected by job_reviewer (%s): %s",
+                                job.id,
+                                ev_review.get("model"),
+                                ev_review.get("reason"),
+                            )
+                            evidence_pack = None
                 try:
                     conclusion = publish(
                         job,
